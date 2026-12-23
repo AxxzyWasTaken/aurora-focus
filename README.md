@@ -1,13 +1,15 @@
 # aurora-focus
 
-A small, unprivileged daemon that keeps apps you cannot see on the efficiency cores, and gives them the fast cores back the moment you look at them, they play audio, or they have real work to do.
+Makes your desktop feel snappier and last longer on battery by telling Linux which apps you are actually looking at.
 
-It works with **Hyprland, Sway, i3, niri, KDE Plasma, GNOME and EWMH window managers on X11**, on any Linux machine with two kinds of CPU cores. It was written for Apple Silicon ([Aurora](https://github.com/aurora-silicon)).
+The Linux kernel scheduler (**EEVDF / BORE + Energy-Aware Scheduling**) is great at balancing tasks, but it has no idea which windows are on screen and which ones are hidden on another workspace. Without that hint, hidden browser tabs, Electron apps, and background chat windows compete 1:1 with your active window and wake up power-hungry performance cores.
 
-- **Keeps your kernel scheduler.** It only sets two standard cgroup knobs on your own apps. No `sched_ext`, no kernel patches, no root.
-- **Follows the power profile**, never AC or battery state. `performance` means hands off.
-- **Sleeps when nothing changes.** Every backend is event-driven; none of them polls.
-- **Cleans up.** Original values are saved before the first write and restored on exit, crash and `SIGKILL`.
+`aurora-focus` bridges that gap without replacing your kernel scheduler:
+
+- **Smoother, faster active apps:** Visible windows get **8:1 CPU priority** over hidden ones and open access to the performance cores, so background apps stop causing micro-stutters when you scroll, type, or multitask.
+- **Better battery life & cooler laptop:** Hidden background chatter gets steered onto the efficiency cores instead of waking P-core clusters.
+- **Never gets in the way:** Hidden music/voice calls are untouched, heavy background compiles or exports automatically get full P-cores back after 2 seconds so they finish fast (race-to-idle), and **`performance`** mode steps completely out of the way.
+- **Zero fluff:** Works across **Hyprland, Sway, i3, niri, KDE Plasma, GNOME, and X11** on any hybrid big.LITTLE Linux machine (built for Apple Silicon / [Aurora](https://github.com/aurora-silicon)). Keeps your in-kernel BORE + EAS scheduler, needs no `sched_ext`, no kernel patches, no root, sleeps with **0 wakeups** when idle, and restores everything cleanly on exit or crash.
 
 ## Supported desktops
 
