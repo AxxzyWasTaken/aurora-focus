@@ -1,0 +1,1145 @@
+#!/usr/bin/env python3
+"""aurora-focus: keep apps that are not on screen on the efficiency cores.
+
+Policy (depends only on the power profile, never on AC or battery):
+
+  performance   nothing is touched, and nothing is listened to but the profile
+  balanced      visible apps  uclamp.max=max  weight=200
+                hidden apps   uclamp.max=E    weight=25, uncapped (weight kept)
+                              while they do sustained CPU-bound work
+  power-saver   as balanced, but hidden apps stay capped under sustained load
+
+"E" is just under the capacity of an E core, read from sysfs. A hidden app with
+a running audio stream is left alone. "App" means the systemd units under the
+user's app.slice that hold a window's process or its descendants. Which windows
+are on screen comes from the compositor, through one of the modules in backends/.
+
+Runs unprivileged: the user manager's cgroups belong to the user.
+"""
+
+import argparse
+import fcntl
+import glob
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+import traceback
+from collections import namedtuple
+
+import backends
+from backends.base import log
+
+NO_CAP = "max"
+WEIGHT_DEFAULT = "100"
+WEIGHT_VISIBLE = "200"
+WEIGHT_HIDDEN = "25"
+
+# Cap at 15/16 of an E core, so rounding can never land above its capacity
+# (util_fits_cpu() treats a task as fitting the core when uclamp.max <= capacity).
+CAP_NUM, CAP_DEN = 15, 16
+
+# One pegged thread can never show more than 1.0 cores, so "a full E core" has
+# to be detected a little below that.
+ENTER_CORES = 0.85
+ENTER_HOLD_S = 2.0
+# The same work needs only E/P of the CPU time once it runs on a P core. The
+# exit threshold is scaled by that ratio (times this margin), or a promoted app
+# would look idle at once and flip between the two states for ever.
+EXIT_MARGIN = 0.6
+EXIT_HOLD_S = 3.0
+TICK_S = 1
+# Longest interval one sample may count for (a stalled loop is not evidence).
+MAX_CREDIT_S = 1.5
+HOLD_EPSILON_S = 0.05
+
+PERFORMANCE, BALANCED, POWER_SAVER = "performance", "balanced", "power-saver"
+PROFILE_ALIASES = {
+    "balanced": BALANCED,
+    "power-saver": POWER_SAVER,
+    "low-power": POWER_SAVER,
+}
+
+VISIBLE, AUDIO, PROMOTED, CAPPED = "visible", "audio", "promoted", "capped"
+
+
+def normalize_profile(name):
+    """Unknown profiles get no caps."""
+    return PROFILE_ALIASES.get((name or "").strip(), PERFORMANCE)
+
+
+# --- CPU topology ------------------------------------------------------------
+
+Topology = namedtuple("Topology", "e_capacity p_capacity cap")
+
+
+def read_topology(cpu_root="/sys/devices/system/cpu"):
+    """Return the Topology, or None when all CPUs are equal (nothing to steer)."""
+    caps = []
+    for path in glob.glob(f"{cpu_root}/cpu[0-9]*/cpu_capacity"):
+        try:
+            with open(path) as f:
+                caps.append(int(f.read()))
+        except (OSError, ValueError):
+            pass
+    if not caps or min(caps) >= max(caps) or min(caps) <= 0:
+        return None
+    util = min(caps) * CAP_NUM // CAP_DEN
+    return Topology(min(caps), max(caps), f"{util * 100 / 1024:.2f}")
+
+
+def eas_blockers(cpu_root="/sys/devices/system/cpu"):
+    """Governors that keep energy-aware scheduling off (it needs schedutil)."""
+    found = set()
+    for path in glob.glob(f"{cpu_root}/cpufreq/policy*/scaling_governor"):
+        try:
+            with open(path) as f:
+                found.add(f.read().strip())
+        except OSError:
+            pass
+    return sorted(found - {"schedutil"})
+
+
+# --- which units may be touched ----------------------------------------------
+
+_APP_PREFIX = re.compile(r"^(?:app-|dbus-:[0-9.]+-)")
+# The desktop name that uwsm, GNOME, niri and others put in front of the app's.
+# Not when it is the name of the app: "app-niri-1234.scope", "gnome-shell".
+_DESKTOP = re.compile(
+    r"^(?:hyprland|sway|niri|i3|kde|xfce|gnome(?!-(?:shell|session|settings|keyring)))-"
+    r"(?![0-9a-f]+\.(?:scope|service)$)", re.IGNORECASE)
+# Compositors, panels, daemons: capping these would slow down the desktop itself.
+_NEVER = re.compile(
+    r"^(?:omarchy-|aurora-|hypr|start-hyprland|waybar|quickshell|uwsm|wayland-|"
+    r"pipewire|wireplumber|speakerguardd|xdg-|polkit|gnome-keyring|fcitx5|mako|"
+    r"swayosd|dbus-broker|org\.freedesktop\.|org\.a11y\.|"
+    r".*\.portal\.|.*xdg-desktop-portal|"
+    r"(?:org\.kde\.)?(?:kwin|plasmashell|plasma[-_]session|kded|krunner|ksmserver|"
+    r"kglobalaccel|kaccess|polkit-kde|xembedsniproxy|xwaylandvideobridge)|"
+    r"org\.gnome\.(?:shell|settingsdaemon|mutter)(?=[-@.])|"
+    r"gnome-(?:shell|session|settings)|gsd-|csd-|xfce4-(?:panel|session|notifyd)|xfsettingsd|"
+    r"(?:sway|swaybar|swaybg|swayidle|swaylock|swaync|swaync-client|swaynag|niri|"
+    r"i3|i3bar|i3blocks|i3status|i3status-rs|i3lock|mutter|muffin|cinnamon|marco|"
+    r"mate-panel|mate-session|metacity|compiz|xfwm4|xfdesktop|lxqt-panel|openbox|bspwm|"
+    r"sxhkd|awesome|picom|polybar|eww|ags|dunst|ibus-daemon|xwayland|xwayland-satellite|"
+    r"pulseaudio|nm-applet|blueman-applet)(?=[-@.]))", re.IGNORECASE)
+
+
+def unescape_unit(name):
+    return re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m[1], 16)), name)
+
+
+def _is_app_slice(name):
+    # app-app\x2d*: where systemd puts templated app units (app-x@y.service).
+    return name == "app-graphical.slice" or name.startswith(
+        ("app-dbus\\x2d", "app-app\\x2d"))
+
+
+def is_app_unit(name):
+    if not name.endswith((".scope", ".service")):
+        return False
+    plain = unescape_unit(name)
+    prefix = _APP_PREFIX.match(plain)
+    return bool(prefix) and not _NEVER.match(_DESKTOP.sub("", plain[prefix.end():]))
+
+
+def app_unit(path):
+    """Map a cgroup path relative to app.slice to its app unit, or None.
+
+    Sub-cgroups of a delegated unit map to the unit. Slices other than the known
+    app slices are somebody else's resource policy and are left alone.
+    """
+    parts = path.strip("/").split("/")
+    for i, part in enumerate(parts):
+        if part.endswith(".slice"):
+            if not _is_app_slice(part):
+                return None
+        else:
+            return "/".join(parts[:i + 1]) if is_app_unit(part) else None
+    return None
+
+
+# --- cgroup and /proc access -------------------------------------------------
+
+class Cgroups:
+    """The user's app.slice."""
+
+    def __init__(self, root, prefix):
+        self.root = root
+        self.prefix = prefix.rstrip("/") + "/"
+
+    @classmethod
+    def for_user(cls, uid):
+        rel = f"/user.slice/user-{uid}.slice/user@{uid}.service/app.slice"
+        return cls("/sys/fs/cgroup" + rel, rel)
+
+    def unit_of(self, cgroup):
+        if not cgroup or not cgroup.startswith(self.prefix):
+            return None
+        return app_unit(cgroup[len(self.prefix):])
+
+    def ident(self, rel):
+        try:
+            return os.stat(f"{self.root}/{rel}").st_ino
+        except OSError:
+            return None
+
+    def read(self, rel, knob):
+        try:
+            with open(f"{self.root}/{rel}/{knob}") as f:
+                return f.read().strip()
+        except OSError:
+            return None
+
+    def write(self, rel, knob, value):
+        with open(f"{self.root}/{rel}/{knob}", "w") as f:
+            f.write(value)
+
+    def usage_usec(self, rel):
+        for line in (self.read(rel, "cpu.stat") or "").splitlines():
+            if line.startswith("usage_usec "):
+                return int(line.split()[1])
+        return None
+
+    def _subdirs(self, path):
+        try:
+            with os.scandir(path) as it:
+                return [e.name for e in it if e.is_dir(follow_symlinks=False)]
+        except OSError:
+            return []
+
+    def units(self, rel="", slices=False):
+        for name in self._subdirs(f"{self.root}/{rel}"):
+            child = f"{rel}/{name}" if rel else name
+            if name.endswith(".slice"):
+                if _is_app_slice(name):
+                    if slices:
+                        yield child
+                    yield from self.units(child, slices)
+            elif is_app_unit(name):
+                yield child
+
+    def pids(self, rel):
+        out = [int(p) for p in (self.read(rel, "cgroup.procs") or "").split()]
+        for name in self._subdirs(f"{self.root}/{rel}"):
+            out += self.pids(f"{rel}/{name}")
+        return out
+
+
+class Proc:
+    def __init__(self, root="/proc"):
+        self.root = root
+
+    def stat(self, pid):
+        """(ppid, starttime), or None when the process is gone."""
+        try:
+            with open(f"{self.root}/{pid}/stat", "rb") as f:
+                rest = f.read().rpartition(b")")[2].split()
+            return int(rest[1]), int(rest[19])
+        except (OSError, IndexError, ValueError):
+            return None
+
+    def cgroup(self, pid):
+        try:
+            with open(f"{self.root}/{pid}/cgroup") as f:
+                for line in f:
+                    if line.startswith("0::"):
+                        return line[3:].rstrip("\n")
+        except OSError:
+            pass
+        return None
+
+
+# --- apps: windows -> units --------------------------------------------------
+
+class App:
+    def __init__(self, pid, start):
+        self.pid = pid
+        self.start = start
+        self.home = None     # unit of the window's own process
+        self.units = {}      # unit -> cgroup inode
+
+
+class Apps:
+    """Tracks which units each window process and its descendants occupy.
+
+    An app is remembered after its last window closes, for as long as its units
+    exist: closed to the tray is hidden too. Units that never had a window are
+    never considered.
+    """
+
+    def __init__(self, cgroups, proc):
+        self.cg = cgroups
+        self.proc = proc
+        self.apps = {}
+
+    def owner_of(self, pid, roots, stats=None):
+        """The nearest ancestor-or-self of pid in roots, or None."""
+        stats = {} if stats is None else stats
+        seen = set()
+        while pid > 1 and pid not in seen:
+            if pid in roots:
+                return pid
+            seen.add(pid)
+            if pid not in stats:
+                stats[pid] = self.proc.stat(pid)
+            if stats[pid] is None:
+                return None
+            pid = stats[pid][0]
+        return None
+
+    def is_stale(self, window_pids):
+        """True when a rescan is needed though no window came or went."""
+        return any(pid not in self.apps or
+                   self.apps[pid].home != self.cg.unit_of(self.proc.cgroup(pid))
+                   for pid in window_pids)
+
+    def rescan(self, window_pids):
+        stats = {}
+        apps = {}
+        for pid in set(self.apps) | set(window_pids):
+            stats[pid] = self.proc.stat(pid)
+            old = self.apps.get(pid)
+            if stats[pid] is None:
+                if old:
+                    apps[pid] = old
+                continue
+            start = stats[pid][1]
+            app = old if old and old.start == start else App(pid, start)
+            app.home = self.cg.unit_of(self.proc.cgroup(pid))
+            apps[pid] = app
+        alive = {pid for pid in apps if stats[pid] is not None}
+
+        found = {pid: set() for pid in alive}
+        for pid in alive:
+            if apps[pid].home:
+                found[pid].add(apps[pid].home)
+        for unit in self.cg.units():
+            for pid in self.cg.pids(unit):
+                owner = self.owner_of(pid, alive, stats)
+                if owner is not None:
+                    found[owner].add(unit)
+
+        for pid, app in apps.items():
+            units = found[pid] if pid in alive else set()
+            # Keep units whose processes outlived the one that had the window.
+            units |= {u for u, ino in app.units.items() if self.cg.ident(u) == ino}
+            app.units = {u: self.cg.ident(u) for u in units}
+        self.apps = {pid: app for pid, app in apps.items()
+                     if app.units or pid in window_pids}
+
+
+# --- audio -------------------------------------------------------------------
+
+AudioClient = namedtuple("AudioClient", "pid flatpak_instance flatpak_app")
+_STREAMS = ("Stream/Output/Audio", "Stream/Input/Audio")
+
+
+def _to_int(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+class AudioGraph:
+    """Follows `pw-dump --monitor` and reports clients with a running stream."""
+
+    decoder = json.JSONDecoder()
+
+    def __init__(self):
+        self.buf = bytearray()
+        self.streams = {}   # node id -> (client id, running)
+        self.clients = {}   # client id -> AudioClient
+
+    def feed(self, data):
+        """Consume output; returns True when at least one update was complete."""
+        done = False
+        start = max(0, len(self.buf) - 2)
+        self.buf += data
+        # Top-level arrays are the only thing pw-dump closes in column 0.
+        while (end := self.buf.find(b"\n]\n", start)) >= 0:
+            text = self.buf[:end + 2].decode("utf-8", "replace").strip()
+            del self.buf[:end + 3]
+            while text:    # an empty update may be a bare "[]" line in front
+                update, stop = self.decoder.raw_decode(text)
+                for obj in update:
+                    self._update(obj)
+                text = text[stop:].lstrip()
+            start = 0
+            done = True
+        return done
+
+    def _update(self, obj):
+        oid, info = obj.get("id"), obj.get("info")
+        if info is None:
+            self.streams.pop(oid, None)
+            self.clients.pop(oid, None)
+            return
+        props = info.get("props") or {}
+        kind = obj.get("type")
+        if kind == "PipeWire:Interface:Node":
+            if (props.get("media.class") or "").startswith(_STREAMS):
+                self.streams[oid] = (_to_int(props.get("client.id")),
+                                     info.get("state") == "running")
+        elif kind == "PipeWire:Interface:Client":
+            self.clients[oid] = self._client(props)
+
+    @staticmethod
+    def _client(props):
+        if props.get("client.api") != "pipewire-pulse":
+            return AudioClient(_to_int(props.get("pipewire.sec.pid")), None, None)
+        # For PulseAudio clients sec.pid is pipewire-pulse itself, and the pid a
+        # Flatpak reports is from its own pid namespace.
+        app = props.get("pipewire.access.portal.app_id")
+        if app:
+            return AudioClient(None, props.get("pipewire.access.portal.instance_id"), app)
+        return AudioClient(_to_int(props.get("application.process.id")), None, None)
+
+    def active(self):
+        return frozenset(self.clients[c] for c, running in self.streams.values()
+                         if running and c in self.clients)
+
+
+# --- sustained load ----------------------------------------------------------
+
+class LoadTracker:
+    """Decides which capped units have earned full speed."""
+
+    def __init__(self, exit_cores):
+        self.exit_cores = exit_cores
+        self.units = {}   # unit -> [time, usec, hot_s, cool_s, promoted]
+
+    def track(self, units, now, usage):
+        """Follow exactly these units, starting new ones from a fresh baseline."""
+        self.units = {u: self.units.get(u) or [now, usage(u), 0.0, 0.0, False]
+                      for u in units}
+
+    def is_promoted(self, unit):
+        return unit in self.units and self.units[unit][4]
+
+    def sample(self, now, usage):
+        """Take one sample of every unit; returns those that changed state."""
+        changed = []
+        for unit, s in self.units.items():
+            usec, last_t, last_usec = usage(unit), s[0], s[1]
+            dt = now - last_t
+            if dt <= 0:
+                continue
+            s[0], s[1] = now, usec
+            if usec is None or last_usec is None or usec < last_usec:
+                s[2] = s[3] = 0.0
+                continue
+            cores = (usec - last_usec) / 1e6 / dt
+            credit = min(dt, MAX_CREDIT_S)
+            s[2] = s[2] + credit if cores >= ENTER_CORES else 0.0
+            s[3] = s[3] + credit if cores < self.exit_cores else 0.0
+            if s[4]:
+                flip = s[3] >= EXIT_HOLD_S - HOLD_EPSILON_S
+            else:
+                flip = s[2] >= ENTER_HOLD_S - HOLD_EPSILON_S
+            if flip:
+                s[4] = not s[4]
+                s[2] = s[3] = 0.0
+                changed.append(unit)
+        return changed
+
+
+# --- applying it -------------------------------------------------------------
+
+class Enforcer:
+    """Writes the knobs and always knows how to put them back.
+
+    Original values go to the state file before the first write to a unit, so
+    `aurora-focus reset` can undo everything after a crash or SIGKILL.
+    """
+
+    KNOBS = ("cpu.uclamp.max", "cpu.weight")
+
+    def __init__(self, cgroups, state_path):
+        self.cg = cgroups
+        self.state_path = state_path
+        self.touched = {}   # unit -> {"ino": inode, knob: original value}
+        self.info = {}
+        self._saved = None
+
+    def _save(self):
+        doc = json.dumps({"touched": self.touched, **self.info}, sort_keys=True)
+        if doc == self._saved:
+            return
+        tmp = f"{self.state_path}.tmp"
+        with open(tmp, "w") as f:
+            f.write(doc)
+        os.replace(tmp, self.state_path)
+        self._saved = doc
+
+    def _set(self, unit, knob, value):
+        """Write if different. False only when the unit exists but refused."""
+        if self.cg.read(unit, knob) == value:
+            return True
+        try:
+            self.cg.write(unit, knob, value)
+        except OSError as e:
+            if self.cg.ident(unit) is None:
+                return True
+            log(f"{unit}: cannot set {knob}={value}: {e.strerror}")
+            return False
+        return True
+
+    def _restore(self, unit):
+        orig = self.touched[unit]
+        if self.cg.ident(unit) != orig["ino"]:
+            return True
+        return all([self._set(unit, k, orig[k]) for k in self.KNOBS if k in orig])
+
+    def apply(self, desired, info=None):
+        """desired: unit -> {knob: value}. Everything else is restored."""
+        for unit, orig in list(self.touched.items()):
+            if self.cg.ident(unit) != orig["ino"]:
+                del self.touched[unit]
+        # Speed-ups first: a window that just appeared should not wait.
+        for unit in [u for u in self.touched if u not in desired]:
+            if self._restore(unit):
+                del self.touched[unit]
+        for unit, knobs in desired.items():
+            if unit in self.touched:
+                continue
+            orig = {k: self.cg.read(unit, k) for k in knobs}
+            ino = self.cg.ident(unit)
+            if ino is not None and None not in orig.values():
+                self.touched[unit] = {"ino": ino, **orig}
+        self.info = info or {}
+        self._save()
+        order = sorted((u for u in desired if u in self.touched),
+                       key=lambda u: desired[u].get("cpu.uclamp.max", NO_CAP) != NO_CAP)
+        for unit in order:
+            for knob, value in desired[unit].items():
+                self._set(unit, knob, value)
+
+    def release(self, info=None):
+        self.apply({}, info)
+
+    def recover(self):
+        """Undo whatever an earlier instance left behind. False if some write failed."""
+        try:
+            with open(self.state_path) as f:
+                self.touched = dict(json.load(f)["touched"])
+        except FileNotFoundError:
+            self.touched = {}
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            log(f"unreadable state file ({e}); sweeping app.slice instead")
+            self.touched = {}
+        ok = all([self._restore(unit) for unit in self.touched])
+        # Nothing else in the session caps these units, so this catches anything
+        # that a lost state file would have hidden.
+        for unit in self.cg.units(slices=True):
+            if unit in self.touched:
+                continue
+            if self.cg.read(unit, "cpu.uclamp.max") not in (None, NO_CAP):
+                ok &= self._set(unit, "cpu.uclamp.max", NO_CAP)
+            if self.cg.read(unit, "cpu.weight") in (WEIGHT_VISIBLE, WEIGHT_HIDDEN):
+                ok &= self._set(unit, "cpu.weight", WEIGHT_DEFAULT)
+        self.touched = {}
+        self._saved = None
+        try:
+            os.unlink(self.state_path)
+        except FileNotFoundError:
+            pass
+        return ok
+
+
+# --- policy ------------------------------------------------------------------
+
+class Controller:
+    """All decisions, without any event loop. The caller feeds in what changed
+    and asks enforcing / wants_audio / wants_tick what to keep running."""
+
+    def __init__(self, cgroups, proc, enforcer, topology, runtime_dir="",
+                 clock=time.monotonic):
+        self.cg = cgroups
+        self.enforcer = enforcer
+        self.apps = Apps(cgroups, proc)
+        self.proc = proc
+        self.topology = topology
+        self.runtime_dir = runtime_dir
+        self.clock = clock
+        self.profile = PERFORMANCE
+        self.backend = None    # its name, for `status`
+        self.snap = None
+        self.audio = None      # None: not known yet
+        self.classes = {}      # unit -> VISIBLE | AUDIO | PROMOTED | CAPPED
+        exit_cores = 0.0
+        if topology:
+            exit_cores = (ENTER_CORES * EXIT_MARGIN *
+                          topology.e_capacity / topology.p_capacity)
+        self.load = LoadTracker(exit_cores)
+
+    @property
+    def enforcing(self):
+        return self.topology is not None and self.profile != PERFORMANCE
+
+    @property
+    def wants_audio(self):
+        return self.enforcing and any(c != VISIBLE for c in self.classes.values())
+
+    @property
+    def wants_tick(self):
+        return self.profile == BALANCED and any(
+            c in (CAPPED, PROMOTED) for c in self.classes.values())
+
+    def set_profile(self, name):
+        profile = normalize_profile(name)
+        if profile == self.profile:
+            return False
+        self.profile = profile
+        if not self.enforcing:
+            self.release()
+        elif self.snap:
+            self.reconcile()
+        return True
+
+    def set_audio(self, clients):
+        if clients != self.audio:
+            self.audio = clients
+            if self.enforcing and self.snap:
+                self.reconcile()
+
+    def set_snapshot(self, snap, rescan):
+        self.snap = snap
+        if rescan or self.apps.is_stale(snap.window_pids):
+            self.apps.rescan(snap.window_pids)
+        self.reconcile()
+
+    def release(self):
+        """Restore everything until the next snapshot."""
+        self.snap = None
+        self.classes = {}
+        self.load.units = {}
+        self.enforcer.release(self._info())
+
+    def tick(self):
+        changed = self.load.sample(self.clock(), self.cg.usage_usec)
+        if changed:
+            for unit in changed:
+                log(f"{unit}: " + ("sustained load, cap lifted"
+                    if self.load.is_promoted(unit) else "cooled down, capped again"))
+            self.reconcile()
+
+    def _audio_units(self):
+        """Units that hold a playing client, plus every unit of its app."""
+        units = set()
+        for client in self.audio:
+            pid = client.pid
+            if client.flatpak_app:
+                pid = self._flatpak_pid(client.flatpak_instance)
+                if pid is None:
+                    tag = f"-{client.flatpak_app}-"
+                    for app in self.apps.apps.values():
+                        units |= {u for u in app.units if tag in unescape_unit(u)}
+            if pid is None:
+                continue
+            unit = self.cg.unit_of(self.proc.cgroup(pid))
+            if unit:
+                units.add(unit)
+            owner = self.apps.owner_of(pid, self.apps.apps)
+            if owner is not None:
+                units |= set(self.apps.apps[owner].units)
+        return units
+
+    def _flatpak_pid(self, instance):
+        try:
+            with open(f"{self.runtime_dir}/.flatpak/{int(instance)}/pid") as f:
+                return int(f.read())
+        except (OSError, TypeError, ValueError):
+            return None
+
+    def classify(self):
+        visible, hidden = set(), set()
+        for pid, app in self.apps.apps.items():
+            (visible if pid in self.snap.visible_pids else hidden).update(app.units)
+        hidden -= visible
+        if self.audio is None:
+            audio = set(hidden)   # do not cap before we know who is playing
+        else:
+            playing = self._audio_units()
+            audio = set()
+            for app in self.apps.apps.values():
+                if playing & set(app.units):
+                    audio |= set(app.units)
+            audio &= hidden
+        quiet = hidden - audio
+        # Only balanced follows the load; power-saver never lifts a cap.
+        self.load.track(quiet if self.profile == BALANCED else (),
+                        self.clock(), self.cg.usage_usec)
+        classes = dict.fromkeys(visible, VISIBLE) | dict.fromkeys(audio, AUDIO)
+        for unit in quiet:
+            classes[unit] = PROMOTED if self.load.is_promoted(unit) else CAPPED
+        return classes
+
+    def desired(self, classes):
+        out = {}
+        for unit, cls in classes.items():
+            if cls == AUDIO:
+                continue   # original values
+            out[unit] = {
+                "cpu.uclamp.max": self.topology.cap if cls == CAPPED else NO_CAP,
+                "cpu.weight": WEIGHT_VISIBLE if cls == VISIBLE else WEIGHT_HIDDEN,
+            }
+            # Weights only compare siblings: a visible app inside a sub-slice
+            # competes with the rest of app.slice through the slice's weight.
+            if cls == VISIBLE and "/" in unit:
+                out[unit.split("/")[0]] = {"cpu.weight": WEIGHT_VISIBLE}
+        return out
+
+    def unmanaged(self):
+        """How many window processes live where nothing can be set."""
+        return sum(app.home is None for pid, app in self.apps.apps.items()
+                   if self.snap and pid in self.snap.window_pids)
+
+    def _info(self):
+        return {"profile": self.profile, "classes": self.classes, "backend": self.backend,
+                "unmanaged": self.unmanaged(),
+                "cap": self.topology.cap if self.topology else None}
+
+    def reconcile(self):
+        self.classes = self.classify()
+        self.enforcer.apply(self.desired(self.classes), self._info())
+
+
+# --- event loop --------------------------------------------------------------
+
+class Daemon:
+    PPD = "org.freedesktop.UPower.PowerProfiles"
+    PPD_PATH = "/org/freedesktop/UPower/PowerProfiles"
+    PROPS = "org.freedesktop.DBus.Properties"
+
+    def __init__(self, controller, backend_choice, platform_profile_glob, cpu_root):
+        from gi.repository import Gio, GLib
+        self.Gio, self.GLib = Gio, GLib
+        self.ctl = controller
+        self.backend_choice = backend_choice
+        self.profile_glob = platform_profile_glob
+        self.cpu_root = cpu_root
+        self.loop = GLib.MainLoop()
+        self.exit_code = 0
+        self.bus = None
+        self.ppd_profile = None
+        self.file_monitor = None
+        self.backend = None       # connected backend
+        self.pw = None            # pw-dump process
+        self.pw_src = 0
+        self.graph = None
+        self.pw_backoff = 2
+        self.backend_backoff = 1
+        self.tick_src = 0
+        self.retry = {}           # name -> source of a pending one-shot timer
+
+    def guarded(self, fn):
+        """PyGObject would print an exception and carry on with caps in place."""
+        def call(*args):
+            try:
+                return fn(*args)
+            except Exception:
+                traceback.print_exc()
+                self.stop(1)
+                return False
+        return call
+
+    def stop(self, code=0):
+        self.exit_code = code
+        self.loop.quit()
+        return False
+
+    def later(self, name, seconds, fn):
+        if name in self.retry:
+            return
+        def fire():
+            del self.retry[name]
+            fn()
+            return False
+        self.retry[name] = self.GLib.timeout_add_seconds(seconds, self.guarded(fire))
+
+    # power profile
+
+    def watch_profile(self):
+        Gio = self.Gio
+        try:
+            self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        except self.GLib.Error as e:
+            log(f"no system bus ({e.message}); using the platform profile")
+            self.profile_changed()
+            return
+        self.bus.signal_subscribe(
+            self.PPD, self.PROPS, "PropertiesChanged", self.PPD_PATH, self.PPD,
+            Gio.DBusSignalFlags.NONE, self.guarded(self.on_ppd_signal))
+        Gio.bus_watch_name_on_connection(
+            self.bus, self.PPD, Gio.BusNameWatcherFlags.NONE,
+            self.guarded(lambda *_: self.fetch_ppd()),
+            self.guarded(lambda *_: self.set_ppd(None)))
+
+    def fetch_ppd(self):
+        def done(bus, result):
+            try:
+                self.set_ppd(bus.call_finish(result).unpack()[0])
+            except self.GLib.Error as e:
+                log(f"power-profiles-daemon: {e.message}")
+                self.set_ppd(None)
+        self.bus.call(self.PPD, self.PPD_PATH, self.PROPS, "Get",
+                      self.GLib.Variant("(ss)", (self.PPD, "ActiveProfile")), None,
+                      self.Gio.DBusCallFlags.NO_AUTO_START, 5000, None, self.guarded(done))
+
+    def on_ppd_signal(self, _bus, _sender, _path, _iface, _signal, params):
+        if value := params.unpack()[1].get("ActiveProfile"):
+            self.set_ppd(value)
+
+    def set_ppd(self, profile):
+        self.ppd_profile = profile
+        self.profile_changed()
+
+    def platform_profile(self):
+        """Fallback without power-profiles-daemon. The kernel sends neither a
+        uevent nor a poll wakeup for writes to the class attribute, so watch it
+        with inotify."""
+        paths = sorted(glob.glob(self.profile_glob))
+        if not paths:
+            return None
+        if self.file_monitor is None:
+            self.file_monitor = self.Gio.File.new_for_path(paths[0]).monitor_file(
+                self.Gio.FileMonitorFlags.NONE, None)
+            self.file_monitor.connect(
+                "changed", self.guarded(lambda *_: self.profile_changed()))
+        try:
+            with open(paths[0]) as f:
+                return f.read()
+        except OSError:
+            return None
+
+    def profile_changed(self):
+        name = self.ppd_profile
+        if name is None:
+            name = self.platform_profile()
+        elif self.file_monitor:
+            self.file_monitor.cancel()
+            self.file_monitor = None
+        if self.ctl.set_profile(name):
+            log(f"profile {self.ctl.profile}")
+            if self.ctl.enforcing and (bad := eas_blockers(self.cpu_root)):
+                log(f"governor {', '.join(bad)} keeps energy-aware scheduling off: "
+                    "caps are set but will not move work to the E cores")
+        self.sync()
+
+    # windows
+
+    def open_backend(self):
+        if self.backend or not self.ctl.enforcing:
+            return
+        self.backend, reasons = backends.connect(
+            self.backend_choice, self.ctl.runtime_dir, self.guarded,
+            self.refresh, self.on_backend_lost)
+        if not self.backend:
+            if self.backend_backoff == 1:
+                log("no supported compositor found; nothing is touched"
+                    + "".join(f"\n  {r}" for r in reasons))
+            self.retry_backend()
+            return
+        log(f"backend {self.backend.name}")
+        self.ctl.backend = self.backend.name
+        self.refresh(rescan=True)
+
+    def retry_backend(self):
+        self.later("backend", self.backend_backoff, self.open_backend)
+        self.backend_backoff = min(self.backend_backoff * 2, 30)
+
+    def close_backend(self):
+        if self.backend:
+            self.backend.close()
+            self.backend = self.ctl.backend = None
+
+    def on_backend_lost(self):
+        log(f"{self.backend.name} went away")
+        self.close_backend()
+        self.ctl.release()
+        self.retry_backend()
+        self.sync()
+
+    def refresh(self, rescan):
+        if not self.backend or not self.ctl.enforcing:
+            return
+        try:
+            snap = self.backend.snapshot()
+        except (OSError, ValueError) as e:
+            log(f"{self.backend.name} query failed: {e}")
+            snap = None
+            self.later("query", 1, lambda: self.refresh(rescan=True))
+        if snap:
+            self.backend_backoff = 1
+            self.ctl.set_snapshot(snap, rescan)
+        else:
+            # Not knowing what is on screen means nothing may stay capped.
+            self.ctl.release()
+        self.sync()
+
+    # audio
+
+    def start_audio(self):
+        if self.pw or "pw" in self.retry or not self.ctl.wants_audio:
+            return
+        self.graph = AudioGraph()
+        try:
+            self.pw = subprocess.Popen(
+                ["pw-dump", "--monitor", "--no-colors"], stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+        except OSError as e:
+            log(f"pw-dump: {e.strerror}; hidden apps stay uncapped")
+            self.audio_retry()
+            return
+        os.set_blocking(self.pw.stdout.fileno(), False)
+        IO = self.GLib.IOCondition
+        self.pw_src = self.GLib.unix_fd_add_full(
+            self.GLib.PRIORITY_DEFAULT, self.pw.stdout.fileno(),
+            IO.IN | IO.HUP | IO.ERR, self.guarded(self.on_audio))
+
+    def stop_audio(self):
+        if self.pw_src:
+            self.GLib.source_remove(self.pw_src)
+            self.pw_src = 0
+        if self.pw:
+            self.pw.kill()
+            self.pw.wait()
+            self.pw.stdout.close()
+            self.pw = None
+        self.graph = None
+        self.ctl.set_audio(None)
+
+    def audio_retry(self):
+        self.later("pw", self.pw_backoff, self.start_audio)
+        self.pw_backoff = min(self.pw_backoff * 2, 60)
+
+    def on_audio(self, *_):
+        updated = False
+        try:
+            while (data := self.pw.stdout.read(65536)) is not None:
+                if not data:
+                    raise EOFError("pw-dump exited")
+                updated |= self.graph.feed(data)
+        except (EOFError, OSError, ValueError) as e:
+            log(f"audio state lost ({e}); hidden apps stay uncapped until it is back")
+            self.pw_src = 0
+            self.stop_audio()
+            self.audio_retry()
+            self.sync()
+            return False
+        if updated:
+            self.pw_backoff = 2
+            self.ctl.set_audio(self.graph.active())
+            self.sync()
+        return True
+
+    # what has to be running right now
+
+    def sync(self):
+        if not self.ctl.enforcing:
+            self.close_backend()
+            self.stop_audio()
+            for src in self.retry.values():
+                self.GLib.source_remove(src)
+            self.retry.clear()
+            self.backend_backoff, self.pw_backoff = 1, 2
+        else:
+            if not self.backend and "backend" not in self.retry:
+                self.open_backend()
+            self.start_audio()
+        if self.ctl.wants_tick and not self.tick_src:
+            self.tick_src = self.GLib.timeout_add_seconds(TICK_S, self.guarded(self.on_tick))
+        elif not self.ctl.wants_tick and self.tick_src:
+            self.GLib.source_remove(self.tick_src)
+            self.tick_src = 0
+
+    def on_tick(self):
+        self.ctl.tick()
+        return True
+
+    def run(self):
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            self.GLib.unix_signal_add(self.GLib.PRIORITY_HIGH, sig, self.stop, 0)
+        try:
+            # Let the kernel fold the 1 s sample into other wakeups.
+            with open("/proc/self/timerslack_ns", "w") as f:
+                f.write("100000000")
+        except OSError:
+            pass
+        try:
+            self.guarded(self.watch_profile)()
+            if not self.exit_code:
+                self.loop.run()
+        finally:
+            self.close_backend()
+            self.stop_audio()
+            self.ctl.release()
+        return self.exit_code
+
+
+# --- commands ----------------------------------------------------------------
+
+def lock_instance(state_path):
+    f = open(state_path + ".lock", "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
+
+
+def cmd_run(args, cg, state_path):
+    lock = lock_instance(state_path)
+    if lock is None:
+        log("already running")
+        return 1
+    if not os.path.exists(f"{cg.root}/cpu.uclamp.max"):
+        log(f"{cg.root}: no cpu.uclamp.max (kernel needs CONFIG_UCLAMP_TASK_GROUP)")
+        return 1
+    topology = read_topology(args.cpu_root)
+    if topology is None:
+        log("all CPUs have the same capacity: nothing to do")
+    enforcer = Enforcer(cg, state_path)
+    enforcer.recover()
+    backends.clean_up(args.runtime_dir)
+    ctl = Controller(cg, Proc(args.proc_root), enforcer, topology, args.runtime_dir)
+    ctl.release()    # writes the state file, so status works from the start
+    return Daemon(ctl, args.backend, args.platform_profile, args.cpu_root).run()
+
+
+def cmd_reset(args, cg, state_path):
+    lock = lock_instance(state_path)
+    if lock is None:
+        log("the daemon is running; stop it instead")
+        return 1
+    ok = Enforcer(cg, state_path).recover()
+    backends.clean_up(args.runtime_dir)
+    return 0 if ok else 1
+
+
+def print_unmanaged(cg, count, classes):
+    """Say which apps cannot be steered; the README's Requirements say why."""
+    if count:
+        print(f"{count} processes with windows are outside app.slice: left alone")
+    bare = [u for u in classes if cg.read(u, "cpu.uclamp.max") is None]
+    if bare:
+        print(f"{len(bare)} units have no cpu.uclamp.max yet: left alone until restarted")
+
+
+def cmd_status(args, cg, state_path):
+    try:
+        with open(state_path) as f:
+            state = json.load(f)
+    except FileNotFoundError:
+        print("not running")
+        return 3
+    print(f"profile {state['profile']}, backend {state['backend']}, "
+          f"E-core cap {state['cap']} %")
+    if bad := eas_blockers(args.cpu_root):
+        print(f"governor {', '.join(bad)}: energy-aware scheduling is off")
+    for unit, cls in sorted(state["classes"].items(), key=lambda kv: (kv[1], kv[0])):
+        print(f"{cls:9} uclamp.max={cg.read(unit, 'cpu.uclamp.max')} "
+              f"weight={cg.read(unit, 'cpu.weight')}  {unescape_unit(unit)}")
+    print_unmanaged(cg, state["unmanaged"], state["classes"])
+    return 0
+
+
+class _ReadOnly:
+    """Stands in for the Enforcer in `plan`."""
+    desired = {}
+
+    def apply(self, desired, info=None):
+        self.desired = desired
+
+    def release(self, info=None):
+        self.desired = {}
+
+
+def look_once(choice, runtime_dir):
+    """Connect, wait for the first snapshot, disconnect. Returns (name, snapshot)."""
+    from gi.repository import GLib
+    loop = GLib.MainLoop()
+    backend, reasons = backends.connect(choice, runtime_dir, lambda fn: fn,
+                                        lambda rescan: loop.quit(), loop.quit)
+    if backend is None:
+        log("no supported compositor found" + "".join(f"\n  {r}" for r in reasons))
+        return None, None
+    try:
+        snap = backend.snapshot()
+        if snap is None:
+            GLib.timeout_add_seconds(3, loop.quit)
+            loop.run()
+            snap = backend.snapshot()
+        if snap is None:
+            log(f"{backend.name} does not say which windows are on screen")
+        return backend.name, snap
+    finally:
+        backend.close()
+
+
+def cmd_plan(args, cg, _state_path):
+    """Print what the daemon would do right now. Changes no app."""
+    ctl = Controller(cg, Proc(args.proc_root), _ReadOnly(),
+                     read_topology(args.cpu_root), args.runtime_dir)
+    if not ctl.topology:
+        log("all CPUs have the same capacity: nothing to do")
+        return 1
+    name, snap = look_once(args.backend, args.runtime_dir)
+    if snap is None:
+        return 1
+    ctl.set_profile(args.profile)
+    graph = AudioGraph()
+    graph.feed(subprocess.run(["pw-dump", "--no-colors"], stdout=subprocess.PIPE,
+                              timeout=10, check=True).stdout)
+    ctl.audio = graph.active()
+    if ctl.enforcing:
+        ctl.set_snapshot(snap, rescan=True)
+    print(f"backend {name}: {len(snap.window_pids)} processes with windows, "
+          f"{len(snap.visible_pids)} of them on screen")
+    print(f"profile {ctl.profile}, E-core cap {ctl.topology.cap} %, "
+          f"exit threshold {ctl.load.exit_cores:.2f} cores, "
+          f"timer {'on' if ctl.wants_tick else 'off'}")
+    for unit, knobs in sorted(ctl.enforcer.desired.items()):
+        print(f"{ctl.classes.get(unit, 'slice'):9} {knobs}  {unescape_unit(unit)}")
+    for unit in sorted(u for u, c in ctl.classes.items() if c == AUDIO):
+        print(f"{AUDIO:9} left alone  {unescape_unit(unit)}")
+    print_unmanaged(cg, ctl.unmanaged(), ctl.classes)
+    return 0
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(
+        description="Keep apps that are not on screen on the efficiency cores.")
+    p.add_argument("command", choices=("run", "reset", "status", "plan"))
+    p.add_argument("--backend", default="auto", choices=("auto", *backends.BACKENDS),
+                   help="where to learn which windows are on screen (default: detect)")
+    p.add_argument("--profile", default=BALANCED, help="profile to assume (plan only)")
+    # For the tests.
+    p.add_argument("--app-slice", help=argparse.SUPPRESS)
+    p.add_argument("--app-prefix", help=argparse.SUPPRESS)
+    p.add_argument("--proc-root", default="/proc", help=argparse.SUPPRESS)
+    p.add_argument("--cpu-root", default="/sys/devices/system/cpu", help=argparse.SUPPRESS)
+    p.add_argument("--platform-profile", help=argparse.SUPPRESS,
+                   default="/sys/class/platform-profile/*/profile")
+    p.add_argument("--runtime-dir", help=argparse.SUPPRESS,
+                   default=os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    args = p.parse_args(argv)
+    if args.app_slice:
+        cg = Cgroups(args.app_slice, args.app_prefix)
+    else:
+        cg = Cgroups.for_user(os.getuid())
+    state_dir = f"{args.runtime_dir}/aurora-focus"
+    if args.command in ("run", "reset"):
+        os.makedirs(state_dir, mode=0o700, exist_ok=True)
+    return {"run": cmd_run, "reset": cmd_reset, "status": cmd_status,
+            "plan": cmd_plan}[args.command](args, cg, f"{state_dir}/state.json")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

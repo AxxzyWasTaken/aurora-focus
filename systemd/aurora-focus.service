@@ -1,0 +1,20 @@
+[Unit]
+Description=Keep apps that are not on screen on the efficiency cores
+PartOf=graphical-session.target
+After=graphical-session.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+ExecStart=%h/.local/lib/aurora-focus/aurora-focus run
+# Runs after every kind of exit, SIGKILL included.
+ExecStopPost=%h/.local/lib/aurora-focus/aurora-focus reset
+Restart=always
+RestartSec=2
+TimeoutStopSec=5
+# Outside app.slice, so the helper can never land under its own caps.
+Slice=session.slice
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=graphical-session.target

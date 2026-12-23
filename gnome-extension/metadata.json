@@ -1,0 +1,7 @@
+{
+  "uuid": "aurora-focus@axxzywastaken.github.io",
+  "name": "Aurora Focus",
+  "description": "Tells the aurora-focus daemon which processes have a window on screen. No titles, no contents.",
+  "shell-version": ["48", "49", "50", "51"],
+  "url": "https://github.com/AxxzyWasTaken/aurora-focus"
+}

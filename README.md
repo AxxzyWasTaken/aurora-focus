@@ -1,0 +1,166 @@
+# aurora-focus
+
+A small, unprivileged daemon that keeps apps you cannot see on the efficiency cores, and gives them the fast cores back the moment you look at them, they play audio, or they have real work to do.
+
+It works with **Hyprland, Sway, i3, niri, KDE Plasma, GNOME and EWMH window managers on X11**, on any Linux machine with two kinds of CPU cores. It was written for Apple Silicon ([Aurora](https://github.com/aurora-silicon)).
+
+- **Keeps your kernel scheduler.** It only sets two standard cgroup knobs on your own apps. No `sched_ext`, no kernel patches, no root.
+- **Follows the power profile**, never AC or battery state. `performance` means hands off.
+- **Sleeps when nothing changes.** Every backend is event-driven; none of them polls.
+- **Cleans up.** Original values are saved before the first write and restored on exit, crash and `SIGKILL`.
+
+## Supported desktops
+
+| Backend | Desktop | How it knows what is on screen | Tested with |
+|---|---|---|---|
+| `hyprland` | Hyprland | event and request sockets | **real hardware**: 0.57 on an Apple M4 Max |
+| `sway` | Sway | i3 IPC | real compositor, headless: 1.12 |
+| `i3` | i3 | i3 IPC, plus the X server for pids | real window manager, headless: 4.25 |
+| `niri` | niri | JSON event stream | real compositor, nested: 26.04 |
+| `kwin` | KDE Plasma 6 | a KWin script, loaded over D-Bus only while needed | real compositor, headless: KWin 6.8 (Wayland) |
+| `gnome` | GNOME 48 – 51 | the small extension in [`gnome-extension/`](gnome-extension) | real compositor, headless: 51 (Wayland) |
+| `x11` | Openbox, bspwm, xfwm4 and other EWMH window managers | X11 events and window properties | real window managers, headless: Openbox 3.6, bspwm 0.9, xfwm4 4.20, i3 |
+| `x11` | Cinnamon, MATE, GNOME on X11 | the same, going by the desktop number | protocol only: a real X server with a simulated window manager |
+
+"Headless" means [`tests/live.sh`](tests/live.sh) starts the real program, opens real windows, moves them around and checks what the daemon writes, but into a fake cgroup tree. Only Hyprland has had daily use on real hardware so far. Reports from the others are welcome.
+
+The backend is picked at runtime: the one that matches `$XDG_CURRENT_DESKTOP` first, then whichever answers, with X11 last. `aurora-focus run --backend NAME` overrides it.
+
+- **GNOME needs the extension.** `org.gnome.Shell.Introspect` turns ordinary programs away and reports no pids. The extension sends only window id, pid and on-screen yes/no; no titles. Without it nothing is touched.
+- **Not supported:** COSMIC, river, labwc, Wayfire and other compositors whose window-list protocols do not say which process a window belongs to, and Plasma 5. Under Xwayland the X11 backend refuses to run, because it would see only some of the windows.
+
+## How it works
+
+```
+ compositor event ──► which windows are on screen?        backends/*
+        │
+        ▼
+ window pid ──► systemd unit under app.slice ──► app      children in other units included
+        │
+        ▼
+ on screen? ─── playing audio? ─── sustained load?        power profile, pw-dump, cpu.stat
+        │
+        ▼
+ cpu.uclamp.max + cpu.weight ──► the kernel's EAS picks an E core
+```
+
+**1. Visibility.** A backend waits for its compositor to report a change, then answers two questions: which processes own windows, and which of those have one on a workspace that some monitor is showing. Background tabs, minimized windows and scratchpads are not on screen. A window that is merely covered by another one still counts as visible. In doubt the answer is "visible", which never slows anything down.
+
+**2. Windows to apps.** Each pid is mapped to its systemd unit through `/proc/PID/cgroup`, and so are its descendants, since browsers and Electron apps often have helpers in another unit. An app is hidden only when *none* of its windows is on screen. An app closed to the tray is hidden too. Compositors, panels, portals, audio daemons and anything that never had a window are off limits.
+
+**3. Audio.** A hidden app with a running playback or recording stream is left alone, so music and calls are never throttled. That comes from `pw-dump --monitor`, which runs only while something is hidden. Until the audio state is known, nothing is capped.
+
+**4. Two knobs.**
+
+| Power profile | On screen | Hidden | Hidden with audio |
+|---|---|---|---|
+| `performance` | untouched | untouched | untouched |
+| `balanced` | `weight` 200 | capped, `weight` 25; cap lifted under sustained load | untouched |
+| `power-saver` | `weight` 200 | capped, `weight` 25 | untouched |
+
+`cpu.weight` decides who goes first when a core is contested. `cpu.uclamp.max` is what moves work: it limits how much CPU a task *appears* to need. When a task wakes up, energy-aware scheduling asks `util_fits_cpu()` which cores are big enough. With `uclamp.max` at or below the capacity of an E core, the answer includes the E cores however busy the task is, and EAS takes the most efficient core that fits. The cap is 15/16 of the smallest `cpu_capacity` in sysfs, so that rounding never lands above it: 359 of 1024, or 35.06 %, on an M4 Max with its E cores at 383. It is a hint and not a pin: on an overloaded machine a capped task may still get a P core.
+
+**5. Racing to idle.** Holding a long compile on an E core costs time and often energy too. In `balanced`, the daemon therefore reads each hidden app's `cpu.stat` once a second:
+
+```
+            ≥ 0.85 cores for 2 s
+  CAPPED ─────────────────────────► PROMOTED      cap lifted, weight stays 25
+         ◄─────────────────────────
+            < 0.19 cores for 3 s                  (on an M4 Max)
+```
+
+The two thresholds are far apart for a reason. Work that saturates an E core needs only `E_cap / P_cap` of the CPU time once it runs on a P core: 383/1024 = 0.37 on an M4 Max. With one threshold for both directions, the promoted app would look idle, be capped, saturate the E core again, and flip for ever. So the exit threshold is
+
+```
+0.85 × EXIT_MARGIN × (E_cap / P_cap)  =  0.85 × 0.6 × 0.37  =  0.19 cores
+```
+
+An app that saturates an E core stays above 0.85 × 0.37 = 0.32 cores on a P core, well clear of it. The margin of 0.6 covers noise and work that speeds up by more than the capacities suggest.
+
+**6. Undo.** Original values go to a state file before the first write. `ExecStopPost=` runs `aurora-focus reset` after every kind of exit, so even `SIGKILL` leaves nothing capped. If the compositor goes away or gives an answer that makes no sense, all caps are lifted until it is back.
+
+## Benchmarks & overhead
+
+**On an Apple M4 Max**, Hyprland, 6 processes with windows, medians of 300 runs. Reading and deciding only, without the cgroup writes:
+
+| | Back to back | After a 10 ms pause |
+|---|---|---|
+| Workspace switch (query and decide) | 0.16 ms | 0.33 ms |
+| Window opened or closed (also rescans processes) | 0.61 ms | 1.6 ms |
+| Load sample, once a second while something is capped in `balanced` | 0.02 ms | 0.07 ms |
+
+The second column is closer to real use, where caches and clocks have cooled down. Memory: 42 MB resident, 25 MB of it private; most of that is Python and GLib.
+
+**From event to cgroup file**, on the whole daemon with [`tests/bench.py`](tests/bench.py): 10 apps with 20 windows, all changing on every switch, simulated compositors, on an x86-64 desktop CPU:
+
+| | Median | 95th percentile | CPU time |
+|---|---|---|---|
+| Hyprland | 0.95 ms | 1.5 ms | 0.80 ms |
+| Sway | 1.3 ms | 1.8 ms | 0.97 ms |
+| niri | 0.89 ms | 1.4 ms | 0.81 ms |
+
+| Nothing happening | Wakeups per second | CPU time per second |
+|---|---|---|
+| `performance` | 0 | 0 |
+| `balanced`, everything on screen | 0 | 0 |
+| `power-saver`, 5 apps capped | 0 | 0 |
+| `balanced`, 5 apps capped | 1 | 0.23 ms |
+
+The last line is the once-a-second load sample. If no supported compositor is running at all, the daemon looks for one every 30 s.
+
+**Power:** no numbers yet. Multi-app A/B measurements on an Apple M4 Max will be added here once they have been run on a clean, idle desktop. To measure your own laptop, on battery and with a few busy apps on another workspace:
+
+```sh
+tests/power-ab.sh        # alternates off and on for about 12 minutes, prints the average of each
+```
+
+## Requirements
+
+- Two kinds of CPU cores, and a kernel with `CONFIG_UCLAMP_TASK_GROUP` and energy-aware scheduling. EAS needs the `schedutil` governor; `aurora-focus status` warns about any other.
+- Python 3.9 or later with PyGObject, `pw-dump` from PipeWire, and a systemd user session.
+- **Apps in their own systemd units.** GNOME, Plasma and niri (started as a session) do that by themselves. On Hyprland and Sway, use [uwsm](https://github.com/Vladimir-csp/uwsm). Elsewhere, start apps with `systemd-run --user --scope --unit=app-NAME-$$ COMMAND`. Apps that share the login session's scope cannot be steered; `status` tells you how many there are.
+
+## Install
+
+As your desktop user, not root:
+
+```sh
+./install.sh
+```
+
+Apps that are already running may have no `cpu.uclamp.max` yet. systemd adds it when the next app starts next to them, thanks to a drop-in that asks for CPU control at the default weight.
+
+```sh
+aurora-focus status                      # profile, backend and what is set on each app
+aurora-focus plan                        # what it would do now; changes no app
+aurora-focus plan --profile power-saver
+~/.local/lib/aurora-focus/uninstall.sh
+```
+
+If your compositor does not start `graphical-session.target`, add `systemctl --user start aurora-focus` to its startup commands. On X11 the systemd user manager must know `DISPLAY` and `XAUTHORITY` (`systemctl --user import-environment DISPLAY XAUTHORITY`).
+
+## Tests
+
+```sh
+tests/run.sh             # about 15 s, no compositor needed
+tests/live.sh            # the real compositors, headless; skips what is not installed
+```
+
+`run.sh` covers the policy, every protocol, and the whole daemon with fake compositors, wakeup counts and `SIGKILL` included. It needs `dbus-daemon`; the X11 and KWin script tests also want `Xvfb` and `node`, and are skipped without them.
+
+A new backend is one class with `connect()`, `snapshot()` and `close()`; see [`backends/base.py`](backends/base.py).
+
+## Known limits
+
+- `cpu.weight` only compares siblings, so apps in different slices do not compete exactly 8:1.
+- Load is counted per app: five hidden tabs at 20 % each are one busy core.
+- On Sway and i3, a layout changed by a script instead of a key binding is noticed at the next window event.
+- On niri, columns scrolled out of view on the current workspace count as visible.
+
+## Credits
+
+The idea of placing apps by whether their window is visible comes from [Tachi Focus](https://github.com/valkyr-rs/tachi-packages) by [@valkyr-rs](https://github.com/valkyr-rs).
+
+## License
+
+MIT, see [LICENSE](LICENSE).
