@@ -110,7 +110,14 @@ The second column is closer to real use, where caches and clocks have cooled dow
 
 The last line is the once-a-second load sample. If no supported compositor is running at all, the daemon looks for one every 30 s.
 
-**Power:** no numbers yet. Multi-app A/B measurements on an Apple M4 Max will be added here once they have been run on a clean, idle desktop. To measure your own laptop, on battery and with a few busy apps on another workspace:
+**Power & E-core steering (measured on an Apple M4 Max J616C, `balanced` profile, `schedutil`, SMC `Total System Power`, alternating off/on rounds):**
+
+| Hidden workload on another workspace | `aurora-focus` off | `aurora-focus` on | Delta | Hidden-app E-core residency |
+|---|---|---|---|---|
+| Light fixed-work periodic timer (identical work, 4 Hz bursts, 3 alternating rounds) | 3.256 W | 3.158 W | **-0.098 W (-3.0%)** | 2.2% → **97.8%** |
+| Heavy bursty hidden loop (50%-duty JS/animation-style bursts, 4 alternating rounds) | 9.667 W | 3.713 W | **-5.954 W (-61.6%)** | P-core boost → **E-core capped** |
+
+The fixed-work row measures pure energy efficiency for identical work (moving a light hidden timer from P-cores onto E-cores); the heavy bursty row shows what happens when a hidden web/Electron app spins a time-bounded loop that would otherwise ramp a P-cluster to high clocks. To measure your own laptop on battery with the apps you actually run:
 
 ```sh
 tests/power-ab.sh        # alternates off and on for about 12 minutes, prints the average of each
