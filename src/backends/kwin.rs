@@ -68,7 +68,6 @@ fn parse_window_payload(payload: &str) -> Result<(WindowKeySet, Snapshot), Strin
 pub struct KWin {
     bus: Option<DbusConn>,
     kwin_owner: String,
-    match_rule: Option<String>,
     script: Option<PathBuf>,
     ids: Option<WindowKeySet>,
     snap: Option<Snapshot>,
@@ -92,17 +91,18 @@ impl KWin {
     }
 
     fn connect_with_bus(runtime_dir: &str, mut bus: DbusConn) -> Result<Option<Self>, String> {
+        // Subscribe to NameOwnerChanged BEFORE querying the current owner so a
+        // KWin restart in between cannot leave us with a stale owner name.
+        let rule = match_rule_name_owner_changed(KWIN);
+        bus.add_match(&rule).map_err(|e| e.to_string())?;
+
         let Some(kwin_owner) = bus.get_name_owner(KWIN).map_err(|e| e.to_string())? else {
             return Ok(None);
         };
 
-        let rule = match_rule_name_owner_changed(KWIN);
-        bus.add_match(&rule).map_err(|e| e.to_string())?;
-
         let mut backend = Self {
             bus: Some(bus),
             kwin_owner,
-            match_rule: Some(rule),
             script: None,
             ids: None,
             snap: None,
@@ -378,14 +378,10 @@ impl Backend for KWin {
     }
 
     fn close(&mut self) {
-        if let Some(rule) = self.match_rule.take()
-            && let Some(bus) = self.bus.as_mut()
-        {
-            let _ = bus.remove_match(&rule);
-        }
         if let Some(path) = self.script.take() {
             Self::unload(self.bus.as_mut(), &path);
         }
+        // Closing the D-Bus connection automatically removes all match rules.
         self.bus = None;
     }
 }

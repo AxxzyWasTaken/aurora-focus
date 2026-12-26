@@ -362,13 +362,20 @@ impl Hyprland {
         sock.read_to_end(&mut self.query_buf)
             .map_err(|e| format!("read reply: {e}"))?;
 
-        match std::str::from_utf8(&self.query_buf) {
-            Ok(s) => serde_json::from_str(s).map_err(|e| format!("invalid json: {e}")),
+        let parsed = match std::str::from_utf8(&self.query_buf) {
+            Ok(s) => serde_json::from_str(s),
             Err(_) => {
                 let lossy = String::from_utf8_lossy(&self.query_buf);
-                serde_json::from_str(&lossy).map_err(|e| format!("invalid json: {e}"))
+                serde_json::from_str(&lossy)
             }
-        }
+        };
+        parsed.map_err(|e| {
+            if e.is_data() {
+                format!("fatal: unexpected json schema: {e}")
+            } else {
+                format!("invalid json: {e}")
+            }
+        })
     }
 }
 
@@ -621,14 +628,12 @@ mod tests {
             }
         });
 
+        let (tx, rx) = std::sync::mpsc::channel::<&'static [u8]>();
         let ev_thread = thread::spawn(move || {
             let (mut conn, _) = ev_listener.accept().unwrap();
-            conn.write_all(b"activewindowv2>>aa\n").unwrap();
-            thread::sleep(Duration::from_millis(30));
-            conn.write_all(b"workspace>>2\n").unwrap();
-            thread::sleep(Duration::from_millis(30));
-            conn.write_all(b"openwindow>>cc,1,foot,foot\n").unwrap();
-            thread::sleep(Duration::from_millis(30));
+            while let Ok(msg) = rx.recv() {
+                conn.write_all(msg).unwrap();
+            }
             drop(conn);
         });
 
@@ -645,16 +650,29 @@ mod tests {
         assert_eq!(snap.visible_pids, [100].into());
         assert_eq!(queries.load(Ordering::SeqCst), 2);
 
-        // Wait briefly for first event (focus on already-visible window -> None)
-        thread::sleep(Duration::from_millis(15));
+        let wait_readable = |fd: RawFd| {
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, 2000) };
+            assert!(rc > 0, "expected readable socket");
+        };
+
+        // First event: focus on already-visible window -> None
+        tx.send(b"activewindowv2>>aa\n").unwrap();
+        wait_readable(backend.raw_fd().unwrap());
         assert_eq!(backend.on_readable(), BackendChange::None);
 
         // Next event -> Refresh
-        thread::sleep(Duration::from_millis(30));
+        tx.send(b"workspace>>2\n").unwrap();
+        wait_readable(backend.raw_fd().unwrap());
         assert_eq!(backend.on_readable(), BackendChange::Refresh);
 
         // Next event -> Rescan
-        thread::sleep(Duration::from_millis(30));
+        tx.send(b"openwindow>>cc,1,foot,foot\n").unwrap();
+        wait_readable(backend.raw_fd().unwrap());
         assert_eq!(backend.on_readable(), BackendChange::Rescan);
 
         // Broken reply -> snapshot error
@@ -662,7 +680,9 @@ mod tests {
         assert!(backend.snapshot().is_err());
 
         // EOF -> Lost + closed
+        drop(tx);
         ev_thread.join().unwrap();
+        wait_readable(backend.raw_fd().unwrap());
         assert_eq!(backend.on_readable(), BackendChange::Lost);
         assert!(backend.raw_fd().is_none());
 

@@ -101,7 +101,8 @@ impl Epoll {
                     if rem.is_zero() {
                         0
                     } else {
-                        rem.as_millis().clamp(1, i32::MAX as u128) as i32
+                        // Round up to whole ms so we never wake sub-ms early and spin.
+                        rem.as_nanos().div_ceil(1_000_000).clamp(1, i32::MAX as u128) as i32
                     }
                 }
                 (Some(_), None) => -1,
@@ -195,6 +196,12 @@ impl SignalFd {
 
     pub fn raw_fd(&self) -> RawFd {
         self.fd.as_raw_fd()
+    }
+
+    /// Leave the masked signals blocked when dropped (used during daemon shutdown
+    /// so a second signal cannot terminate cleanup/exit with a non-zero signal status).
+    pub fn keep_blocked_on_drop(&mut self) {
+        self.unblock_on_drop.clear();
     }
 
     /// Drain all pending signals without blocking.
@@ -388,16 +395,25 @@ impl ProfileWatcher {
                     if (ev.mask & (libc::IN_MODIFY | libc::IN_CLOSE_WRITE)) != 0 {
                         changed = true;
                     }
-                } else if Some(ev.wd) == self.dir_wd && name_len > 0 {
-                    let name_bytes = &buf.0[offset + hdr_size..offset + step];
-                    let actual_name = match CStr::from_bytes_until_nul(name_bytes) {
-                        Ok(c) => c.to_bytes(),
-                        Err(_) => name_bytes,
-                    };
-                    if actual_name == self.file_name.as_slice() {
-                        changed = true;
-                        if (ev.mask & (libc::IN_CREATE | libc::IN_MOVED_TO)) != 0 {
-                            reattach_file = true;
+                } else if Some(ev.wd) == self.dir_wd {
+                    if (ev.mask & libc::IN_IGNORED) != 0 {
+                        self.dir_wd = None;
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "watched directory removed",
+                        ));
+                    }
+                    if name_len > 0 {
+                        let name_bytes = &buf.0[offset + hdr_size..offset + step];
+                        let actual_name = match CStr::from_bytes_until_nul(name_bytes) {
+                            Ok(c) => c.to_bytes(),
+                            Err(_) => name_bytes,
+                        };
+                        if actual_name == self.file_name.as_slice() {
+                            changed = true;
+                            if (ev.mask & (libc::IN_CREATE | libc::IN_MOVED_TO)) != 0 {
+                                reattach_file = true;
+                            }
                         }
                     }
                 }
@@ -638,6 +654,85 @@ impl TimerWheel {
 // ---------------------------------------------------------------------------
 // Timer slack helper
 // ---------------------------------------------------------------------------
+
+/// Pure in-process deadline wheel driven via [`Epoll::wait`] timeout.
+///
+/// Unlike `timerfd`, `epoll_wait` timeouts obey `PR_SET_TIMERSLACK` so the Linux
+/// kernel coalesces periodic 1 s ticks with other system wakeups. When no tick or
+/// one-shot timer is armed, [`next_timeout`](Self::next_timeout) returns `None`
+/// (infinite sleep, zero wakeups).
+#[derive(Debug, Default)]
+pub struct DeadlineWheel {
+    tick_interval: Option<Duration>,
+    next_tick: Option<Instant>,
+    oneshots: HashMap<String, Instant>,
+}
+
+impl DeadlineWheel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_tick(&mut self, interval: Option<Duration>) {
+        let normalized = interval.map(|d| d.max(Duration::from_millis(1)));
+        if self.tick_interval == normalized {
+            return;
+        }
+        self.tick_interval = normalized;
+        self.next_tick = normalized.map(|d| Instant::now() + d);
+    }
+
+    pub fn schedule_once(&mut self, name: impl Into<String>, delay: Duration) -> bool {
+        let name = name.into();
+        if self.oneshots.contains_key(&name) {
+            return false;
+        }
+        self.oneshots.insert(name, Instant::now() + delay);
+        true
+    }
+
+    pub fn has_timer(&self, name: &str) -> bool {
+        self.oneshots.contains_key(name)
+    }
+
+    pub fn cancel(&mut self, name: &str) -> bool {
+        self.oneshots.remove(name).is_some()
+    }
+
+    pub fn next_timeout(&self) -> Option<Duration> {
+        let earliest = self
+            .next_tick
+            .into_iter()
+            .chain(self.oneshots.values().copied())
+            .min()?;
+        Some(earliest.saturating_duration_since(Instant::now()))
+    }
+
+    pub fn fire_due(&mut self) -> FiredTimers {
+        let now = Instant::now();
+        let mut fired = FiredTimers::default();
+
+        if let (Some(interval), Some(deadline)) = (self.tick_interval, self.next_tick)
+            && deadline <= now
+        {
+            fired.tick = true;
+            self.next_tick = Some(now + interval);
+        }
+
+        let mut due = Vec::new();
+        self.oneshots.retain(|name, deadline| {
+            if *deadline <= now {
+                due.push(name.clone());
+                false
+            } else {
+                true
+            }
+        });
+        due.sort();
+        fired.oneshots = due;
+        fired
+    }
+}
 
 /// Set the current thread's timer slack in nanoseconds (default `100_000_000` = 100 ms)
 /// so the kernel can coalesce periodic 1 s ticks into other system wakeups.

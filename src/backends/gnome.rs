@@ -60,7 +60,7 @@ fn match_rule_changed() -> String {
 pub struct Gnome {
     bus: Option<DbusConn>,
     shell_owner: String,
-    match_rules: Vec<String>,
+    ext_owner: Option<String>,
     ids: Option<WindowKeySet>,
     snap: Option<Snapshot>,
 }
@@ -91,52 +91,38 @@ impl Gnome {
         mut bus: DbusConn,
         session_type: Option<&str>,
     ) -> Result<Option<Self>, String> {
+        // Subscribe BEFORE querying current owners so restarts in between cannot
+        // leave stale owner names.
+        for rule in [
+            match_rule_changed(),
+            match_rule_name_owner_changed(EXTENSION),
+            match_rule_name_owner_changed(SHELL),
+        ] {
+            bus.add_match(&rule).map_err(|e| e.to_string())?;
+        }
+
         let Some(shell_owner) = bus.get_name_owner(SHELL).map_err(|e| e.to_string())? else {
             return Ok(None);
         };
 
-        let ext_present = bus
-            .get_name_owner(EXTENSION)
-            .map_err(|e| e.to_string())?
-            .is_some();
-        if !ext_present {
+        let ext_owner = bus.get_name_owner(EXTENSION).map_err(|e| e.to_string())?;
+        if ext_owner.is_none() {
             if session_type == Some("x11") {
                 return Ok(None); // let the X11 backend handle it
             }
             log("gnome: the aurora-focus extension is not enabled; waiting for it");
         }
 
-        let rules = vec![
-            match_rule_changed(),
-            match_rule_name_owner_changed(EXTENSION),
-            match_rule_name_owner_changed(SHELL),
-        ];
-        let mut added: Vec<String> = Vec::with_capacity(rules.len());
-        for rule in rules {
-            if let Err(e) = bus.add_match(&rule) {
-                for r in &added {
-                    let _ = bus.remove_match(r);
-                }
-                return Err(e.to_string());
-            }
-            added.push(rule);
-        }
-
-        // Re-check extension ownership after subscribing so we never miss an enable race.
-        let ext_now = bus
-            .get_name_owner(EXTENSION)
-            .map_err(|e| e.to_string())?
-            .is_some();
-
+        let ext_present = ext_owner.is_some();
         let mut backend = Self {
             bus: Some(bus),
             shell_owner,
-            match_rules: added,
+            ext_owner,
             ids: None,
             snap: None,
         };
 
-        if ext_now {
+        if ext_present {
             backend.fetch_extension();
         }
 
@@ -198,6 +184,9 @@ impl Gnome {
             && msg.member.as_deref() == Some("Changed")
             && msg.path.as_deref() == Some(PATH)
         {
+            if self.ext_owner.is_none() || msg.sender.as_deref() != self.ext_owner.as_deref() {
+                return BackendChange::None;
+            }
             match msg.decode_string() {
                 Ok(payload) => return self.received(Some(&payload)),
                 Err(e) => {
@@ -222,8 +211,10 @@ impl Gnome {
                 }
             } else if name == EXTENSION {
                 if new_owner.is_empty() {
+                    self.ext_owner = None;
                     return self.received(None);
                 }
+                self.ext_owner = Some(new_owner);
                 return self.fetch_extension();
             }
         }
@@ -282,13 +273,7 @@ impl Backend for Gnome {
     }
 
     fn close(&mut self) {
-        if let Some(bus) = self.bus.as_mut() {
-            for rule in self.match_rules.drain(..) {
-                let _ = bus.remove_match(&rule);
-            }
-        } else {
-            self.match_rules.clear();
-        }
+        // Closing the D-Bus connection automatically removes all match rules.
         self.bus = None;
     }
 }

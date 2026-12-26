@@ -128,6 +128,9 @@ struct RecoverStateDoc {
 pub trait EnforcerSink {
     fn apply(&mut self, desired: &BTreeMap<String, DesiredKnobs>, info: Option<&StateInfo>);
     fn release(&mut self, info: Option<&StateInfo>);
+    fn take_fatal_error(&mut self) -> Option<String> {
+        None
+    }
 }
 
 /// Writes cgroup knobs and always persists original values first so `reset` can undo
@@ -139,6 +142,7 @@ pub struct Enforcer<C: CgroupOps = Cgroups> {
     touched: BTreeMap<String, TouchedUnit>,
     info: Option<StateInfo>,
     saved: Option<String>,
+    fatal_error: Option<String>,
     #[cfg(test)]
     save_count: usize,
 }
@@ -151,9 +155,14 @@ impl<C: CgroupOps> Enforcer<C> {
             touched: BTreeMap::new(),
             info: None,
             saved: None,
+            fatal_error: None,
             #[cfg(test)]
             save_count: 0,
         }
+    }
+
+    pub fn take_fatal_error(&mut self) -> Option<String> {
+        self.fatal_error.take()
     }
 
     pub fn cgroups(&self) -> &C {
@@ -272,6 +281,20 @@ impl<C: CgroupOps> Enforcer<C> {
             }
         }
 
+        // Speed-ups for already-touched units have their originals on disk already,
+        // so lift their caps BEFORE writing state.json (faster uncap + safe if save fails).
+        let mut uncapped_early = std::collections::HashSet::new();
+        for (unit, knobs) in desired {
+            if self.touched.contains_key(unit)
+                && knobs.uclamp_max.as_deref().unwrap_or(NO_CAP) == NO_CAP
+            {
+                for (knob, value) in knobs.iter() {
+                    self.set_knob(unit, knob, value);
+                }
+                uncapped_early.insert(unit.as_str());
+            }
+        }
+
         // Snapshot original values for newly touched units before any write.
         for (unit, knobs) in desired {
             if self.touched.contains_key(unit) {
@@ -306,17 +329,25 @@ impl<C: CgroupOps> Enforcer<C> {
 
         self.info = info.cloned();
         if let Err(e) = self.save() {
-            log(&format!(
-                "cannot write state file {}: {e}",
-                self.state_path.display()
-            ));
+            let msg = format!("cannot write state file {}: {e}", self.state_path.display());
+            log(&msg);
+            // Restore every touched unit so nothing remains capped when state cannot persist.
+            let all_touched: Vec<String> = self.touched.keys().cloned().collect();
+            for unit in all_touched {
+                if let Some(orig) = self.touched.get(&unit)
+                    && self.restore_unit(&unit, orig)
+                {
+                    self.touched.remove(&unit);
+                }
+            }
+            self.fatal_error = Some(msg);
             return;
         }
 
         // Speed-ups first: a window that just appeared should not wait behind caps.
         let mut order: Vec<&str> = desired
             .keys()
-            .filter(|u| self.touched.contains_key(*u))
+            .filter(|u| self.touched.contains_key(*u) && !uncapped_early.contains(u.as_str()))
             .map(String::as_str)
             .collect();
         order.sort_by_key(|&u| desired[u].uclamp_max.as_deref().unwrap_or(NO_CAP) != NO_CAP);
@@ -400,6 +431,10 @@ impl<C: CgroupOps> EnforcerSink for Enforcer<C> {
     fn release(&mut self, info: Option<&StateInfo>) {
         Enforcer::release(self, info);
     }
+
+    fn take_fatal_error(&mut self) -> Option<String> {
+        Enforcer::take_fatal_error(self)
+    }
 }
 
 /// No-op enforcer that records desired knob settings without touching cgroups (for `plan`).
@@ -424,5 +459,71 @@ impl EnforcerSink for ReadOnlyEnforcer {
     fn release(&mut self, info: Option<&StateInfo>) {
         self.desired.clear();
         self.info = info.cloned();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn failed_state_save_restores_all_touched_units_and_flags_fatal() {
+        let n = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("af-enf-{}-{n}", std::process::id()));
+        let cg_root = root.join("cg");
+        let state_dir = root.join("state");
+        let u1 = cg_root.join("app-one.scope");
+        let u2 = cg_root.join("app-two.scope");
+        fs::create_dir_all(&u1).unwrap();
+        fs::create_dir_all(&u2).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        for u in [&u1, &u2] {
+            fs::write(u.join("cpu.uclamp.max"), "max\n").unwrap();
+            fs::write(u.join("cpu.weight"), "100\n").unwrap();
+        }
+
+        let cg = Cgroups::new(&cg_root, "/app.slice");
+        let state_path = state_dir.join("state.json");
+        let mut enf = Enforcer::new(cg.clone(), &state_path);
+
+        // Cap app-one, boost app-two.
+        let mut desired = BTreeMap::new();
+        desired.insert("app-one.scope".to_string(), DesiredKnobs::both("35.06", "25"));
+        desired.insert("app-two.scope".to_string(), DesiredKnobs::both("max", "200"));
+        enf.apply(&desired, None);
+        assert_eq!(cg.read("app-one.scope", KNOB_UCLAMP_MAX).as_deref(), Some("35.06"));
+        assert!(enf.take_fatal_error().is_none());
+
+        // Make state_dir unwritable so creating state.json.tmp fails on next save.
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+        // Switch app-one onto screen (speed-up) and cap a brand-new unit -> triggers save failure.
+        let u3 = cg_root.join("app-three.scope");
+        fs::create_dir_all(&u3).unwrap();
+        fs::write(u3.join("cpu.uclamp.max"), "max\n").unwrap();
+        fs::write(u3.join("cpu.weight"), "100\n").unwrap();
+
+        let mut next = BTreeMap::new();
+        next.insert("app-one.scope".to_string(), DesiredKnobs::both("max", "200"));
+        next.insert("app-two.scope".to_string(), DesiredKnobs::both("35.06", "25"));
+        next.insert("app-three.scope".to_string(), DesiredKnobs::both("35.06", "25"));
+        enf.apply(&next, None);
+
+        // Restore permissions for cleanup before assertions.
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(enf.take_fatal_error().is_some(), "expected fatal_error on failed save");
+        // Every unit must be restored to original ("max", "100") — nothing left capped!
+        for name in ["app-one.scope", "app-two.scope", "app-three.scope"] {
+            assert_eq!(cg.read(name, KNOB_UCLAMP_MAX).as_deref(), Some("max"), "{name}");
+            assert_eq!(cg.read(name, KNOB_WEIGHT).as_deref(), Some("100"), "{name}");
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

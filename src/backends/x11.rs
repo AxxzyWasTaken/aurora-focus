@@ -7,8 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::linux::net::SocketAddrExt;
-use std::os::unix::net::{SocketAddr, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -273,11 +272,7 @@ fn recv_exact(sock: &mut UnixStream, mut buf: &mut [u8]) -> io::Result<()> {
 }
 
 fn connect_abstract(name: &str, timeout: Duration) -> io::Result<UnixStream> {
-    let addr = SocketAddr::from_abstract_name(name.as_bytes())?;
-    let stream = UnixStream::connect_addr(&addr)?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
-    Ok(stream)
+    backend_api::unix_connect_abstract(name.as_bytes(), timeout)
 }
 
 fn x_handshake(mut sock: UnixStream, auth: (&[u8], &[u8])) -> Result<(UnixStream, u32), String> {

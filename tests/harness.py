@@ -101,7 +101,9 @@ class DaemonCase(unittest.TestCase):
         self.ppd.stdin.flush()
 
     def args(self, command):
-        return (sys.executable, "-B", SCRIPT, command, "--app-slice", self.w.app_root,
+        bin_path = os.environ.get("AURORA_FOCUS_BIN")
+        prefix = (bin_path,) if bin_path else (sys.executable, "-B", SCRIPT)
+        return (*prefix, command, "--app-slice", self.w.app_root,
                 "--app-prefix", PREFIX, "--proc-root", self.w.proc_root,
                 "--cpu-root", self.w.cpu_root, "--runtime-dir", self.w.runtime,
                 "--platform-profile", self.profile_file)

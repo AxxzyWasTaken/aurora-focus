@@ -8,10 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::linux::net::SocketAddrExt;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::net::{SocketAddr, UnixStream};
-use std::path::Path;
+use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 /// D-Bus message header flag: caller does not expect a reply.
@@ -338,12 +335,17 @@ impl DbusMessage {
         Ok((iface, changed, invalidated))
     }
 
-    /// Extract the `ActiveProfile` string from a `PropertiesChanged` signal if present.
+    /// Extract the `ActiveProfile` string from a `PropertiesChanged` signal for `PPD_DEST`
+    /// if present and non-empty.
     pub fn decode_active_profile_changed(&self) -> Result<Option<String>, DbusError> {
-        let (_, changed, _) = self.decode_properties_changed()?;
+        let (iface, changed, _) = self.decode_properties_changed()?;
+        if iface != PPD_DEST {
+            return Ok(None);
+        }
         Ok(changed
             .get("ActiveProfile")
             .and_then(DbusValue::as_str)
+            .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned))
     }
 
@@ -1088,12 +1090,10 @@ fn parse_address_list(addr: &str) -> Result<Vec<UnixTarget>, DbusError> {
 fn connect_unix_target(target: &UnixTarget) -> io::Result<UnixStream> {
     match target {
         UnixTarget::Path(bytes) => {
-            let os = std::ffi::OsStr::from_bytes(bytes);
-            UnixStream::connect(Path::new(os))
+            crate::backend_api::unix_connect_path_bytes(bytes, DEFAULT_TIMEOUT)
         }
         UnixTarget::Abstract(bytes) => {
-            let addr = SocketAddr::from_abstract_name(bytes)?;
-            UnixStream::connect_addr(&addr)
+            crate::backend_api::unix_connect_abstract(bytes, DEFAULT_TIMEOUT)
         }
     }
 }
