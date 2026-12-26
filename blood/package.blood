@@ -1,0 +1,11 @@
+Package {
+    name: "aurora_focus"
+    entry: "main"
+    src: "src"
+    ffi: Ffi {
+        symbols: ["af_*"]
+        linux: Link {
+            c_sources: ["c_src/linux_sys.c"]
+        }
+    }
+}

@@ -1,0 +1,12 @@
+// Placeholder entry for aurora-focus Blood port (wired during integration).
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let entries: Vec<WindowEntry> = []
+    let snap = make_snapshot(entries.view_of())
+    let ch = stronger_change(.None, .Refresh)
+    if snap.window_pids.len() == 0 && ch == .Refresh {
+        let msg = std.bytes.of_str("aurora-focus-blood contract\n")
+        std.sys.Stdio.write_out(msg.view_of())?
+    }
+    0
+}

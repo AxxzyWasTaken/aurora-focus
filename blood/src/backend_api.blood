@@ -1,0 +1,90 @@
+// Frozen shared interface between compositor backends and the scheduling daemon.
+
+pub struct WindowEntry {
+    pub wid: str
+    pub pid: i32
+    pub visible: bool
+}
+
+pub struct Snapshot {
+    pub window_pids: Set<i32>
+    pub visible_pids: Set<i32>
+    pub visible_ids: Set<str>
+}
+
+pub fn make_snapshot(windows: [WindowEntry]) -> Snapshot {
+    let window_pids: Set<i32> = Set.new()
+    let visible_pids: Set<i32> = Set.new()
+    let visible_ids: Set<str> = Set.new()
+    for w in windows {
+        if w.pid <= 1 {
+            continue
+        }
+        window_pids.insert(w.pid)
+        if w.visible {
+            visible_pids.insert(w.pid)
+            visible_ids.insert(w.wid.clone())
+        }
+    }
+    Snapshot {
+        window_pids: move window_pids
+        visible_pids: move visible_pids
+        visible_ids: move visible_ids
+    }
+}
+
+@derive(Copy, Eq)
+pub enum BackendChange {
+    None
+    Refresh
+    Rescan
+    Lost
+}
+
+pub fn stronger_change(a: BackendChange, b: BackendChange) -> BackendChange {
+    match a {
+        .Lost => .Lost
+        .Rescan => match b {
+            .Lost => .Lost
+            _ => .Rescan
+        }
+        .Refresh => match b {
+            .Lost => .Lost
+            .Rescan => .Rescan
+            _ => .Refresh
+        }
+        .None => b
+    }
+}
+
+test "make_snapshot filters pid <= 1 and tracks visible windows" {
+    let entries: Vec<WindowEntry> = [
+        WindowEntry { wid: "a", pid: 0, visible: true },
+        WindowEntry { wid: "b", pid: 1, visible: true },
+        WindowEntry { wid: "c", pid: 42, visible: true },
+        WindowEntry { wid: "d", pid: 99, visible: false },
+    ]
+    let snap = make_snapshot(entries.view_of())
+    assert snap.window_pids.len() == 2
+    assert snap.window_pids.contains(42)
+    assert snap.window_pids.contains(99)
+    assert snap.visible_pids.len() == 1
+    assert snap.visible_pids.contains(42)
+    assert snap.visible_ids.contains("c")
+}
+
+test "stronger_change orders Lost > Rescan > Refresh > None" {
+    assert stronger_change(.None, .Refresh) == .Refresh
+    assert stronger_change(.Refresh, .Rescan) == .Rescan
+    assert stronger_change(.Rescan, .Lost) == .Lost
+    assert stronger_change(.Lost, .None) == .Lost
+}
+
+test "AfSys FFI smoke test" {
+    provide { AfSys } {
+        let pid = AfSys.getpid()
+        assert pid > 0
+        let t0 = AfSys.monotonic_ns()
+        assert t0 > 0
+    }
+}
