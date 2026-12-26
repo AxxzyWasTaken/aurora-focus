@@ -5,7 +5,14 @@ pub mod audio;
 pub mod backend_api;
 pub mod cgroups;
 pub mod controller;
+pub mod dbus;
 pub mod enforcer;
+pub mod epoll_loop;
 pub mod load;
 pub mod procfs;
 pub mod topology;
+
+pub mod backends {
+    pub mod gnome;
+    pub mod kwin;
+}
