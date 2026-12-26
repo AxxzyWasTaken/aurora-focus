@@ -1,247 +1,24 @@
-"""Every backend against a fake that speaks its protocol, and detection."""
+"""Every backend against a fake that speaks its protocol, plus KWin script."""
 import json
 import os
-import random
-import struct
 import subprocess
 import sys
 import time
 import unittest
-from unittest import mock
 
-from fakes import HELIUM, SCRIPT, TERM, FakeHyprland  # first: it sets sys.path
-
-import backends
-from backends import i3ipc, kwin, x11
-from backends.base import Snapshot, make_snapshot
-from backends.niri import Niri
+from fakes import HELIUM, ROOT, TERM, FakeHyprland
 from fake_compositors import (GNOME, KWIN, XCLIENT, FakeIpc, FakeNiri, con, have,
                               niri_window, niri_workspace)
 from harness import HIDDEN, ORIG, SHOWN, DaemonCase
 
-ROOT = os.path.dirname(SCRIPT)
+ALL_DESKTOPS = 0xFFFFFFFF
+I3IPC_EVENTS = ["window", "workspace", "output", "binding"]
+KWIN_PATH = "/io/github/axxzywastaken/AuroraFocus"
+KWIN_INTERFACE = "io.github.axxzywastaken.AuroraFocus"
 
 
-def seen(tree):
-    return {cid for cid, _, shown in i3ipc.windows(tree) if shown}
-
-
-class Detection(unittest.TestCase):
-    def order(self, desktop):
-        return backends.candidates("auto", {"XDG_CURRENT_DESKTOP": desktop})
-
-    def test_own_desktop_first_x11_last(self):
-        for desktop, first in (("Hyprland", "hyprland"), ("sway", "sway"), ("niri", "niri"),
-                               ("i3", "i3"), ("KDE", "kwin"), ("GNOME", "gnome"),
-                               ("ubuntu:GNOME", "gnome"), ("XFCE", "hyprland"), ("", "hyprland")):
-            order = self.order(desktop)
-            self.assertEqual((order[0], order[-1]), (first, "x11"), desktop)
-            self.assertEqual(sorted(order), sorted(backends.BACKENDS))
-
-    def test_explicit_choice_is_the_only_one(self):
-        self.assertEqual(backends.candidates("sway", {"XDG_CURRENT_DESKTOP": "KDE"}), ["sway"])
-
-    def test_nothing_running(self):
-        with mock.patch.dict(os.environ, {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/nowhere"},
-                             clear=True):
-            found, _ = backends.connect("auto", "/nowhere", lambda f: f, None, None)
-        self.assertIsNone(found)
-
-
-class MakeSnapshot(unittest.TestCase):
-    def test_it(self):
-        self.assertEqual(make_snapshot([(1, 10, True), (2, 10, False), (3, 11, False),
-                                        (4, None, True), (5, 0, True), (6, -1, True), (7, 1, True)]),
-                         Snapshot({10, 11}, {10}, {1}))
-
-
-class SwayTree(unittest.TestCase):
-    def test_sway_says_what_is_visible(self):
-        tree = con(1, "root", [con(2, "output", [
-            con(3, "workspace", [con(4, pid=10, visible=True), con(5, pid=11, visible=False)]),
-            con(6, "workspace", [con(7, pid=12, visible=False)],
-                [con(8, "floating_con", pid=13, visible=True)])])])
-        self.assertEqual({c for c, _, _ in i3ipc.windows(tree)}, {4, 5, 7, 8})
-        self.assertEqual(seen(tree), {4, 8})
-
-
-class I3Tree(unittest.TestCase):
-    """i3 has no "visible"; layout as in a real tree, dock areas included."""
-
-    @staticmethod
-    def tree(*workspaces, front=None, name="eDP-1"):
-        content = con(90, nodes=workspaces, focus=[front] if front else None)
-        return con(91, "output", [con(92, "dockarea", [con(93, window=93)], layout="dockarea"),
-                                  content], focus=[90, 92], layout="output", name=name)
-
-    def test_front_workspace(self):
-        out = self.tree(con(10, "workspace", [con(11, window=1)]),
-                        con(20, "workspace", [con(21, window=2)]), front=20)
-        self.assertEqual(seen(con(1, "root", [out])), {93, 21})
-
-    def test_every_output_shows_one(self):
-        a = self.tree(con(10, "workspace", [con(11, window=1)]))
-        b = self.tree(con(20, "workspace", [con(21, window=2)]))
-        self.assertLessEqual({11, 21}, seen(con(1, "root", [a, b])))
-
-    def test_tabs_and_nesting(self):
-        for layout in ("tabbed", "stacked"):
-            ws = con(10, "workspace", [
-                con(11, window=1),
-                con(12, nodes=[con(13, window=3), con(14, nodes=[con(15, window=5),
-                                                                con(16, window=6)])],
-                    layout=layout, focus=[14, 13])])
-            self.assertEqual(seen(con(1, "root", [self.tree(ws)])), {93, 11, 15, 16})
-
-    def test_focus_on_a_floating_window_hides_no_tab(self):
-        ws = con(10, "workspace", [con(11, window=1), con(12, window=2)],
-                 [con(13, "floating_con", [con(14, window=4)])], layout="tabbed",
-                 focus=[13, 12, 11])
-        self.assertEqual(seen(con(1, "root", [self.tree(ws)])), {93, 11, 12, 14})
-
-    def test_scratchpad(self):
-        ws = con(10, "workspace", floating=[con(11, "floating_con", [con(12, window=2)])])
-        self.assertEqual(seen(con(1, "root", [self.tree(ws, name="__i3")])), set())
-
-
-class IpcFraming(unittest.TestCase):
-    MESSAGES = b"".join(i3ipc.pack(kind, json.dumps({"change": change}).encode())
-                        for kind, change in ((i3ipc.WINDOW, "title"), (i3ipc.WORKSPACE, "focus"),
-                                             (i3ipc.WINDOW, "new"), (i3ipc.WINDOW, "title")))
-
-    def test_header(self):
-        self.assertEqual(i3ipc.pack(4), b"i3-ipc" + struct.pack("=II", 0, 4))
-
-    def test_any_chunking(self):
-        rng = random.Random(1)
-        for _ in range(200):
-            b, data, got = i3ipc.Sway("/x"), self.MESSAGES, []
-            while data:
-                n = rng.randint(1, len(data))
-                got.append(b.feed(data[:n]))
-                data = data[n:]
-            self.assertIn("rescan", got)
-            self.assertEqual(b.rest, b"")
-
-    def test_strongest_wins_within_one_read(self):
-        ev = lambda kind, change: i3ipc.pack(kind, json.dumps({"change": change}).encode())
-        b = i3ipc.Sway("/x")
-        self.assertEqual(b.feed(ev(i3ipc.WINDOW, "move") + ev(i3ipc.WINDOW, "title")), "refresh")
-        self.assertEqual(b.feed(self.MESSAGES), "rescan")
-
-    def test_what_matters(self):
-        b = i3ipc.Sway("/x")
-        for kind, change, need in (
-                (i3ipc.WINDOW, "new", "rescan"), (i3ipc.WINDOW, "close", "rescan"),
-                (i3ipc.WINDOW, "move", "refresh"), (i3ipc.WINDOW, "focus", "refresh"),
-                (i3ipc.WINDOW, "fullscreen_mode", "refresh"), (i3ipc.WINDOW, "floating", "refresh"),
-                (i3ipc.WINDOW, "title", None), (i3ipc.WINDOW, "urgent", None),
-                (i3ipc.WINDOW, "mark", None), (i3ipc.WORKSPACE, "focus", "refresh"),
-                (i3ipc.WORKSPACE, "move", "refresh"), (i3ipc.WORKSPACE, "rename", None),
-                (i3ipc.OUTPUT, "unspecified", "refresh"), (i3ipc.BINDING, "run", "refresh")):
-            self.assertEqual(b.feed(i3ipc.pack(kind, json.dumps({"change": change}).encode())),
-                             need, change)
-
-    def test_garbage(self):
-        with self.assertRaises(ValueError):
-            i3ipc.Sway("/x").feed(b"HTTP/1.1 400 Bad Request")
-
-
-class NiriEvents(unittest.TestCase):
-    def setUp(self):
-        self.b = Niri("/x")
-        self.ev("WorkspacesChanged", workspaces=[
-            niri_workspace(1, active=True), niri_workspace(2), niri_workspace(3, "DP-1", True),
-            niri_workspace(4, None, True)])
-        self.assertIsNone(self.b.snapshot())       # half the state is no state
-        self.assertEqual(self.ev("WindowsChanged", windows=[
-            niri_window(10, 100, 1), niri_window(20, 200, 2), niri_window(30, 300, 3),
-            niri_window(40, 400, 4), niri_window(50, None, 1), niri_window(60, 600, None)]), "rescan")
-
-    def ev(self, name, **body):
-        return self.b.feed(FakeNiri.line(name, **body))
-
-    def visible(self):
-        return self.b.snapshot().visible_pids
-
-    def test_initial_state(self):
-        self.assertEqual(self.b.snapshot(),
-                         Snapshot({100, 200, 300, 400, 600}, {100, 300}, {10, 30}))
-
-    def test_workspace_switch_is_per_output(self):
-        self.assertEqual(self.ev("WorkspaceActivated", id=2, focused=True), "refresh")
-        self.assertEqual(self.visible(), {200, 300})
-
-    def test_window_moves(self):
-        self.assertEqual(self.ev("WindowOpenedOrChanged", window=niri_window(20, 200, 1)), "refresh")
-        self.assertEqual(self.visible(), {100, 200, 300})
-
-    def test_open_and_close(self):
-        self.assertEqual(self.ev("WindowOpenedOrChanged", window=niri_window(70, 700, 1)), "rescan")
-        self.assertIn(700, self.visible())
-        self.assertEqual(self.ev("WindowClosed", id=70), "rescan")
-        self.assertNotIn(700, self.b.snapshot().window_pids)
-
-    def test_noise(self):
-        self.assertIsNone(self.ev("WindowOpenedOrChanged", window=niri_window(10, 100, 1, "new title")))
-        self.assertIsNone(self.ev("WindowFocusChanged", id=10))
-        self.assertIsNone(self.ev("WorkspaceActiveWindowChanged", workspace_id=1, active_window_id=10))
-        self.assertIsNone(self.ev("SomethingFromTheFuture", x=[1]))
-
-    def test_split_reads_and_garbage(self):
-        line = FakeNiri.line("WorkspaceActivated", id=2, focused=True)
-        self.assertIsNone(self.b.feed(line[:9]))
-        self.assertEqual(self.b.feed(line[9:]), "refresh")
-        with self.assertRaises(ValueError):
-            self.b.feed(b"nonsense\n")
-
-
-class X11Pieces(unittest.TestCase):
-    def test_on_screen(self):
-        for args, want in (((True, False, 0, 0, False), True), ((False, False, 0, 0, False), False),
-                           ((True, True, 0, 0, False), False),
-                           # mapped on another desktop: the other monitor of a tiling WM,
-                           ((True, False, 1, 0, False), True),
-                           # but hidden under a compositor that never unmaps
-                           ((True, False, 1, 0, True), False), ((True, False, 0, 0, True), True),
-                           ((True, False, x11.ALL_DESKTOPS, 0, True), True),
-                           ((True, False, None, 0, True), True), ((True, False, 1, None, True), True)):
-            self.assertEqual(x11.on_screen(*args), want, args)
-
-    def test_window_managers_that_keep_windows_mapped(self):
-        for name in ("GNOME Shell", "Mutter (Muffin)", "KWin", "Marco", "compiz"):
-            self.assertTrue(x11.KEEPS_MAPPED.search(name), name)
-        for name in ("i3", "bspwm", "Openbox", "Xfwm4", "awesome", "LG3D", "qtile"):
-            self.assertFalse(x11.KEEPS_MAPPED.search(name), name)
-
-    def test_display_names(self):
-        for name, want in ((":0", "0"), (":10.1", "10"), ("unix:3", "3"), ("host:0", None),
-                           ("localhost:10.0", None), ("", None), (None, None)):
-            self.assertEqual(x11.display_number(name), want, name)
-
-    def test_cookies(self):
-        def entry(host, number, cookie, name=b"MIT-MAGIC-COOKIE-1"):
-            return struct.pack(">H", 256) + b"".join(
-                struct.pack(">H", len(f)) + f for f in (host, number, name, cookie))
-        data = (entry(b"other", b"0", b"A") + entry(b"me", b"1", b"B") + entry(b"me", b"0", b"C") +
-                entry(b"me", b"0", b"D", b"XDM-AUTHORIZATION-1"))
-        self.assertEqual(x11.find_cookie(data, "0", "me")[1], b"C")
-        self.assertEqual(x11.find_cookie(data, "0", "renamed")[1], b"A")
-        self.assertEqual(x11.find_cookie(data, "5", "me"), (b"", b""))
-        self.assertEqual(x11.find_cookie(data[:-3], "0", "me")[1], b"C")
-
-    def test_event_chunks(self):
-        b = x11.X11("/x")
-        b.display.atoms = {a: i + 1 for i, a in enumerate(x11.ATOMS)}
-        prop = lambda atom: struct.pack("=BxHII16x", x11.PROPERTY, 0, 5, atom).ljust(32, b"\0")
-        other = prop(99) + bytes([22]) + bytes(31)
-        generic = struct.pack("=BxHI", x11.GENERIC, 0, 2) + bytes(24 + 8)
-        self.assertIsNone(b.feed(other + generic + bytes(32)))
-        self.assertEqual(b.feed(prop(2) + other), "refresh")
-        self.assertEqual(b.feed(prop(1) + prop(2)), "rescan")
-        self.assertIsNone(b.feed(prop(2)[:20]))
-        self.assertEqual(b.feed(prop(2)[20:]), "refresh")
-        self.assertEqual(b.rest, b"")
+def kwin_script_name(path):
+    return "aurora-" + os.path.splitext(os.path.basename(path))[0]
 
 
 @unittest.skipUnless(have("node"), "node is not installed")
@@ -315,7 +92,7 @@ class SwayDaemon(Fake):
     def test_sway(self):
         self.start("power-saver")              # found without $SWAYSOCK
         self.expect(term=SHOWN, helium=HIDDEN)
-        self.assertEqual(self.ipc.subscribed, i3ipc.EVENTS)
+        self.assertEqual(self.ipc.subscribed, I3IPC_EVENTS)
         self.assertIn("backend sway", self.lines())
         out = subprocess.run(self.args("status"), capture_output=True, text=True).stdout
         self.assertIn("profile power-saver, backend sway, E-core cap 35.06 %", out)
@@ -453,7 +230,7 @@ class KWinDaemon(BusDaemon):
         self.expect(helium=HIDDEN)
         self.daemon.kill()
         self.daemon.wait()
-        name = kwin.script_name(self.script_files()[0])
+        name = kwin_script_name(self.script_files()[0])
         self.assertEqual(subprocess.run(self.args("reset"), env=self.env).returncode, 0)
         self.assertEqual(self.script_files(), [])
         self.assertEqual(self.w.knobs(HELIUM), ORIG)
@@ -467,7 +244,7 @@ class KWinDaemon(BusDaemon):
         with open(f"{self.w.runtime}/aurora-focus/{self.script_files()[0]}") as f:
             address = f.read().split('callDBus("')[1].split('"')[0]
         out = subprocess.run(["dbus-send", "--session", "--print-reply", f"--dest={address}",
-                              kwin.PATH, kwin.INTERFACE + ".Update", 'string:[["b", 200, true]]'],
+                              KWIN_PATH, KWIN_INTERFACE + ".Update", 'string:[["b", 200, true]]'],
                              env=self.env, capture_output=True, text=True)
         self.assertEqual(out.returncode, 0, out.stderr)
         time.sleep(0.3)
@@ -518,7 +295,7 @@ class X11Daemon(Fake):
             self.do(c, "map")
 
     def client(self, unit=None):
-        p = self.spawn(sys.executable, "-B", "-c", XCLIENT, ROOT, text=True,
+        p = self.spawn(sys.executable, "-B", "-c", XCLIENT, text=True,
                        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         p.window = int(p.stdout.readline())
         if unit:
@@ -557,7 +334,7 @@ class X11Daemon(Fake):
         self.expect(term=SHOWN, helium=HIDDEN)
         self.do(self.wm, "root", "_NET_CURRENT_DESKTOP", 1)
         self.expect(term=HIDDEN, helium=SHOWN)
-        self.do(self.a, "set", "_NET_WM_DESKTOP", x11.ALL_DESKTOPS)
+        self.do(self.a, "set", "_NET_WM_DESKTOP", ALL_DESKTOPS)
         self.expect(term=SHOWN, helium=SHOWN)
 
     def test_window_added_later(self):

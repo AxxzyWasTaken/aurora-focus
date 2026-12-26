@@ -7,7 +7,7 @@ import sys
 import time
 import unittest
 
-from fakes import (CAP, HELIUM, PREFIX, SCRIPT, SPOTIFY, TERM, World, pw_bytes, pw_client,
+from fakes import (CAP, HELIUM, PREFIX, ROOT, SPOTIFY, TERM, World, pw_bytes, pw_client,
                    pw_node, write)
 
 ORIG, SHOWN, HIDDEN, LIFTED = ("max", "100"), ("max", "200"), (CAP, "25"), ("max", "25")
@@ -101,9 +101,9 @@ class DaemonCase(unittest.TestCase):
         self.ppd.stdin.flush()
 
     def args(self, command):
-        bin_path = os.environ.get("AURORA_FOCUS_BIN")
-        prefix = (bin_path,) if bin_path else (sys.executable, "-B", SCRIPT)
-        return (*prefix, command, "--app-slice", self.w.app_root,
+        bin_path = os.environ.get("AURORA_FOCUS_BIN") or os.path.join(
+            ROOT, "target", "release", "aurora-focus")
+        return (bin_path, command, "--app-slice", self.w.app_root,
                 "--app-prefix", PREFIX, "--proc-root", self.w.proc_root,
                 "--cpu-root", self.w.cpu_root, "--runtime-dir", self.w.runtime,
                 "--platform-profile", self.profile_file)

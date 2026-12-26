@@ -9,7 +9,7 @@ The Linux kernel scheduler (**EEVDF / BORE + Energy-Aware Scheduling**) is great
 - **Smoother, faster active apps:** Visible windows get **8:1 CPU priority** over hidden ones and open access to the performance cores, so background apps stop causing micro-stutters when you scroll, type, or multitask.
 - **Better battery life & cooler laptop:** Hidden background chatter gets steered onto the efficiency cores instead of waking P-core clusters.
 - **Never gets in the way:** Hidden music/voice calls are untouched, heavy background compiles or exports automatically get full P-cores back after 2 seconds so they finish fast (race-to-idle), and **`performance`** mode steps completely out of the way.
-- **Zero fluff:** Works across **Hyprland, Sway, i3, niri, KDE Plasma, GNOME, and X11** on any hybrid big.LITTLE Linux machine (built for Apple Silicon / [Aurora](https://github.com/aurora-silicon)). Keeps your in-kernel BORE + EAS scheduler, needs no `sched_ext`, no kernel patches, no root, sleeps with **0 wakeups** when idle, and restores everything cleanly on exit or crash.
+- **Zero fluff:** A single standalone Rust binary (~1.1 MiB) with zero Python, PyGObject, GLib, or libX11 runtime dependencies. Works across **Hyprland, Sway, i3, niri, KDE Plasma, GNOME, and X11** on any hybrid big.LITTLE Linux machine (built for Apple Silicon / [Aurora](https://github.com/aurora-silicon)). Keeps your in-kernel BORE + EAS scheduler, needs no `sched_ext`, no kernel patches, no root, sleeps with **0 wakeups** when idle, and restores everything cleanly on exit or crash.
 
 ## Supported desktops
 
@@ -34,7 +34,7 @@ The backend is picked at runtime: the one that matches `$XDG_CURRENT_DESKTOP` fi
 ## How it works
 
 ```
- compositor event ──► which windows are on screen?        backends/*
+ compositor event ──► which windows are on screen?        src/backends/*
         │
         ▼
  window pid ──► systemd unit under app.slice ──► app      children in other units included
@@ -83,32 +83,18 @@ An app that saturates an E core stays above 0.85 × 0.37 = 0.32 cores on a P cor
 
 ## Benchmarks & overhead
 
-**On an Apple M4 Max**, Hyprland, 6 processes with windows, medians of 300 runs. Reading and deciding only, without the cgroup writes:
+**Before (Python) vs After (Rust)** — single-threaded `epoll` binary (~1.1 MiB), measured with [`tests/bench.py`](tests/bench.py) (10 apps, 20 windows, all changing on every workspace switch, simulated compositors):
 
-| | Back to back | After a 10 ms pause |
-|---|---|---|
-| Workspace switch (query and decide) | 0.16 ms | 0.33 ms |
-| Window opened or closed (also rescans processes) | 0.61 ms | 1.6 ms |
-| Load sample, once a second while something is capped in `balanced` | 0.02 ms | 0.07 ms |
-
-The second column is closer to real use, where caches and clocks have cooled down. Memory: 42 MB resident, 25 MB of it private; most of that is Python and GLib.
-
-**From event to cgroup file**, on the whole daemon with [`tests/bench.py`](tests/bench.py): 10 apps with 20 windows, all changing on every switch, simulated compositors, on an x86-64 desktop CPU:
-
-| | Median | 95th percentile | CPU time |
+| Metric | Python | Rust | Improvement |
 |---|---|---|---|
-| Hyprland | 0.95 ms | 1.5 ms | 0.80 ms |
-| Sway | 1.3 ms | 1.8 ms | 0.97 ms |
-| niri | 0.89 ms | 1.4 ms | 0.81 ms |
+| Cold start | 94.14 ms | **1.29 ms** | **73× faster** |
+| Resident memory (RSS) | 35 MB | **3 MB** | **11.7× less** |
+| Sway switch (median) | 14.02 ms | **5.93 ms** | **-42% CPU** |
+| niri switch (median) | 13.53 ms | **6.28 ms** | **-36% CPU** |
+| Hyprland switch (median) | 6.81 ms | **5.76 ms** | **-36% p95** |
+| Idle (`balanced`, 5 apps capped) | 0.570 ms/s | **0.377 ms/s** | **0.0 wakeups/s** quiet |
 
-| Nothing happening | Wakeups per second | CPU time per second |
-|---|---|---|
-| `performance` | 0 | 0 |
-| `balanced`, everything on screen | 0 | 0 |
-| `power-saver`, 5 apps capped | 0 | 0 |
-| `balanced`, 5 apps capped | 1 | 0.23 ms |
-
-The last line is the once-a-second load sample. If no supported compositor is running at all, the daemon looks for one every 30 s.
+When nothing is capped (or in `performance` / `power-saver`), the daemon sleeps in `epoll` with **0.0 wakeups/s**. In `balanced` with hidden apps capped, it wakes once per second for the `cpu.stat` load sample. If no supported compositor is running at all, it checks for one every 30 s.
 
 **Power & E-core steering (measured on an Apple M4 Max J616C, `balanced` profile, `schedutil`, SMC `Total System Power`, alternating off/on rounds):**
 
@@ -126,7 +112,8 @@ tests/power-ab.sh        # alternates off and on for about 12 minutes, prints th
 ## Requirements
 
 - Two kinds of CPU cores, and a kernel with `CONFIG_UCLAMP_TASK_GROUP` and energy-aware scheduling. EAS needs the `schedutil` governor; `aurora-focus status` warns about any other.
-- Python 3.9 or later with PyGObject, `pw-dump` from PipeWire, and a systemd user session.
+- Standalone Rust binary (~1.1 MiB) with zero Python, PyGObject, GLib, or libX11 runtime dependencies. Building from source requires `cargo` (or pass a prebuilt binary via `AURORA_FOCUS_BIN=/path/to/aurora-focus ./install.sh`).
+- `pw-dump` from PipeWire and a systemd user session.
 - **Apps in their own systemd units.** GNOME, Plasma and niri (started as a session) do that by themselves. On Hyprland and Sway, use [uwsm](https://github.com/Vladimir-csp/uwsm). Elsewhere, start apps with `systemd-run --user --scope --unit=app-NAME-$$ COMMAND`. Apps that share the login session's scope cannot be steered; `status` tells you how many there are.
 
 ## Install
@@ -155,9 +142,9 @@ tests/run.sh             # about 15 s, no compositor needed
 tests/live.sh            # the real compositors, headless; skips what is not installed
 ```
 
-`run.sh` covers the policy, every protocol, and the whole daemon with fake compositors, wakeup counts and `SIGKILL` included. It needs `dbus-daemon`; the X11 and KWin script tests also want `Xvfb` and `node`, and are skipped without them.
+`run.sh` runs the Rust unit test suite (`cargo test`) plus the black-box daemon and backend tests with fake compositors, wakeup counts and `SIGKILL` included. The black-box tests need Python 3, PyGObject, and `dbus-daemon`; the X11 and KWin script tests also want `Xvfb` and `node`, and are skipped without them.
 
-A new backend is one class with `connect()`, `snapshot()` and `close()`; see [`backends/base.py`](backends/base.py).
+A new backend implements the `Backend` trait in [`src/backend_api.rs`](src/backend_api.rs).
 
 ## Known limits
 

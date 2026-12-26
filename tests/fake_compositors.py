@@ -207,34 +207,69 @@ loop = GLib.MainLoop(); loop.run()
 # One X client with one window; plays the window manager too when asked to.
 # Commands: map, unmap, "set ATOM value..." on the window or "root ATOM value...".
 XCLIENT = r"""
-import struct, sys
-sys.path.insert(0, sys.argv[1])
-from backends import x11 as x
-d = x.Display(); d.open()
-sync = lambda: d.ask([x.request(x.GET_INPUT_FOCUS, 0)])
+import os, re, socket, struct, sys
+
+def pad(data):
+    return data + bytes(-len(data) % 4)
+
+def req(op, minor, body=b""):
+    return struct.pack("=BBH", op, minor, 1 + len(body) // 4) + body
+
+def recv_n(s, n):
+    buf = bytearray()
+    while len(buf) < n:
+        c = s.recv(n - len(buf))
+        if not c:
+            raise EOFError
+        buf += c
+    return bytes(buf)
+
+def xopen():
+    num = re.fullmatch(r"(?:unix)?:(\d+)(?:\.\d+)?", os.environ["DISPLAY"])[1]
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(f"/tmp/.X11-unix/X{num}")
+    order = ord("l") if sys.byteorder == "little" else ord("B")
+    s.sendall(struct.pack("=BxHHHHxx", order, 11, 0, 0, 0))
+    hdr = recv_n(s, 8)
+    body = recv_n(s, struct.unpack("=BxHHH", hdr)[3] * 4)
+    rid_base = struct.unpack_from("=I", body, 4)[0]
+    vlen = struct.unpack_from("=H", body, 16)[0]
+    nfmt = body[21]
+    off = 32 + vlen + (-vlen % 4) + nfmt * 8
+    root = struct.unpack_from("=I", body, off)[0]
+    return s, root, rid_base
+
+d, root, _ = xopen()
+def ask(pkt):
+    d.sendall(pkt)
+    r = recv_n(d, 32)
+    extra = struct.unpack_from("=I", r, 4)[0] * 4
+    return r + (recv_n(d, extra) if extra else b"")
+
+sync = lambda: ask(req(43, 0))
 def atom(name):
-    return struct.unpack_from("=I", d.ask([x.named(x.INTERN_ATOM, 0, name)])[0], 8)[0]
+    b = name.encode()
+    return struct.unpack_from("=I", ask(req(16, 0, struct.pack("=HH", len(b), 0) + pad(b))), 8)[0]
+
 def put(window, name, kind, fmt, data):
     n = len(data) // (fmt // 8)
-    d.sock.sendall(x.request(18, 0, struct.pack("=IIIBxxxI", window, atom(name), kind, fmt, n) + x.pad(data)))
-import os
-number = x.display_number(os.environ["DISPLAY"])
-s = x.unix_connect(f"/tmp/.X11-unix/X{number}")
-s.sendall(struct.pack("=BxHHHHxx", ord("l") if sys.byteorder == "little" else ord("B"), 11, 0, 0, 0))
-size = struct.unpack("=BxHHH", x.recv_exactly(s, 8))[3]
-win = struct.unpack_from("=I", x.recv_exactly(s, size * 4), 4)[0] | 1
-s.sendall(x.request(1, 0, struct.pack("=IIhhHHHHII", win, d.root, 0, 0, 50, 50, 0, 1, 0, 0)))
-s.sendall(x.request(x.GET_INPUT_FOCUS, 0)); x.recv_exactly(s, 32)
+    d.sendall(req(18, 0, struct.pack("=IIIBxxxI", window, atom(name), kind, fmt, n) + pad(data)))
+
+s, _, rid_base = xopen()
+win = rid_base | 1
+s.sendall(req(1, 0, struct.pack("=IIhhHHHHII", win, root, 0, 0, 50, 50, 0, 1, 0, 0)))
+s.sendall(req(43, 0))
+recv_n(s, 32)
 print(win, flush=True)
 for line in sys.stdin:
     cmd, *args = line.split()
     if cmd in ("map", "unmap"):
-        d.sock.sendall(x.request(8 if cmd == "map" else 10, 0, struct.pack("=I", win)))
+        d.sendall(req(8 if cmd == "map" else 10, 0, struct.pack("=I", win)))
     elif args[0] == "_NET_WM_NAME":
         put(win, args[0], atom("UTF8_STRING"), 8, " ".join(args[1:]).encode())
     else:
         values = [atom(a) if a.startswith("_") else int(a) for a in args[1:]]
-        put(d.root if cmd == "root" else win, args[0], 4 if "_STATE" in args[0] else 6, 32,
+        put(root if cmd == "root" else win, args[0], 4 if "_STATE" in args[0] else 6, 32,
             struct.pack(f"={len(values)}I", *values))
     sync()
     print("ok", flush=True)

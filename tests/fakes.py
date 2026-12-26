@@ -1,22 +1,12 @@
 """Fake cgroup tree, /proc, sysfs, Hyprland and PipeWire for the tests."""
-import importlib.machinery
-import importlib.util
 import json
 import os
 import shutil
 import socket
-import sys
 import tempfile
 import threading
 
-SCRIPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                      "aurora-focus")
-sys.dont_write_bytecode = True
-sys.path.insert(0, os.path.dirname(SCRIPT))
-_loader = importlib.machinery.SourceFileLoader("afu", SCRIPT)
-afu = importlib.util.module_from_spec(importlib.util.spec_from_loader("afu", _loader))
-_loader.exec_module(afu)
-from backends import hyprland  # noqa: E402
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 SESSION = "/user.slice/user-1001.slice/user@1001.service"
 PREFIX = SESSION + "/app.slice"
@@ -36,6 +26,18 @@ def write(path, text):
         f.write(str(text))
 
 
+class Cgroups:
+    def __init__(self, app_root):
+        self.app_root = app_root
+
+    def read(self, rel, name):
+        try:
+            with open(f"{self.app_root}/{rel}/{name}") as f:
+                return f.read().strip()
+        except OSError:
+            return None
+
+
 class World:
     def __init__(self, ecaps=(383,) * 4, pcaps=(1024,) * 10, governor="schedutil"):
         self.tmp = tempfile.mkdtemp(prefix="afu-")
@@ -50,7 +52,7 @@ class World:
         for i, cap in enumerate((*ecaps, *pcaps)):
             write(f"{self.cpu_root}/cpu{i}/cpu_capacity", f"{cap}\n")
         write(self.cpu_root + "/cpufreq/policy0/scaling_governor", governor)
-        self.cg = afu.Cgroups(self.app_root, PREFIX)
+        self.cg = Cgroups(self.app_root)
         self.monitors = [self.monitor("1")]
         self.clients = []
         self.usage = {}
@@ -121,39 +123,6 @@ class World:
                "workspace": wsd, "monitor": 0, "pid": pid, **extra}
         self.clients.append(win)
         return win
-
-    def snapshot(self):
-        return hyprland.take_snapshot(self.monitors, self.clients)
-
-
-class Clock:
-    now = 1000.0
-
-    def __call__(self):
-        return self.now
-
-
-class Rig:
-    """Controller + Enforcer on a World, driven by hand."""
-
-    def __init__(self, world):
-        self.w = world
-        self.clock = Clock()
-        self.enf = afu.Enforcer(world.cg, world.state)
-        self.ctl = afu.Controller(world.cg, afu.Proc(world.proc_root), self.enf,
-                                  afu.read_topology(world.cpu_root), world.runtime,
-                                  self.clock)
-        self.ctl.audio = frozenset()
-
-    def look(self, rescan=True):
-        self.ctl.set_snapshot(self.w.snapshot(), rescan)
-
-    def run(self, rel, cores, seconds):
-        """Burn CPU for some seconds, ticking once a second."""
-        for _ in range(seconds):
-            self.w.burn(rel, cores, 1)
-            self.clock.now += 1
-            self.ctl.tick()
 
 
 def pw_node(oid, client, state="running", cls="Stream/Output/Audio"):

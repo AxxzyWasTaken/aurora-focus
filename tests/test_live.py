@@ -8,7 +8,7 @@ import subprocess
 import time
 import unittest
 
-from fakes import HELIUM, SCRIPT, SPOTIFY, TERM, write
+from fakes import HELIUM, ROOT, SPOTIFY, TERM, write
 from harness import HIDDEN, ORIG, SHOWN, DaemonCase
 
 EXTENSION = "aurora-focus@axxzywastaken.github.io"
@@ -416,7 +416,7 @@ class Gnome(Live, DaemonCase):
 
     def setUp(self):
         super().setUp()
-        shutil.copytree(os.path.dirname(SCRIPT) + "/gnome-extension",
+        shutil.copytree(ROOT + "/gnome-extension",
                         f"{self.w.tmp}/.local/share/gnome-shell/extensions/{EXTENSION}")
         write(self.w.tmp + "/.config/glib-2.0/settings/keyfile",
               f"[org/gnome/shell]\nenabled-extensions=['{EXTENSION}']\n"
