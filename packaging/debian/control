@@ -1,0 +1,32 @@
+Source: aurora-focus
+Section: utils
+Priority: optional
+Maintainer: AxxzyWasTaken <axxzytte@gmail.com>
+Build-Depends:
+ debhelper-compat (= 13),
+ cargo,
+ rustc,
+Standards-Version: 4.7.0
+Homepage: https://github.com/AxxzyWasTaken/aurora-focus
+Vcs-Browser: https://github.com/AxxzyWasTaken/aurora-focus
+Vcs-Git: https://github.com/AxxzyWasTaken/aurora-focus.git
+Rules-Requires-Root: no
+
+Package: aurora-focus
+Architecture: linux-any
+Depends:
+ ${misc:Depends},
+ ${shlibs:Depends},
+ pipewire-bin,
+ systemd,
+Recommends:
+ power-profiles-daemon,
+Description: Keep apps that are not on screen on the efficiency cores
+ Standalone Rust user daemon that steers hidden desktop apps onto efficiency
+ cores via cgroup v2 cpu.uclamp.max and cpu.weight without replacing the
+ in-kernel Linux scheduler.
+ .
+ Visible apps receive 8:1 CPU priority over hidden apps, hidden audio streams
+ and sustained background workloads are protected automatically, and
+ performance mode steps out of the way. Supports Hyprland, Sway, i3, niri,
+ KDE Plasma 6, GNOME 48-51, and EWMH X11 window managers.

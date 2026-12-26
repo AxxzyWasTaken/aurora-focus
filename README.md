@@ -118,11 +118,63 @@ tests/power-ab.sh        # alternates off and on for about 12 minutes, prints th
 
 ## Install
 
+### Quick user install (any distro, no root)
+
 As your desktop user, not root:
 
 ```sh
 ./install.sh
 ```
+
+### Arch Linux / ALARM
+
+```sh
+cd packaging/arch
+makepkg -si
+systemctl --user daemon-reload
+systemctl --user enable --now aurora-focus.service
+```
+
+### Fedora
+
+```sh
+rpmbuild -bb packaging/fedora/aurora-focus.spec
+sudo dnf install ~/rpmbuild/RPMS/*/aurora-focus-*.rpm
+systemctl --user daemon-reload
+systemctl --user enable --now aurora-focus.service
+```
+
+### Ubuntu / Debian
+
+Copy `packaging/debian/` to `debian/` in the repository root and build:
+
+```sh
+cp -a packaging/debian debian
+dpkg-buildpackage -us -uc -b
+sudo apt install ../aurora-focus_*.deb
+systemctl --user daemon-reload
+systemctl --user enable --now aurora-focus.service
+```
+
+### NixOS / Home Manager
+
+Add this repository as a flake input (`inputs.aurora-focus.url = "github:AxxzyWasTaken/aurora-focus";`) and import either module:
+
+```nix
+# NixOS (system-wide)
+imports = [ inputs.aurora-focus.nixosModules.default ];
+services.aurora-focus.enable = true;
+# services.aurora-focus.enableGnomeExtension = true; # optional on GNOME
+```
+
+```nix
+# Home Manager (per-user)
+imports = [ inputs.aurora-focus.homeManagerModules.default ];
+services.aurora-focus.enable = true;
+# services.aurora-focus.enableGnomeExtension = true; # optional on GNOME
+```
+
+### Usage & notes
 
 Apps that are already running may have no `cpu.uclamp.max` yet. systemd adds it when the next app starts next to them, thanks to a drop-in that asks for CPU control at the default weight.
 

@@ -1,0 +1,26 @@
+post_install() {
+  cat <<'EOF'
+==> To enable aurora-focus for your desktop user:
+    systemctl --user daemon-reload
+    systemctl --user enable --now aurora-focus.service
+==> On GNOME, log out and back in, then run:
+    gnome-extensions enable aurora-focus@axxzywastaken.github.io
+==> On Hyprland and Sway, launch apps via uwsm or systemd-run --user --scope
+    so each app runs in its own cgroup under app.slice.
+EOF
+}
+
+post_upgrade() {
+  cat <<'EOF'
+==> Reload and restart the user service to apply updates:
+    systemctl --user daemon-reload
+    systemctl --user try-restart aurora-focus.service
+EOF
+}
+
+post_remove() {
+  cat <<'EOF'
+==> If you enabled aurora-focus for your user, disable it with:
+    systemctl --user disable --now aurora-focus.service
+EOF
+}

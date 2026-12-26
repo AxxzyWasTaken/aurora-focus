@@ -1,0 +1,32 @@
+#!/usr/bin/make -f
+
+export CARGO_HOME = $(CURDIR)/debian/.cargo
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	cargo build --release --locked
+
+override_dh_auto_test:
+	cargo test --locked
+
+override_dh_auto_install:
+	install -Dm755 target/release/aurora-focus \
+		debian/aurora-focus/usr/bin/aurora-focus
+	sed 's|%h/.local/lib/aurora-focus/aurora-focus|/usr/bin/aurora-focus|g' \
+		systemd/aurora-focus.service \
+		> debian/aurora-focus.service
+	install -Dm644 debian/aurora-focus.service \
+		debian/aurora-focus/usr/lib/systemd/user/aurora-focus.service
+	for prefix in app dbus; do \
+		for kind in scope service; do \
+			install -Dm644 "systemd/aurora-focus-$$kind.conf" \
+				"debian/aurora-focus/usr/lib/systemd/user/$$prefix-.$$kind.d/aurora-focus.conf"; \
+		done; \
+	done
+
+override_dh_auto_clean:
+	cargo clean || true
+	rm -rf debian/.cargo debian/aurora-focus.service
+	dh_auto_clean

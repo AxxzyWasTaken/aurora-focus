@@ -1,0 +1,68 @@
+# Maintainer: AxxzyWasTaken <axxzytte@gmail.com>
+pkgname=aurora-focus
+pkgver=0.2.0
+pkgrel=1
+pkgdesc='Keep apps that are not on screen on the efficiency cores'
+arch=('aarch64' 'x86_64')
+url='https://github.com/AxxzyWasTaken/aurora-focus'
+license=('MIT')
+depends=('pipewire' 'systemd')
+makedepends=('cargo' 'git')
+optdepends=(
+  'uwsm: wrap apps in systemd scopes on Hyprland and Sway'
+  'gnome-shell: GNOME Shell visibility extension support'
+  'power-profiles-daemon: respond to balanced/performance/power-saver profiles'
+)
+install=aurora-focus.install
+source=("$pkgname::git+$url.git")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --release --locked
+}
+
+check() {
+  cd "$pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --locked
+}
+
+package() {
+  cd "$pkgname"
+
+  install -Dm755 target/release/aurora-focus \
+    "$pkgdir/usr/lib/aurora-focus/aurora-focus"
+  install -d "$pkgdir/usr/bin"
+  ln -s ../lib/aurora-focus/aurora-focus "$pkgdir/usr/bin/aurora-focus"
+
+  sed 's|%h/.local/lib/aurora-focus/aurora-focus|/usr/lib/aurora-focus/aurora-focus|g' \
+    systemd/aurora-focus.service \
+    > "$srcdir/aurora-focus.service"
+  install -Dm644 "$srcdir/aurora-focus.service" \
+    "$pkgdir/usr/lib/systemd/user/aurora-focus.service"
+
+  local prefix kind
+  for prefix in app dbus; do
+    for kind in scope service; do
+      install -Dm644 "systemd/aurora-focus-$kind.conf" \
+        "$pkgdir/usr/lib/systemd/user/$prefix-.$kind.d/aurora-focus.conf"
+    done
+  done
+
+  install -Dm644 -t \
+    "$pkgdir/usr/share/gnome-shell/extensions/aurora-focus@axxzywastaken.github.io" \
+    gnome-extension/extension.js gnome-extension/metadata.json
+
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}
