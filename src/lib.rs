@@ -14,5 +14,10 @@ pub mod topology;
 
 pub mod backends {
     pub mod gnome;
+    pub mod hyprland;
+    pub mod i3ipc;
     pub mod kwin;
+    pub mod niri;
+    pub mod registry;
+    pub mod x11;
 }
