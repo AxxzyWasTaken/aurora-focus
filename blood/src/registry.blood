@@ -1,0 +1,67 @@
+// Backend registry and desktop-aware candidate selection.
+
+/// All supported compositor backend names, in default probe order.
+///
+/// X11 is last because it also works, less precisely, under window managers
+/// that have a backend of their own.
+pub fn reg_backend_names() -> Vec<str> {
+    ["hyprland", "niri", "sway", "i3", "kwin", "gnome", "x11"]
+}
+
+priv fn reg_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn reg_desktop_to_backend(desktop: str) -> Option<str> {
+    match desktop {
+        "hyprland" => .Some("hyprland")
+        "niri" => .Some("niri")
+        "sway" => .Some("sway")
+        "i3" => .Some("i3")
+        "kde" => .Some("kwin")
+        "gnome" => .Some("gnome")
+        _ => .None
+    }
+}
+
+/// Return backend names to try in priority order.
+///
+/// When `choice` is not `"auto"`, returns only that choice. Otherwise puts any
+/// backends matching `XDG_CURRENT_DESKTOP` (colon-separated, case-insensitive)
+/// first so a nested compositor is not picked ahead of the session's own
+/// desktop, followed by the remaining entries in `reg_backend_names()`.
+pub fn reg_candidates(choice: str, xdg_current_desktop: Option<str>) -> Vec<str> {
+    if choice != "auto" {
+        return [choice.clone()]
+    }
+
+    let defaults = reg_backend_names()
+    let out: Vec<str> = Vec.with_capacity(defaults.len())
+
+    if xdg_current_desktop is .Some(desktops) {
+        let parts = desktops.split(":")
+        for entry in parts {
+            let lower = reg_ascii_lower(entry)
+            if reg_desktop_to_backend(lower) is .Some(name) && !out.contains(name) {
+                out.push(move name)
+            }
+        }
+    }
+
+    for name in move defaults {
+        if !out.contains(name) {
+            out.push(move name)
+        }
+    }
+
+    out
+}

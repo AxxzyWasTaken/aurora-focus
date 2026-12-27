@@ -1,0 +1,751 @@
+// Hyprland backend: event stream on `.socket2.sock`, state from `.socket.sock`.
+
+priv const HYPR_CONNECT_TIMEOUT_MS: i64 = 1000
+priv const HYPR_READ_CHUNK_SIZE: u64 = 8192
+priv const HYPR_MAX_LINE_BUF: u64 = 16_777_216
+
+/// Workspace identifier in Hyprland JSON (integer in practice; `0` and `""` mean "no workspace").
+@derive(Eq, Hash)
+pub enum HyprWorkspaceId {
+    Int(i64)
+    Str(str)
+}
+
+/// Workspace reference embedded inside a Hyprland monitor or client object.
+pub struct HyprWorkspaceRef {
+    pub id: Option<HyprWorkspaceId> = .None
+    pub name: Option<str> = .None
+}
+
+/// Monitor entry returned by `j/monitors`.
+pub struct HyprMonitor {
+    pub disabled: bool = false
+    pub active_workspace: Option<HyprWorkspaceRef> = .None
+    pub special_workspace: Option<HyprWorkspaceRef> = .None
+}
+
+/// Client (window) entry returned by `j/clients`.
+pub struct HyprClient {
+    pub address: str = ""
+    pub pid: Option<i64> = .None
+    pub mapped: Option<bool> = .Some(true)
+    pub hidden: bool = false
+    pub pinned: bool = false
+    pub workspace: Option<HyprWorkspaceRef> = .None
+}
+
+priv struct HyprDirCandidate {
+    mtime: i64
+    path: str
+}
+
+/// Incremental newline-delimited parser for Hyprland's `.socket2.sock` stream.
+pub struct HyprEventParser {
+    priv rest: std.bytes.Bytes
+}
+
+/// Hyprland compositor backend.
+pub struct HyprBackend {
+    priv dir: str
+    priv fd: i32
+    priv parser: HyprEventParser
+    priv visible_ids: Set<str>
+    priv read_buf: std.bytes.Bytes
+    priv query_buf: std.bytes.Bytes
+}
+
+priv fn hypr_is_rescan_event(name: str) -> bool {
+    name == "openwindow" || name == "closewindow"
+}
+
+priv fn hypr_is_refresh_event(name: str) -> bool {
+    match name {
+        "workspace" | "workspacev2"
+        | "movewindow" | "movewindowv2"
+        | "activespecial" | "activespecialv2"
+        | "moveworkspace" | "moveworkspacev2"
+        | "renameworkspace"
+        | "monitoradded" | "monitoraddedv2"
+        | "monitorremoved" | "monitorremovedv2"
+        | "togglegroup" | "moveintogroup" | "moveoutofgroup"
+        | "pin" | "minimized" => true
+        _ => false
+    }
+}
+
+priv fn hypr_classify_str(line: str, visible_ids: Set<str>) -> BackendChange {
+    let pair_res = try std.text.split_once(line, ">>")
+    let name: str = match pair_res {
+        .Ok(p) => p.before
+        .Err(_) => line.clone()
+    }
+    let arg: str = match pair_res {
+        .Ok(p) => p.after
+        .Err(_) => ""
+    }
+    if hypr_is_rescan_event(name) {
+        return .Rescan
+    }
+    // Focus moves constantly, but only changes what is on screen when it brings
+    // another tab of a group to the front.
+    if hypr_is_refresh_event(name)
+        || (name == "activewindowv2"
+            && !arg.is_empty()
+            && arg != ","
+            && !visible_ids.contains_str(arg))
+    {
+        return .Refresh
+    }
+    .None
+}
+
+priv fn hypr_classify_line(line: [u8], visible_ids: Set<str>) -> BackendChange {
+    let s = if std.bytes.is_valid_utf8(line) {
+        std.text.from_utf8_slice(line) ?? ""
+    } else {
+        std.text.from_utf8_lossy(line)
+    }
+    hypr_classify_str(s, visible_ids)
+}
+
+/// Create a fresh `HyprEventParser`.
+pub fn hypr_event_parser_new() -> HyprEventParser {
+    HyprEventParser {
+        rest: std.bytes.Bytes.with_capacity(1024)
+    }
+}
+
+/// Buffered partial-line bytes waiting for the next newline.
+pub fn hypr_event_parser_buffered_len(p: HyprEventParser) -> u64 {
+    p.rest.len()
+}
+
+/// Digest event bytes and classify them into `None`, `Refresh`, or `Rescan`.
+///
+/// Returns `.Err` if an unterminated line exceeds the safety bound.
+pub fn hypr_event_parser_feed(
+    mut p: HyprEventParser,
+    data: [u8],
+    visible_ids: Set<str>,
+) -> Result<BackendChange, str> {
+    p.rest.push_bytes(data)
+
+    let last_nl_opt = std.bytes.rfind_byte(p.rest.view_of(), '\n')
+    let .Some(last_nl) = last_nl_opt else {
+        if p.rest.len() > HYPR_MAX_LINE_BUF {
+            p.rest.clear()
+            return .Err("event line exceeds maximum buffer size")
+        }
+        return .Ok(.None)
+    }
+
+    let need: BackendChange = .None
+    let start: u64 = 0
+    for i in 0..=last_nl {
+        if i == last_nl || p.rest.byte(i) == '\n' {
+            let change = hypr_classify_line(p.rest.view_range(start, i), visible_ids)
+            if change == .Rescan {
+                need = .Rescan
+                break
+            }
+            need = stronger_change(need, change)
+            start = i + 1
+        }
+    }
+
+    p.rest.consume(last_nl + 1)
+    if p.rest.len() > HYPR_MAX_LINE_BUF {
+        p.rest.clear()
+        return .Err("event line exceeds maximum buffer size")
+    }
+    .Ok(need)
+}
+
+priv fn hypr_parse_bool_or_null(c: std.json.Cursor, field: str) -> Result<bool, str> {
+    let kind = match (try c.kind()) {
+        .Ok(k) => k
+        .Err(e) => return .Err("invalid json: ${e.format()}")
+    }
+    match kind {
+        .Null => .Ok(false)
+        .Bool => match (try c.as_bool()) {
+            .Ok(b) => .Ok(b)
+            .Err(e) => .Err("fatal: unexpected json schema: $field: ${e.format()}")
+        }
+        _ => .Err("fatal: unexpected json schema: expected bool or null for $field")
+    }
+}
+
+priv fn hypr_parse_str_or_null(c: std.json.Cursor, field: str) -> Result<str, str> {
+    let kind = match (try c.kind()) {
+        .Ok(k) => k
+        .Err(e) => return .Err("invalid json: ${e.format()}")
+    }
+    match kind {
+        .Null => .Ok("")
+        .Str => match (try c.as_str()) {
+            .Ok(s) => .Ok(move s)
+            .Err(e) => .Err("fatal: unexpected json schema: $field: ${e.format()}")
+        }
+        _ => .Err("fatal: unexpected json schema: expected string or null for $field")
+    }
+}
+
+priv fn hypr_parse_opt_str(c: std.json.Cursor, field: str) -> Result<Option<str>, str> {
+    let kind = match (try c.kind()) {
+        .Ok(k) => k
+        .Err(e) => return .Err("invalid json: ${e.format()}")
+    }
+    match kind {
+        .Null => .Ok(.None)
+        .Str => match (try c.as_str()) {
+            .Ok(s) => .Ok(.Some(move s))
+            .Err(e) => .Err("fatal: unexpected json schema: $field: ${e.format()}")
+        }
+        _ => .Err("fatal: unexpected json schema: expected string or null for $field")
+    }
+}
+
+priv fn hypr_parse_opt_bool(c: std.json.Cursor, field: str) -> Result<Option<bool>, str> {
+    let kind = match (try c.kind()) {
+        .Ok(k) => k
+        .Err(e) => return .Err("invalid json: ${e.format()}")
+    }
+    match kind {
+        .Null => .Ok(.None)
+        .Bool => match (try c.as_bool()) {
+            .Ok(b) => .Ok(.Some(b))
+            .Err(e) => .Err("fatal: unexpected json schema: $field: ${e.format()}")
+        }
+        _ => .Err("fatal: unexpected json schema: expected bool or null for $field")
+    }
+}
+
+priv fn hypr_parse_opt_i64(c: std.json.Cursor, field: str) -> Result<Option<i64>, str> {
+    let kind = match (try c.kind()) {
+        .Ok(k) => k
+        .Err(e) => return .Err("invalid json: ${e.format()}")
+    }
+    match kind {
+        .Null => .Ok(.None)
+        .Number => match (try c.as_i64()) {
+            .Ok(v) => .Ok(.Some(v))
+            .Err(e) => .Err("fatal: unexpected json schema: $field: ${e.format()}")
+        }
+        _ => .Err("fatal: unexpected json schema: expected integer or null for $field")
+    }
+}
+
+priv fn hypr_parse_workspace_id(c: std.json.Cursor) -> Result<Option<HyprWorkspaceId>, str> {
+    let kind = match (try c.kind()) {
+        .Ok(k) => k
+        .Err(e) => return .Err("invalid json: ${e.format()}")
+    }
+    match kind {
+        .Null => .Ok(.None)
+        .Number => {
+            match (try c.as_i64()) {
+                .Ok(v) => {
+                    if v == 0 {
+                        .Ok(.None)
+                    } else {
+                        .Ok(.Some(.Int(v)))
+                    }
+                }
+                .Err(_) => match (try c.as_u64()) {
+                    .Ok(u) => {
+                        if u == 0 {
+                            .Ok(.None)
+                        } else {
+                            .Ok(.Some(.Int(u.to_i64())))
+                        }
+                    }
+                    .Err(e) => .Err("fatal: unexpected json schema: workspace id: ${e.format()}")
+                }
+            }
+        }
+        .Str => match (try c.as_str()) {
+            .Ok(s) => {
+                if s.is_empty() {
+                    .Ok(.None)
+                } else {
+                    .Ok(.Some(.Str(move s)))
+                }
+            }
+            .Err(e) => .Err("fatal: unexpected json schema: workspace id: ${e.format()}")
+        }
+        _ => .Err("fatal: unexpected json schema: expected workspace id (integer, string, or null)")
+    }
+}
+
+priv fn hypr_parse_opt_workspace_ref(
+    c: std.json.Cursor,
+    field: str,
+) -> Result<Option<HyprWorkspaceRef>, str> {
+    let kind = match (try c.kind()) {
+        .Ok(k) => k
+        .Err(e) => return .Err("invalid json: ${e.format()}")
+    }
+    match kind {
+        .Null => .Ok(.None)
+        .Object => {
+            let cur = c
+            let ws_id: Option<HyprWorkspaceId> = .None
+            let ws_name: Option<str> = .None
+            loop {
+                let next_res = try cur.next_field()
+                let f_opt = match next_res {
+                    .Ok(v) => v
+                    .Err(e) => return .Err("invalid json: ${e.format()}")
+                }
+                let .Some(f) = f_opt else { break }
+                if f.key_eq("id") {
+                    ws_id = hypr_parse_workspace_id(f.value)?
+                } else if f.key_eq("name") {
+                    ws_name = hypr_parse_opt_str(f.value, "workspace.name")?
+                }
+            }
+            .Ok(.Some(HyprWorkspaceRef { id: move ws_id, name: move ws_name }))
+        }
+        _ => .Err("fatal: unexpected json schema: expected object or null for $field")
+    }
+}
+
+priv fn hypr_parse_monitor(c: std.json.Cursor) -> Result<HyprMonitor, str> {
+    let kind = match (try c.kind()) {
+        .Ok(k) => k
+        .Err(e) => return .Err("invalid json: ${e.format()}")
+    }
+    if !(kind is .Object) {
+        return .Err("fatal: unexpected json schema: expected monitor object")
+    }
+    let cur = c
+    let disabled: bool = false
+    let active_workspace: Option<HyprWorkspaceRef> = .None
+    let special_workspace: Option<HyprWorkspaceRef> = .None
+    loop {
+        let next_res = try cur.next_field()
+        let f_opt = match next_res {
+            .Ok(v) => v
+            .Err(e) => return .Err("invalid json: ${e.format()}")
+        }
+        let .Some(f) = f_opt else { break }
+        if f.key_eq("disabled") {
+            disabled = hypr_parse_bool_or_null(f.value, "disabled")?
+        } else if f.key_eq("activeWorkspace") {
+            active_workspace = hypr_parse_opt_workspace_ref(f.value, "activeWorkspace")?
+        } else if f.key_eq("specialWorkspace") {
+            special_workspace = hypr_parse_opt_workspace_ref(f.value, "specialWorkspace")?
+        }
+    }
+    .Ok(HyprMonitor {
+        disabled
+        active_workspace: move active_workspace
+        special_workspace: move special_workspace
+    })
+}
+
+priv fn hypr_parse_client(c: std.json.Cursor) -> Result<HyprClient, str> {
+    let kind = match (try c.kind()) {
+        .Ok(k) => k
+        .Err(e) => return .Err("invalid json: ${e.format()}")
+    }
+    if !(kind is .Object) {
+        return .Err("fatal: unexpected json schema: expected client object")
+    }
+    let cur = c
+    let address: str = ""
+    let pid: Option<i64> = .None
+    let mapped: Option<bool> = .Some(true)
+    let hidden: bool = false
+    let pinned: bool = false
+    let workspace: Option<HyprWorkspaceRef> = .None
+    loop {
+        let next_res = try cur.next_field()
+        let f_opt = match next_res {
+            .Ok(v) => v
+            .Err(e) => return .Err("invalid json: ${e.format()}")
+        }
+        let .Some(f) = f_opt else { break }
+        if f.key_eq("address") {
+            address = hypr_parse_str_or_null(f.value, "address")?
+        } else if f.key_eq("pid") {
+            pid = hypr_parse_opt_i64(f.value, "pid")?
+        } else if f.key_eq("mapped") {
+            mapped = hypr_parse_opt_bool(f.value, "mapped")?
+        } else if f.key_eq("hidden") {
+            hidden = hypr_parse_bool_or_null(f.value, "hidden")?
+        } else if f.key_eq("pinned") {
+            pinned = hypr_parse_bool_or_null(f.value, "pinned")?
+        } else if f.key_eq("workspace") {
+            workspace = hypr_parse_opt_workspace_ref(f.value, "workspace")?
+        }
+    }
+    .Ok(HyprClient {
+        address: move address
+        pid
+        mapped
+        hidden
+        pinned
+        workspace: move workspace
+    })
+}
+
+priv fn hypr_parse_monitors_slice(bytes: [u8]) -> Result<Vec<HyprMonitor>, str> {
+    let root = std.json.Cursor.new(bytes)
+    let doc_res = try root.next_doc()
+    let doc_opt = match doc_res {
+        .Ok(v) => v
+        .Err(e) => return .Err("invalid json: ${e.format()}")
+    }
+    let .Some(doc) = doc_opt else {
+        return .Err("invalid json: empty reply")
+    }
+    if !root.at_end() {
+        return .Err("invalid json: trailing data")
+    }
+    let kind = match (try doc.kind()) {
+        .Ok(k) => k
+        .Err(e) => return .Err("invalid json: ${e.format()}")
+    }
+    if !(kind is .Array) {
+        return .Err("fatal: unexpected json schema: expected monitors array")
+    }
+    let out: Vec<HyprMonitor> = []
+    loop {
+        let next_res = try doc.next_elem()
+        let elem_opt = match next_res {
+            .Ok(v) => v
+            .Err(e) => return .Err("invalid json: ${e.format()}")
+        }
+        let .Some(elem) = elem_opt else { break }
+        out.push(hypr_parse_monitor(elem)?)
+    }
+    .Ok(move out)
+}
+
+priv fn hypr_parse_clients_slice(bytes: [u8]) -> Result<Vec<HyprClient>, str> {
+    let root = std.json.Cursor.new(bytes)
+    let doc_res = try root.next_doc()
+    let doc_opt = match doc_res {
+        .Ok(v) => v
+        .Err(e) => return .Err("invalid json: ${e.format()}")
+    }
+    let .Some(doc) = doc_opt else {
+        return .Err("invalid json: empty reply")
+    }
+    if !root.at_end() {
+        return .Err("invalid json: trailing data")
+    }
+    let kind = match (try doc.kind()) {
+        .Ok(k) => k
+        .Err(e) => return .Err("invalid json: ${e.format()}")
+    }
+    if !(kind is .Array) {
+        return .Err("fatal: unexpected json schema: expected clients array")
+    }
+    let out: Vec<HyprClient> = []
+    loop {
+        let next_res = try doc.next_elem()
+        let elem_opt = match next_res {
+            .Ok(v) => v
+            .Err(e) => return .Err("invalid json: ${e.format()}")
+        }
+        let .Some(elem) = elem_opt else { break }
+        out.push(hypr_parse_client(elem)?)
+    }
+    .Ok(move out)
+}
+
+/// Parse Hyprland `j/monitors` JSON (tolerant of invalid UTF-8 bytes).
+pub fn hypr_parse_monitors_json(data: [u8]) -> Result<Vec<HyprMonitor>, str> {
+    if std.bytes.is_valid_utf8(data) {
+        hypr_parse_monitors_slice(data)
+    } else {
+        let lossy = std.text.from_utf8_lossy(data)
+        hypr_parse_monitors_slice(lossy)
+    }
+}
+
+/// Parse Hyprland `j/clients` JSON (tolerant of invalid UTF-8 bytes).
+pub fn hypr_parse_clients_json(data: [u8]) -> Result<Vec<HyprClient>, str> {
+    if std.bytes.is_valid_utf8(data) {
+        hypr_parse_clients_slice(data)
+    } else {
+        let lossy = std.text.from_utf8_lossy(data)
+        hypr_parse_clients_slice(lossy)
+    }
+}
+
+priv fn hypr_record_shown_ws(
+    ws_opt: Option<HyprWorkspaceRef>,
+    mut shown_names: Set<str>,
+    mut shown_ids: Set<HyprWorkspaceId>,
+) {
+    if ws_opt is .Some(ws) {
+        if ws.name is .Some(name) && !name.is_empty() {
+            let _ = shown_names.insert(name.clone())
+        }
+        if ws.id is .Some(id) {
+            let _ = shown_ids.insert(id.clone())
+        }
+    }
+}
+
+/// Compute window visibility from Hyprland's `j/monitors` and `j/clients` output.
+///
+/// Hyprland's own `visible` field is true for every mapped window, including on
+/// hidden workspaces, so visibility is derived from the monitors' active and
+/// special workspaces.
+pub fn hypr_take_snapshot(monitors: [HyprMonitor], clients: [HyprClient]) -> Snapshot {
+    let shown_names: Set<str> = Set.with_capacity(monitors.len() * 2)
+    let shown_ids: Set<HyprWorkspaceId> = Set.with_capacity(monitors.len() * 2)
+
+    for mon in monitors {
+        if !mon.disabled {
+            hypr_record_shown_ws(mon.active_workspace, mut shown_names, mut shown_ids)
+            hypr_record_shown_ws(mon.special_workspace, mut shown_names, mut shown_ids)
+        }
+    }
+
+    let entries: Vec<WindowEntry> = Vec.with_capacity(clients.len())
+    let min_i32 = std.i32.MIN.to_i64()
+    let max_i32 = std.i32.MAX.to_i64()
+
+    for win in clients {
+        let is_mapped = match win.mapped {
+            .Some(v) => v
+            .None => false
+        }
+        if !is_mapped {
+            continue
+        }
+        let wid = std.text.strip_prefix(win.address, "0x") ?? win.address.clone()
+        let pid: i32 = match win.pid {
+            .Some(p) => if p >= min_i32 && p <= max_i32 { p.to_i32() } else { -1 }
+            .None => -1
+        }
+        let on_shown_ws = if win.workspace is .Some(ws) {
+            let name_match = if ws.name is .Some(n) {
+                !n.is_empty() && shown_names.contains_str(n)
+            } else {
+                false
+            }
+            let id_match = if ws.id is .Some(id) {
+                shown_ids.contains(id)
+            } else {
+                false
+            }
+            name_match || id_match
+        } else {
+            false
+        }
+        let seen = !win.hidden && (win.pinned || on_shown_ws)
+        entries.push(WindowEntry { wid: move wid, pid, visible: seen })
+    }
+
+    make_snapshot(entries.view_of())
+}
+
+priv fn hypr_is_dir_following_symlinks(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } {
+    if kind is .Dir {
+        return true
+    }
+    if kind is .Symlink {
+        let resolved = match (try std.sys.Fs.resolve(path)) {
+            .Ok(r) => r
+            .Err(_) => return false
+        }
+        let st = match (try std.sys.Fs.stat(resolved)) {
+            .Ok(s) => s
+            .Err(_) => return false
+        }
+        return st.kind is .Dir
+    }
+    false
+}
+
+priv fn hypr_candidate_dirs(base: str, signature: Option<str>) -> Vec<str> needs { AfSys, std.sys.Fs } {
+    let dirs: Vec<HyprDirCandidate> = []
+    if (try std.sys.Fs.list(base)) is .Ok(entries) {
+        for entry in entries {
+            if entry.name.starts_with(".") {
+                continue
+            }
+            let path = std.path.join(base, entry.name)
+            if hypr_is_dir_following_symlinks(path, entry.kind) {
+                let mtime = AfSys.stat_mtime_ns(path)
+                if mtime >= 0 {
+                    dirs.push(HyprDirCandidate { mtime, path: move path })
+                }
+            }
+        }
+    }
+    dirs.sort_by { a, b => b.mtime.cmp(a.mtime) }
+
+    let out: Vec<str> = Vec.with_capacity(dirs.len() + 1)
+    if signature is .Some(sig) && !sig.is_empty() {
+        out.push(std.path.join(base, sig))
+    }
+    for d in move dirs {
+        out.push(move d.path)
+    }
+    out
+}
+
+priv fn hypr_write_all(fd: i32, data: [u8]) -> Result<(), str> needs { AfSys } {
+    let sent: u64 = 0
+    while sent < data.len() {
+        let n = AfSys.fd_write(fd, data[sent..])
+        if n == 0 {
+            return .Err("write command: closed")
+        }
+        if n < 0 {
+            return .Err("write command: errno ${-n}")
+        }
+        sent += n.to_u64()
+    }
+    .Ok(())
+}
+
+priv fn hypr_read_to_end(fd: i32, mut buf: std.bytes.Bytes) -> Result<(), str> needs { AfSys } {
+    buf.clear()
+    let tmp: [u8; 8192] = [0; 8192]
+    loop {
+        let n = AfSys.fd_read(fd, mut tmp)
+        if n == 0 {
+            break
+        }
+        if n < 0 {
+            return .Err("read reply: errno ${-n}")
+        }
+        buf.push_bytes(tmp[0..n.to_u64()])
+    }
+    .Ok(())
+}
+
+priv fn hypr_query_raw(mut b: HyprBackend, command: [u8]) -> Result<(), str> needs { AfSys } {
+    let cmd_path = std.path.join(b.dir, ".socket.sock")
+    let fd = AfSys.unix_connect_path(cmd_path, HYPR_CONNECT_TIMEOUT_MS)
+    if fd < 0 {
+        return .Err("$cmd_path: errno ${-fd}")
+    }
+    defer {
+        let _ = AfSys.fd_close(fd)
+    }
+    hypr_write_all(fd, command)?
+    hypr_read_to_end(fd, mut b.query_buf)?
+    .Ok(())
+}
+
+/// Discover and connect to a running Hyprland instance under `runtime_dir`.
+///
+/// Tries `$HYPRLAND_INSTANCE_SIGNATURE` first, then falls back to directories
+/// in `<runtime_dir>/hypr/*/` sorted by modification time (newest first).
+pub fn hypr_connect(runtime_dir: str) -> Result<Option<HyprBackend>, str> needs { AfSys, std.sys.Fs, std.sys.Env } {
+    let sig = std.sys.Env.var_non_empty("HYPRLAND_INSTANCE_SIGNATURE")
+    hypr_connect_with_signature(runtime_dir, sig)
+}
+
+/// Connect with an explicit optional instance signature (useful for tests).
+pub fn hypr_connect_with_signature(
+    runtime_dir: str,
+    signature: Option<str>,
+) -> Result<Option<HyprBackend>, str> needs { AfSys, std.sys.Fs } {
+    let base = std.path.join(runtime_dir, "hypr")
+    let candidates = hypr_candidate_dirs(base, signature)
+    for dir in move candidates {
+        let ev_path = std.path.join(dir, ".socket2.sock")
+        let fd = AfSys.unix_connect_path(ev_path, HYPR_CONNECT_TIMEOUT_MS)
+        if fd < 0 {
+            continue
+        }
+        let nb = AfSys.fd_set_nonblock(fd, 1)
+        if nb < 0 {
+            let _ = AfSys.fd_close(fd)
+            return .Err("failed to set non-blocking mode: errno ${-nb}")
+        }
+        return .Ok(.Some(HyprBackend {
+            dir: move dir
+            fd
+            parser: hypr_event_parser_new()
+            visible_ids: Set.new()
+            read_buf: std.bytes.Bytes.with_capacity(8192)
+            query_buf: std.bytes.Bytes.with_capacity(16384)
+        }))
+    }
+    .Ok(.None)
+}
+
+/// Lowercase backend name (`"hyprland"`).
+pub fn hypr_name(_b: HyprBackend) -> str {
+    "hyprland"
+}
+
+/// Non-blocking file descriptor to monitor in `epoll`.
+pub fn hypr_raw_fd(b: HyprBackend) -> Option<i32> {
+    if b.fd >= 0 { .Some(b.fd) } else { .None }
+}
+
+/// Close the Hyprland event socket. Idempotent.
+pub fn hypr_close(mut b: HyprBackend) needs { AfSys } {
+    if b.fd >= 0 {
+        let _ = AfSys.fd_close(b.fd)
+        b.fd = -1
+    }
+}
+
+/// Drain all currently available bytes from `.socket2.sock` without blocking.
+pub fn hypr_on_readable(mut b: HyprBackend) -> BackendChange needs { AfSys, std.sys.Stdio } {
+    if b.fd < 0 {
+        return .Lost
+    }
+
+    b.read_buf.clear()
+    let tmp: [u8; 8192] = [0; 8192]
+    let eof: bool = false
+    let eagain: i64 = -std.os.EAGAIN.to_i64()
+
+    loop {
+        let n = AfSys.fd_read(b.fd, mut tmp)
+        if n == 0 {
+            eof = true
+            break
+        }
+        if n > 0 {
+            b.read_buf.push_bytes(tmp[0..n.to_u64()])
+        } else if n == eagain {
+            break
+        } else {
+            eof = true
+            break
+        }
+    }
+
+    if eof {
+        hypr_close(mut b)
+        return .Lost
+    }
+
+    let feed_res = hypr_event_parser_feed(mut b.parser, b.read_buf.view_of(), b.visible_ids)
+    match feed_res {
+        .Ok(change) => change
+        .Err(e) => {
+            std.sys.Stdio.eprintln("hyprland: bad event stream ($e)")
+            hypr_close(mut b)
+            .Lost
+        }
+    }
+}
+
+/// Query `j/monitors` and `j/clients` on `.socket.sock` and compute the snapshot.
+pub fn hypr_snapshot(mut b: HyprBackend) -> Result<Option<Snapshot>, str> needs { AfSys } {
+    b.visible_ids.clear()
+    hypr_query_raw(mut b, b"j/monitors")?
+    let monitors = hypr_parse_monitors_json(b.query_buf.view_of())?
+    hypr_query_raw(mut b, b"j/clients")?
+    let clients = hypr_parse_clients_json(b.query_buf.view_of())?
+    let snap = hypr_take_snapshot(monitors.view_of(), clients.view_of())
+    b.visible_ids = snap.visible_ids.clone()
+    .Ok(.Some(move snap))
+}

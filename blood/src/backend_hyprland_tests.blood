@@ -1,0 +1,269 @@
+// Unit and fake-socket tests for the Hyprland backend.
+
+priv fn hypr_test_set_i32(xs: [i32]) -> Set<i32> {
+    let s: Set<i32> = Set.new()
+    for x in xs {
+        let _ = s.insert(x)
+    }
+    s
+}
+
+priv fn hypr_test_set_str(xs: [str]) -> Set<str> {
+    let s: Set<str> = Set.new()
+    for x in xs {
+        let _ = s.insert(x.clone())
+    }
+    s
+}
+
+test "hyprland: event parser kinds" {
+    let visible = hypr_test_set_str(["aa"])
+    let cases: Vec<(str, BackendChange)> = [
+        ("workspace>>2", .Refresh),
+        ("workspacev2>>2,2", .Refresh),
+        ("movewindow>>a,2", .Refresh),
+        ("movewindowv2>>a,2,2", .Refresh),
+        ("activespecial>>special:term,eDP-1", .Refresh),
+        ("activespecialv2>>,,eDP-1", .Refresh),
+        ("monitoradded>>HDMI-A-1", .Refresh),
+        ("monitorremoved>>HDMI-A-1", .Refresh),
+        ("openwindow>>a,2,foot,foot", .Rescan),
+        ("closewindow>>a", .Rescan),
+        ("activewindowv2>>aa", .None),
+        ("activewindowv2>>", .None),
+        ("activewindowv2>>,", .None),
+        ("activewindowv2>>bb", .Refresh),
+        ("windowtitlev2>>a,workspace>>2", .None),
+        ("activelayout>>k,x", .None),
+    ]
+
+    for c in cases {
+        let p = hypr_event_parser_new()
+        let buf = std.bytes.Bytes.new()
+        buf.push_str(c.0)
+        buf.push_byte('\n')
+        let res = hypr_event_parser_feed(mut p, buf.view_of(), visible)
+        assert res == .Ok(c.1)
+        assert hypr_event_parser_buffered_len(p) == 0
+    }
+}
+
+test "hyprland: event parser split reads and invalid utf8" {
+    let p = hypr_event_parser_new()
+    let empty: Set<str> = Set.new()
+    assert hypr_event_parser_feed(mut p, b"works", empty) == .Ok(.None)
+    assert hypr_event_parser_feed(mut p, b"pace>>2\nopenwin", empty) == .Ok(.Refresh)
+    assert hypr_event_parser_feed(mut p, b"dow>>a,b\n", empty) == .Ok(.Rescan)
+    assert hypr_event_parser_buffered_len(p) == 0
+
+    // Invalid UTF-8 in title/arg must not fail
+    assert hypr_event_parser_feed(mut p, b"windowtitlev2>>a,\xff\xfe\nworkspace>>3\n", empty) == .Ok(.Refresh)
+}
+
+test "hyprland: take_snapshot visibility rules" {
+    let mon_json = """
+        [
+            {"id": 0, "disabled": false,
+             "activeWorkspace": {"id": 1, "name": "1"},
+             "specialWorkspace": {"id": -98, "name": "special:x"}},
+            {"id": 1, "disabled": true,
+             "activeWorkspace": {"id": 2, "name": "2"},
+             "specialWorkspace": {"id": 0, "name": ""}}
+        ]
+        """
+    let cli_json = """
+        [
+            {"address": "0xaaaa0001", "pid": 100, "mapped": true, "hidden": false, "pinned": false, "visible": true, "workspace": {"id": 1, "name": "1"}},
+            {"address": "0xaaaa0002", "pid": 200, "mapped": true, "hidden": false, "pinned": false, "visible": true, "workspace": {"id": 2, "name": "2"}},
+            {"address": "0xaaaa0003", "pid": 300, "mapped": true, "hidden": false, "pinned": false, "visible": true, "workspace": {"id": -98, "name": "special:x"}},
+            {"address": "0xaaaa0004", "pid": 400, "mapped": true, "hidden": true,  "pinned": false, "workspace": {"id": 1, "name": "1"}},
+            {"address": "0xaaaa0005", "pid": 500, "mapped": true, "hidden": false, "pinned": true,  "workspace": {"id": 9, "name": "9"}},
+            {"address": "0xaaaa0006", "pid": 600, "mapped": false, "hidden": false, "pinned": true, "workspace": {"id": 1, "name": "1"}},
+            {"address": "0xaaaa0007", "pid": 700, "mapped": true, "hidden": false, "pinned": false, "workspace": {"id": 0, "name": ""}}
+        ]
+        """
+
+    let monitors = match hypr_parse_monitors_json(mon_json) {
+        .Ok(m) => m
+        .Err(e) => { assert false; return }
+    }
+    let clients = match hypr_parse_clients_json(cli_json) {
+        .Ok(c) => c
+        .Err(e) => { assert false; return }
+    }
+
+    let snap = hypr_take_snapshot(monitors.view_of(), clients.view_of())
+    assert snap.window_pids == hypr_test_set_i32([100, 200, 300, 400, 500, 700])
+    assert snap.visible_pids == hypr_test_set_i32([100, 300, 500])
+    assert snap.visible_ids == hypr_test_set_str(["aaaa0001", "aaaa0003", "aaaa0005"])
+}
+
+test "hyprland: json schema defaults, nulls, and string workspace ids" {
+    let mon_json = """
+        [
+            {"disabled": null, "activeWorkspace": {"id": "ws-alpha", "name": null}, "specialWorkspace": null}
+        ]
+        """
+    let cli_json = """
+        [
+            {"address": "0x11", "pid": 111, "hidden": null, "pinned": null, "workspace": {"id": "ws-alpha", "name": null}},
+            {"address": "0x22", "pid": 222, "mapped": null, "workspace": {"id": "ws-alpha", "name": null}},
+            {"address": null, "pid": 333, "workspace": {"id": 0, "name": ""}}
+        ]
+        """
+    let monitors = match hypr_parse_monitors_json(mon_json) {
+        .Ok(m) => m
+        .Err(_) => { assert false; return }
+    }
+    let clients = match hypr_parse_clients_json(cli_json) {
+        .Ok(c) => c
+        .Err(_) => { assert false; return }
+    }
+    let snap = hypr_take_snapshot(monitors.view_of(), clients.view_of())
+    assert snap.window_pids == hypr_test_set_i32([111, 333])
+    assert snap.visible_pids == hypr_test_set_i32([111])
+    assert snap.visible_ids == hypr_test_set_str(["11"])
+    // Non-array root is a schema error
+    assert hypr_parse_monitors_json("{}").is_err()
+    assert hypr_parse_clients_json("not json").is_err()
+}
+
+test "hyprland: fake socket roundtrip and eof" {
+    provide { std.sys.Host, AfSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "afh")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let runtime = tmp.path()
+        let sig_dir = std.path.join(std.path.join(runtime, "hypr"), "sig")
+        std.sys.Fs.make_dir_all(sig_dir)?
+
+        let req_path = std.path.join(sig_dir, ".socket.sock")
+        let ev_path = std.path.join(sig_dir, ".socket2.sock")
+
+        let req_raw = std.os.into_raw(std.sys.Unix.listen(req_path, 8)?)
+        let ev_raw = std.os.into_raw(std.sys.Unix.listen(ev_path, 8)?)
+
+        let broken = std.sync.Atomic.new(false)
+        let queries = std.sync.Atomic.new(0u64)
+        let ch = std.sync.Channel.new<str>(8)
+        defer std.sync.Channel.release(move ch)
+        let ev_sink = ch.sink()
+
+        scope {
+            let req_task = fork {
+                let req_listener = std.os.from_raw(req_raw)
+                defer std.sys.Net.close_quiet(move req_listener)
+                loop {
+                    let conn = match (try std.sys.Net.accept(req_listener)) {
+                        .Ok(c) => c
+                        .Err(_) => break
+                    }
+                    let req = std.bytes.Bytes.with_capacity(64)
+                    let n = match (try std.sys.Net.recv_upto(conn, mut req, 64)) {
+                        .Ok(k) => k
+                        .Err(_) => {
+                            std.sys.Net.close_quiet(move conn)
+                            break
+                        }
+                    }
+                    if n == 0 {
+                        std.sys.Net.close_quiet(move conn)
+                        break
+                    }
+                    let _ = queries.fetch_add(1, .SeqCst)
+                    let reply: str = if broken.load(.SeqCst) {
+                        "nonsense"
+                    } else if req.view_of().eq(b"j/monitors") {
+                        "[{\"id\":0,\"disabled\":false,\"activeWorkspace\":{\"id\":1,\"name\":\"1\"},\"specialWorkspace\":{\"id\":0,\"name\":\"\"}}]"
+                    } else {
+                        "[{\"address\":\"0xaa\",\"pid\":100,\"mapped\":true,\"hidden\":false,\"pinned\":false,\"workspace\":{\"id\":1,\"name\":\"1\"}},{\"address\":\"0xbb\",\"pid\":200,\"mapped\":true,\"hidden\":false,\"pinned\":false,\"workspace\":{\"id\":2,\"name\":\"2\"}}]"
+                    }
+                    let _ = try std.sys.Net.send(conn, reply)
+                    std.sys.Net.close_quiet(move conn)
+                }
+            }
+
+            let ev_task = fork {
+                let ev_listener = std.os.from_raw(ev_raw)
+                defer std.sys.Net.close_quiet(move ev_listener)
+                if (try std.sys.Net.accept(ev_listener)) is .Ok(conn) {
+                    loop {
+                        match (try ch.recv()) {
+                            .Ok(msg) => {
+                                let _ = try std.sys.Net.send(conn, msg)
+                            }
+                            .Err(_) => break
+                        }
+                    }
+                    std.sys.Net.close_quiet(move conn)
+                }
+            }
+
+            // Stale signature falls back to existing sig directory
+            let conn_res = hypr_connect_with_signature(runtime, .Some("stale"))
+            let backend = match move conn_res {
+                .Ok(.Some(b)) => b
+                _ => {
+                    std.sync.Sink.release(move ev_sink)
+                    let _ = req_task.join_ok()
+                    let _ = ev_task.join_ok()
+                    assert false
+                    return
+                }
+            }
+            assert hypr_name(backend) == "hyprland"
+            let fd: i32 = match hypr_raw_fd(backend) {
+                .Some(f) => f
+                .None => {
+                    assert false
+                    -1
+                }
+            }
+
+            let snap_res = hypr_snapshot(mut backend)
+            let snap = match move snap_res {
+                .Ok(.Some(s)) => s
+                _ => {
+                    assert false
+                    Snapshot { window_pids: Set.new(), visible_pids: Set.new(), visible_ids: Set.new() }
+                }
+            }
+            assert snap.window_pids == hypr_test_set_i32([100, 200])
+            assert snap.visible_pids == hypr_test_set_i32([100])
+            assert queries.load(.SeqCst) == 2
+
+            // First event: focus on already-visible window -> None
+            assert ev_sink.send("activewindowv2>>aa\n").is_ok()
+            assert AfSys.fd_poll_read(fd, 2000) > 0
+            assert hypr_on_readable(mut backend) == .None
+
+            // Next event -> Refresh
+            assert ev_sink.send("workspace>>2\n").is_ok()
+            assert AfSys.fd_poll_read(fd, 2000) > 0
+            assert hypr_on_readable(mut backend) == .Refresh
+
+            // Next event -> Rescan
+            assert ev_sink.send("openwindow>>cc,1,foot,foot\n").is_ok()
+            assert AfSys.fd_poll_read(fd, 2000) > 0
+            assert hypr_on_readable(mut backend) == .Rescan
+
+            // Broken reply -> snapshot error
+            broken.store(true, .SeqCst)
+            assert hypr_snapshot(mut backend).is_err()
+
+            // EOF -> Lost + closed
+            std.sync.Sink.release(move ev_sink)
+            ev_task.join_ok()
+            assert AfSys.fd_poll_read(fd, 2000) > 0
+            assert hypr_on_readable(mut backend) == .Lost
+            assert hypr_raw_fd(backend).is_none()
+
+            // Stop req_task cleanly
+            let stop_fd = AfSys.unix_connect_path(req_path, 1000)
+            if stop_fd >= 0 {
+                let _ = AfSys.fd_close(stop_fd)
+            }
+            req_task.join_ok()
+        }
+    }
+}
