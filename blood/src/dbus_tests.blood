@@ -1,0 +1,689 @@
+// Unit and real dbus-daemon integration tests for pure-Blood D-Bus 1.0 client.
+
+priv fn dbus_test_be_pad(mut buf: std.bytes.Bytes, align: u64) {
+    let rem = buf.len() & (align - 1)
+    if rem != 0 {
+        let target = buf.len() + (align - rem)
+        buf.resize(target, 0)
+    }
+}
+
+priv fn dbus_test_be_u16(mut buf: std.bytes.Bytes, v: u16) {
+    dbus_test_be_pad(mut buf, 2)
+    buf.push_u16_be(v)
+}
+
+priv fn dbus_test_be_u32(mut buf: std.bytes.Bytes, v: u32) {
+    dbus_test_be_pad(mut buf, 4)
+    buf.push_u32_be(v)
+}
+
+priv fn dbus_test_be_i32(mut buf: std.bytes.Bytes, v: i32) {
+    dbus_test_be_pad(mut buf, 4)
+    buf.push_u32_be(v.to_u32())
+}
+
+priv fn dbus_test_be_u64(mut buf: std.bytes.Bytes, v: u64) {
+    dbus_test_be_pad(mut buf, 8)
+    buf.push_u64_be(v)
+}
+
+priv fn dbus_test_be_str(mut buf: std.bytes.Bytes, s: str) {
+    dbus_test_be_u32(mut buf, s.len().to_u32())
+    buf.push_str(s)
+    buf.push_byte(0)
+}
+
+priv fn dbus_test_be_sig(mut buf: std.bytes.Bytes, s: str) {
+    buf.push_byte(s.len().to_u8())
+    buf.push_str(s)
+    buf.push_byte(0)
+}
+
+priv fn dbus_test_be_arr(mut buf: std.bytes.Bytes, elem_align: u64, f: (mut std.bytes.Bytes) -> ()) {
+    dbus_test_be_pad(mut buf, 4)
+    let lp = buf.len()
+    buf.push_u32_be(0)
+    dbus_test_be_pad(mut buf, elem_align)
+    let start = buf.len()
+    f(mut buf)
+    let n = (buf.len() - start).to_u32()
+    buf.put_u32_be(lp, n)
+}
+
+priv fn dbus_test_stop_child(move child: std.sys.IoChild) needs { std.sys.Process } {
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn dbus_test_spawn_daemon(dir: str, address: str) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let conf_path = std.path.join(dir, "bus.conf")
+    let conf = "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\"\n \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\">\n<busconfig>\n  <type>session</type>\n  <listen>$address</listen>\n  <auth>EXTERNAL</auth>\n  <policy context=\"default\">\n    <allow send_destination=\"*\" eavesdrop=\"true\"/>\n    <allow eavesdrop=\"true\"/>\n    <allow own=\"*\"/>\n  </policy>\n</busconfig>\n"
+    std.sys.Fs.write(conf_path, std.bytes.of_str(conf))?
+    let cmd = std.sys.Command {
+        program: "dbus-daemon"
+        args: ["--config-file=$conf_path", "--nofork"]
+        cwd: ""
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: 0
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: true
+    }
+    std.sys.spawn_io(cmd, opts)?
+}
+
+priv fn dbus_test_wait_bus_ready(address: str) -> bool needs { AfSys, std.sys.Clock } {
+    let deadline = AfSys.monotonic_ns() + 5_000_000_000
+    while AfSys.monotonic_ns() < deadline {
+        let res = try DbusConn.connect_address(address)
+        if move res is .Ok(c) {
+            let probe = move c
+            probe.close()
+            return true
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+    false
+}
+
+test "dbus address parsing percent unescape and semicolon fallbacks" {
+    let targets = dbus_parse_address_list(
+        "tcp:host=127.0.0.1,port=99;unix:path=/run/user/1000/my%20bus,guid=abcd;unix:abstract=/tmp/dbus-1234",
+    )?
+    assert targets.len() == 2
+    assert targets[0] == DbusUnixTarget.Path(std.bytes.of_str("/run/user/1000/my bus"))
+    assert targets[1] == DbusUnixTarget.Abstract(std.bytes.of_str("/tmp/dbus-1234"))
+
+    let no_unix = try dbus_parse_address_list("tcp:host=127.0.0.1")
+    assert no_unix.is_err()
+
+    let bad_param = try dbus_parse_address_list("unix:notapair")
+    assert bad_param.is_err()
+
+    let bad_escape = try dbus_percent_unescape("/tmp/bad%2")
+    assert bad_escape.is_err()
+
+    let bad_hex = try dbus_percent_unescape("/tmp/bad%zz")
+    assert bad_hex.is_err()
+
+    let mixed_case = dbus_percent_unescape("/a%2f%2Fb")?
+    assert mixed_case == std.bytes.of_str("/a//b")
+}
+
+test "dbus env address resolution system and session defaults" {
+    provide { std.sys.Env.Test } {
+        assert dbus_system_bus_address() == "unix:path=/run/dbus/system_bus_socket"
+
+        let no_session = try dbus_session_bus_address()
+        assert no_session.is_err()
+
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        assert dbus_session_bus_address()? == "unix:path=/run/user/1000/bus"
+
+        std.sys.Env.Test.set("DBUS_SESSION_BUS_ADDRESS", "unix:abstract=/tmp/custom")
+        assert dbus_session_bus_address()? == "unix:abstract=/tmp/custom"
+
+        std.sys.Env.Test.set("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/tmp/sysbus")
+        assert dbus_system_bus_address() == "unix:path=/tmp/sysbus"
+    }
+}
+
+test "dbus wire encoder and decoder all basic types and alignment" {
+    assert dbus_type_alignment("y")? == 1
+    assert dbus_type_alignment("g")? == 1
+    assert dbus_type_alignment("v")? == 1
+    assert dbus_type_alignment("n")? == 2
+    assert dbus_type_alignment("q")? == 2
+    assert dbus_type_alignment("b")? == 4
+    assert dbus_type_alignment("i")? == 4
+    assert dbus_type_alignment("u")? == 4
+    assert dbus_type_alignment("s")? == 4
+    assert dbus_type_alignment("o")? == 4
+    assert dbus_type_alignment("a{sv}")? == 4
+    assert dbus_type_alignment("x")? == 8
+    assert dbus_type_alignment("t")? == 8
+    assert dbus_type_alignment("d")? == 8
+    assert dbus_type_alignment("(ys)")? == 8
+    assert dbus_type_alignment("{sv}")? == 8
+
+    let enc = DbusEncoder.new()
+    enc.write_byte(0x7f)
+    enc.write_i16(-1234)
+    enc.write_u16(54321)
+    enc.write_bool(true)
+    enc.write_i32(-999_999)
+    enc.write_u32(3_000_000_000)
+    enc.write_i64(-9_000_000_000_000)
+    enc.write_u64(18_000_000_000_000)
+    enc.write_f64(3.25)
+    enc.write_string("hello")
+    enc.write_object_path("/org/example/Obj")
+    enc.write_signature("a{sv}")
+    enc.write_struct { s =>
+        s.write_byte(42)
+        s.write_u64(0x1122_3344_5566_7788)
+        s.write_string("nested")
+    }
+    enc.write_variant("i") { v => v.write_i32(-77) }
+
+    let sig = "ynqbiuxtdsog(yts)v"
+    let wire = dbus_encode_message(
+        .MethodCall,
+        DBUS_FLAG_NO_AUTO_START,
+        12,
+        DbusHeaderFields {
+            path: .Some("/test/path")
+            interface: .Some("io.test.Iface")
+            member: .Some("AllTypes")
+            destination: .Some("io.test.Dest")
+            signature: sig.clone()
+        },
+        enc.view_of(),
+    )
+
+    let .Some(frame) = dbus_try_decode_message(wire.view_of())? else {
+        assert false
+        return
+    }
+    assert frame.consumed == wire.len()
+    assert frame.msg.endian == .Little
+    assert frame.msg.msg_type == .MethodCall
+    assert frame.msg.flags == DBUS_FLAG_NO_AUTO_START
+    assert frame.msg.serial == 12
+    assert frame.msg.path == .Some("/test/path")
+    assert frame.msg.interface == .Some("io.test.Iface")
+    assert frame.msg.member == .Some("AllTypes")
+    assert frame.msg.destination == .Some("io.test.Dest")
+    assert frame.msg.signature == sig
+
+    let vals = frame.msg.decode_body()?
+    assert vals.len() == 14
+    assert vals[0].as_u8() == .Some(0x7f)
+    assert vals[1].as_i16() == .Some(-1234)
+    assert vals[2].as_u16() == .Some(54321)
+    assert vals[3].as_bool() == .Some(true)
+    assert vals[4].as_i32() == .Some(-999_999)
+    assert vals[5].as_u32() == .Some(3_000_000_000)
+    assert vals[6].as_i64() == .Some(-9_000_000_000_000)
+    assert vals[7].as_u64() == .Some(18_000_000_000_000)
+    assert vals[8].as_f64() == .Some(3.25)
+    assert vals[9].as_str() == .Some("hello")
+    assert vals[10].as_str() == .Some("/org/example/Obj")
+    assert vals[11].as_str() == .Some("a{sv}")
+    assert vals[13].as_i32() == .Some(-77)
+    if vals[12] is .Struct(fields) {
+        assert fields.len() == 3
+        assert fields[0].as_u8() == .Some(42)
+        assert fields[1].as_u64() == .Some(0x1122_3344_5566_7788)
+        assert fields[2].as_str() == .Some("nested")
+    } else {
+        assert false
+    }
+}
+
+test "dbus empty dict array alignment after length prefix" {
+    // sa{sv}as with an EMPTY a{sv} must still align to 8 bytes after the u32 length.
+    let enc = DbusEncoder.new()
+    enc.write_string(DBUS_PPD_DEST)
+    enc.write_array(8) { _ => {} }
+    let inv: [str; 1] = ["InvalidProp"]
+    enc.write_string_array(inv)
+
+    let wire = dbus_encode_message(
+        .Signal,
+        0,
+        7,
+        DbusHeaderFields {
+            path: .Some(DBUS_PPD_PATH)
+            interface: .Some(DBUS_PROPS_IFACE)
+            member: .Some("PropertiesChanged")
+            signature: "sa{sv}as"
+        },
+        enc.view_of(),
+    )
+    let .Some(frame) = dbus_try_decode_message(wire.view_of())? else {
+        assert false
+        return
+    }
+    assert frame.consumed == wire.len()
+    assert frame.msg.serial == 7
+    assert frame.msg.msg_type == .Signal
+    let pc = frame.msg.decode_properties_changed()?
+    assert pc.interface == DBUS_PPD_DEST
+    assert pc.changed.len() == 0
+    assert pc.invalidated.len() == 1
+    assert pc.invalidated[0] == "InvalidProp"
+}
+
+test "dbus big endian decoder complex variants and partial chunking" {
+    let body = std.bytes.Bytes.new()
+    dbus_test_be_str(mut body, DBUS_PPD_DEST)
+    dbus_test_be_arr(mut body, 8) { b =>
+        // Entry 1: "Profiles" -> variant(aa{sv})
+        dbus_test_be_pad(mut b, 8)
+        dbus_test_be_str(mut b, "Profiles")
+        dbus_test_be_sig(mut b, "aa{sv}")
+        dbus_test_be_arr(mut b, 4) { arr =>
+            dbus_test_be_arr(mut arr, 8) { dict =>
+                dbus_test_be_pad(mut dict, 8)
+                dbus_test_be_str(mut dict, "Profile")
+                dbus_test_be_sig(mut dict, "s")
+                dbus_test_be_str(mut dict, "balanced")
+            }
+        }
+        // Entry 2: "Count" -> variant(i)
+        dbus_test_be_pad(mut b, 8)
+        dbus_test_be_str(mut b, "Count")
+        dbus_test_be_sig(mut b, "i")
+        dbus_test_be_i32(mut b, -42)
+        // Entry 3: "Flag" -> variant(b)
+        dbus_test_be_pad(mut b, 8)
+        dbus_test_be_str(mut b, "Flag")
+        dbus_test_be_sig(mut b, "b")
+        dbus_test_be_u32(mut b, 1)
+        // Entry 4: "Short" -> variant(q)
+        dbus_test_be_pad(mut b, 8)
+        dbus_test_be_str(mut b, "Short")
+        dbus_test_be_sig(mut b, "q")
+        dbus_test_be_u16(mut b, 0x1234)
+        // Entry 5: "Big64" -> variant(t)
+        dbus_test_be_pad(mut b, 8)
+        dbus_test_be_str(mut b, "Big64")
+        dbus_test_be_sig(mut b, "t")
+        dbus_test_be_u64(mut b, 0x0102_0304_0506_0708)
+        // Entry 6: "ActiveProfile" -> variant(s)
+        dbus_test_be_pad(mut b, 8)
+        dbus_test_be_str(mut b, "ActiveProfile")
+        dbus_test_be_sig(mut b, "s")
+        dbus_test_be_str(mut b, "power-saver")
+    }
+    dbus_test_be_arr(mut body, 4) { _ => {} }
+
+    let wire = std.bytes.Bytes.new()
+    wire.push_byte('B')
+    wire.push_byte(4)
+    wire.push_byte(0)
+    wire.push_byte(1)
+    dbus_test_be_u32(mut wire, body.len().to_u32())
+    dbus_test_be_u32(mut wire, 99)
+    dbus_test_be_arr(mut wire, 8) { h =>
+        dbus_test_be_pad(mut h, 8)
+        h.push_byte(1)
+        dbus_test_be_sig(mut h, "o")
+        dbus_test_be_str(mut h, DBUS_PPD_PATH)
+
+        dbus_test_be_pad(mut h, 8)
+        h.push_byte(2)
+        dbus_test_be_sig(mut h, "s")
+        dbus_test_be_str(mut h, DBUS_PROPS_IFACE)
+
+        dbus_test_be_pad(mut h, 8)
+        h.push_byte(3)
+        dbus_test_be_sig(mut h, "s")
+        dbus_test_be_str(mut h, "PropertiesChanged")
+
+        dbus_test_be_pad(mut h, 8)
+        h.push_byte(8)
+        dbus_test_be_sig(mut h, "g")
+        dbus_test_be_sig(mut h, "sa{sv}as")
+    }
+    dbus_test_be_pad(mut wire, 8)
+    wire.push_bytes(body.view_of())
+
+    let full = wire.view_of()
+    assert dbus_try_decode_message(full[0..10])?.is_none()
+    assert dbus_try_decode_message(full[0..full.len() - 1])?.is_none()
+
+    let .Some(frame) = dbus_try_decode_message(full)? else {
+        assert false
+        return
+    }
+    assert frame.consumed == full.len()
+    assert frame.msg.endian == .Big
+    assert frame.msg.serial == 99
+
+    let pc = frame.msg.decode_properties_changed()?
+    assert pc.interface == DBUS_PPD_DEST
+    assert pc.invalidated.is_empty()
+    assert pc.changed.get_view("ActiveProfile") is .Some(ap) && ap.as_str() == .Some("power-saver")
+    assert pc.changed.get_view("Count") is .Some(cnt) && cnt.as_i32() == .Some(-42)
+    assert pc.changed.get_view("Flag") is .Some(fl) && fl.as_bool() == .Some(true)
+    assert pc.changed.get_view("Short") is .Some(sh) && sh.as_u16() == .Some(0x1234)
+    assert pc.changed.get_view("Big64") is .Some(b64) && b64.as_u64() == .Some(0x0102_0304_0506_0708)
+    assert frame.msg.decode_active_profile_changed()? == .Some("power-saver")
+}
+
+test "dbus malformed protocol errors and spoofed ppd sender rejection" {
+    let bad_endian: [u8; 16] = ['X', 1, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+    assert (try dbus_try_decode_message(bad_endian)).is_err()
+
+    let zero_serial: [u8; 16] = ['l', 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert (try dbus_try_decode_message(zero_serial)).is_err()
+
+    let bad_ver: [u8; 16] = ['l', 1, 0, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+    assert (try dbus_try_decode_message(bad_ver)).is_err()
+
+    let bad_bool_bytes: [u8; 4] = [2, 0, 0, 0]
+    let dec = DbusDecoder.new(bad_bool_bytes, .Little)
+    assert (try dec.read_bool()).is_err()
+
+    // Construct a PropertiesChanged signal and verify spoofed sender rejection.
+    let enc = DbusEncoder.new()
+    enc.write_string(DBUS_PPD_DEST)
+    enc.write_array(8) { d =>
+        d.write_struct { e =>
+            e.write_string("ActiveProfile")
+            e.write_variant("s") { v => v.write_string("power-saver") }
+        }
+    }
+    let empty_s: [str; 0] = []
+    enc.write_string_array(empty_s)
+    let body = DbusEncoder.into_bytes(move enc)
+
+    let legit_msg = DbusMessage {
+        msg_type: .Signal
+        flags: 0
+        serial: 5
+        endian: .Little
+        path: .Some(DBUS_PPD_PATH)
+        interface: .Some(DBUS_PROPS_IFACE)
+        member: .Some("PropertiesChanged")
+        error_name: .None
+        reply_serial: .None
+        destination: .None
+        sender: .Some(":1.42")
+        signature: "sa{sv}as"
+        body: body.clone()
+    }
+    assert dbus_decode_authentic_ppd_active_profile(legit_msg, .Some(":1.42"))? == .Some("power-saver")
+    assert dbus_decode_authentic_ppd_active_profile(legit_msg, .Some(":1.99"))? == .None
+    assert dbus_decode_authentic_ppd_active_profile(legit_msg, .None)? == .None
+
+    // Spoofed NameOwnerChanged from non-bus sender must be rejected.
+    let noc_enc = DbusEncoder.new()
+    noc_enc.write_string(DBUS_PPD_DEST)
+    noc_enc.write_string("")
+    noc_enc.write_string(":1.77")
+    let noc_body = DbusEncoder.into_bytes(move noc_enc)
+
+    let spoof_noc = DbusMessage {
+        msg_type: .Signal
+        flags: 0
+        serial: 6
+        endian: .Little
+        path: .Some(DBUS_PATH)
+        interface: .Some(DBUS_IFACE)
+        member: .Some("NameOwnerChanged")
+        error_name: .None
+        reply_serial: .None
+        destination: .None
+        sender: .Some(":1.77")
+        signature: "sss"
+        body: noc_body.clone()
+    }
+    assert dbus_decode_authentic_name_owner_changed(spoof_noc).is_none()
+
+    let real_noc = DbusMessage {
+        msg_type: .Signal
+        flags: 0
+        serial: 7
+        endian: .Little
+        path: .Some(DBUS_PATH)
+        interface: .Some(DBUS_IFACE)
+        member: .Some("NameOwnerChanged")
+        error_name: .None
+        reply_serial: .None
+        destination: .None
+        sender: .Some(DBUS_DEST)
+        signature: "sss"
+        body: move noc_body
+    }
+    let .Some(decoded_noc) = dbus_decode_authentic_name_owner_changed(real_noc) else {
+        assert false
+        return
+    }
+    assert decoded_noc == DbusNameOwnerChanged { name: DBUS_PPD_DEST, old_owner: "", new_owner: ":1.77" }
+}
+
+test "dbus real daemon ppd get properties changed spoof rejection and name owner changed" {
+    provide { AfSys, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("af-dbus-ppd-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let sock_path = std.path.join(td.path(), "bus")
+        let addr = "unix:path=$sock_path"
+        let daemon = dbus_test_spawn_daemon(td.path(), addr)?
+        defer dbus_test_stop_child(move daemon)
+        assert dbus_test_wait_bus_ready(addr)
+
+        let client = DbusConn.connect_address(addr)?
+        defer client.close()
+        assert client.unique_name().starts_with(":")
+        assert client.raw_fd() >= 0
+
+        client.add_match(dbus_match_rule_ppd_properties_changed())?
+        client.add_match(dbus_match_rule_name_owner_changed(DBUS_PPD_DEST))?
+        assert client.get_name_owner(DBUS_PPD_DEST)?.is_none()
+
+        // Second connection acts as power-profiles-daemon.
+        let ppd = DbusConn.connect_address(addr)?
+        defer ppd.close()
+        let rc = ppd.request_name(DBUS_PPD_DEST, 0)?
+        assert rc == 1
+        let ppd_unique = ppd.unique_name()
+
+        assert client.get_name_owner(DBUS_PPD_DEST)? == .Some(ppd_unique.clone())
+
+        // NameOwnerChanged arrived during get_name_owner and must be buffered in pending.
+        let msgs = client.drain_incoming()?
+        let saw_appear = false
+        for m in msgs {
+            if dbus_decode_authentic_name_owner_changed(m) is .Some(noc) {
+                if noc.name == DBUS_PPD_DEST && noc.old_owner.is_empty() && noc.new_owner == ppd_unique {
+                    saw_appear = true
+                }
+            }
+        }
+        assert saw_appear
+
+        // Async Properties.Get for ActiveProfile: client sends, ppd replies variant("balanced").
+        let serial = client.send_get_ppd_active_profile_async()?
+        let deadline = AfSys.monotonic_ns() + 2_000_000_000
+        let got_call: Option<DbusMessage> = .None
+        while AfSys.monotonic_ns() < deadline && got_call.is_none() {
+            let ppd_msgs = ppd.drain_incoming()?
+            for m in move ppd_msgs {
+                if m.msg_type == .MethodCall && m.member == .Some("Get") {
+                    got_call = .Some(move m)
+                    break
+                }
+            }
+            if got_call.is_none() {
+                let _ = AfSys.fd_poll_read(ppd.raw_fd(), 100)
+            }
+        }
+        let .Some(call) = move got_call else {
+            assert false
+            return
+        }
+        let reply_enc = DbusEncoder.new()
+        reply_enc.write_variant("s") { v => v.write_string("balanced") }
+        ppd.send_reply(call.serial, call.sender, "v", reply_enc.view_of())?
+
+        let got_profile: Option<str> = .None
+        while AfSys.monotonic_ns() < deadline && got_profile.is_none() {
+            for m in client.drain_incoming()? {
+                if m.msg_type == .MethodReturn && m.reply_serial == .Some(serial) {
+                    got_profile = .Some(m.decode_variant_string()?)
+                }
+            }
+            if got_profile.is_none() {
+                let _ = AfSys.fd_poll_read(client.raw_fd(), 100)
+            }
+        }
+        assert got_profile == .Some("balanced")
+
+        // Third connection sends a SPOOFED unicast PropertiesChanged directly to client.
+        let attacker = DbusConn.connect_address(addr)?
+        defer attacker.close()
+        let spoof_enc = DbusEncoder.new()
+        spoof_enc.write_string(DBUS_PPD_DEST)
+        spoof_enc.write_array(8) { d =>
+            d.write_struct { e =>
+                e.write_string("ActiveProfile")
+                e.write_variant("s") { v => v.write_string("performance") }
+            }
+        }
+        let empty_arr: [str; 0] = []
+        spoof_enc.write_string_array(empty_arr)
+        let spoof_bytes = dbus_encode_message(
+            .Signal,
+            0,
+            100,
+            DbusHeaderFields {
+                path: .Some(DBUS_PPD_PATH)
+                interface: .Some(DBUS_PROPS_IFACE)
+                member: .Some("PropertiesChanged")
+                destination: .Some(client.unique_name())
+                signature: "sa{sv}as"
+            },
+            spoof_enc.view_of(),
+        )
+        let _ = AfSys.fd_write(attacker.raw_fd(), spoof_bytes.view_of())
+
+        // Authentic PPD emits PropertiesChanged("power-saver").
+        let sig_enc = DbusEncoder.new()
+        sig_enc.write_string(DBUS_PPD_DEST)
+        sig_enc.write_array(8) { d =>
+            d.write_struct { e =>
+                e.write_string("PerformanceDegraded")
+                e.write_variant("s") { v => v.write_string("") }
+            }
+            d.write_struct { e =>
+                e.write_string("ActiveProfile")
+                e.write_variant("s") { v => v.write_string("power-saver") }
+            }
+        }
+        sig_enc.write_string_array(empty_arr)
+        ppd.send_signal(DBUS_PPD_PATH, DBUS_PROPS_IFACE, "PropertiesChanged", "sa{sv}as", sig_enc.view_of())?
+
+        let saw_spoof_rejected = false
+        let got_changed: Option<str> = .None
+        while AfSys.monotonic_ns() < deadline && got_changed.is_none() {
+            for m in client.drain_incoming()? {
+                if m.msg_type == .Signal && m.member == .Some("PropertiesChanged") {
+                    let authentic = dbus_decode_authentic_ppd_active_profile(m, .Some(ppd_unique.clone()))?
+                    if authentic is .Some(val) {
+                        got_changed = .Some(move val)
+                    } else if m.sender == .Some(attacker.unique_name()) {
+                        saw_spoof_rejected = true
+                    }
+                }
+            }
+            if got_changed.is_none() {
+                let _ = AfSys.fd_poll_read(client.raw_fd(), 100)
+            }
+        }
+        assert saw_spoof_rejected
+        assert got_changed == .Some("power-saver")
+
+        // PPD closes -> client sees authentic NameOwnerChanged with empty new_owner.
+        ppd.close()
+        let vanished = false
+        while AfSys.monotonic_ns() < deadline && !vanished {
+            for m in client.drain_incoming()? {
+                if dbus_decode_authentic_name_owner_changed(m) is .Some(noc) {
+                    if noc.name == DBUS_PPD_DEST && noc.old_owner == ppd_unique && noc.new_owner.is_empty() {
+                        vanished = true
+                    }
+                }
+            }
+            if !vanished {
+                let _ = AfSys.fd_poll_read(client.raw_fd(), 100)
+            }
+        }
+        assert vanished
+    }
+}
+
+test "dbus abstract socket fallback interleaved signals and disconnect" {
+    provide { AfSys, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("af-dbus-abs-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let pid = AfSys.getpid()
+        let ns = AfSys.monotonic_ns()
+        let abs_addr = "unix:abstract=/tmp/af-blood-dbus-$pid-$ns"
+        let client_opt: Option<DbusConn> = .None
+        {
+            let daemon = dbus_test_spawn_daemon(td.path(), abs_addr)?
+            defer dbus_test_stop_child(move daemon)
+            assert dbus_test_wait_bus_ready(abs_addr)
+
+            // Semicolon fallback: missing filesystem path falls through to live abstract socket.
+            let fallback_addr = "unix:path=/nonexistent/af-missing.sock;$abs_addr"
+            let client = DbusConn.connect_address(fallback_addr)?
+            let peer = DbusConn.connect_address(abs_addr)?
+            defer peer.close()
+
+            client.add_match("type='signal',interface='io.test.Ping',member='Beat'")?
+
+            let labels: [str; 2] = ["one", "two"]
+            for label in labels {
+                let enc = DbusEncoder.new()
+                enc.write_string(label)
+                peer.send_signal("/io/test", "io.test.Ping", "Beat", "s", enc.view_of())?
+            }
+            // Round-trip sync on peer guarantees dbus-daemon has dispatched both signals to client.
+            assert peer.get_name_owner(DBUS_DEST)? == .Some(DBUS_DEST)
+            let _ = AfSys.fd_poll_read(client.raw_fd(), 200)
+
+            // Blocking call must succeed AND preserve both earlier signals in pending queue.
+            let owner = client.get_name_owner(DBUS_DEST)?
+            let had_pending = client.has_pending()
+            let msgs = client.drain_incoming()?
+
+            assert owner == .Some(DBUS_DEST)
+            assert had_pending
+            let beats: Vec<str> = []
+            for m in msgs {
+                if m.member == .Some("Beat") {
+                    beats.push(m.decode_string()?)
+                }
+            }
+            assert beats.len() == 2
+            assert beats[0] == "one"
+            assert beats[1] == "two"
+
+            client_opt = .Some(move client)
+        }
+
+        // dbus-daemon is now stopped -> drain_incoming reports Disconnected and is_eof becomes true.
+        let .Some(client) = move client_opt else {
+            assert false
+            return
+        }
+        defer client.close()
+
+        let deadline = AfSys.monotonic_ns() + 2_000_000_000
+        let got_eof = false
+        while AfSys.monotonic_ns() < deadline && !got_eof {
+            let res = try client.drain_incoming()
+            match move res {
+                .Err(DbusError.Disconnected) => got_eof = true
+                .Ok(_) => { let _ = AfSys.fd_poll_read(client.raw_fd(), 100) }
+                .Err(_) => {
+                    assert false
+                    break
+                }
+            }
+        }
+        assert got_eof
+        assert client.is_eof()
+    }
+}
