@@ -1,0 +1,707 @@
+// Crash-safe cgroup knob applicator, atomic state persistence, and recovery.
+
+pub const ENF_KNOB_UCLAMP_MAX: str = "cpu.uclamp.max"
+pub const ENF_KNOB_WEIGHT: str = "cpu.weight"
+
+/// Desired cgroup knob values for a single unit or parent sub-slice.
+@derive(Eq, Show)
+pub struct DesiredKnobs {
+    pub uclamp_max: Option<str>
+    pub weight: Option<str>
+}
+
+/// Create `DesiredKnobs` setting both `cpu.uclamp.max` and `cpu.weight`.
+pub fn enf_knobs_both(uclamp_max: str, weight: str) -> DesiredKnobs {
+    DesiredKnobs {
+        uclamp_max: .Some(uclamp_max.clone())
+        weight: .Some(weight.clone())
+    }
+}
+
+/// Create `DesiredKnobs` setting only `cpu.weight` (used for parent sub-slices).
+pub fn enf_knobs_weight_only(weight: str) -> DesiredKnobs {
+    DesiredKnobs {
+        uclamp_max: .None
+        weight: .Some(weight.clone())
+    }
+}
+
+/// Format `DesiredKnobs` identically to Rust/Python `plan` output: `{'cpu.uclamp.max': '...', 'cpu.weight': '...'}`.
+pub fn enf_knobs_format(k: DesiredKnobs) -> str {
+    let out: str = "{"
+    let first: bool = true
+    if k.uclamp_max is .Some(u) {
+        out.push("'$ENF_KNOB_UCLAMP_MAX': '$u'")
+        first = false
+    }
+    if k.weight is .Some(w) {
+        if !first {
+            out.push(", ")
+        }
+        out.push("'$ENF_KNOB_WEIGHT': '$w'")
+    }
+    out.push("}")
+    out
+}
+
+/// Snapshot of daemon status fields persisted alongside `touched` in `state.json`.
+pub struct StateInfo {
+    pub backend: Option<str>
+    pub cap: Option<str>
+    pub classes: Map<str, str>
+    pub profile: str
+    pub unmanaged: u64
+}
+
+/// Original cgroup knob values recorded before first modifying a unit.
+@derive(Eq, Show)
+pub struct TouchedUnit {
+    pub uclamp_max: Option<str>
+    pub weight: Option<str>
+    pub ino: u64
+}
+
+/// Full `state.json` schema readable by `aurora-focus status`.
+pub struct StateFile {
+    pub backend: Option<str>
+    pub cap: Option<str>
+    pub classes: Map<str, str>
+    pub profile: str
+    pub touched: Map<str, TouchedUnit>
+    pub unmanaged: u64
+}
+
+priv fn enf_sorted_str_keys<V>(m: Map<str, V>) -> Vec<str> {
+    let keys: Vec<str> = Vec.with_capacity(m.len())
+    for k in m.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    keys
+}
+
+priv fn enf_write_touched(mut w: std.json.Writer, touched: Map<str, TouchedUnit>) {
+    w.begin_object()
+    let keys = enf_sorted_str_keys(touched)
+    for k in keys {
+        if touched.get_view(k) is .Some(tu) {
+            w.key(k)
+            w.begin_object()
+            if tu.uclamp_max is .Some(u) {
+                w.field_str(ENF_KNOB_UCLAMP_MAX, u)
+            }
+            if tu.weight is .Some(wt) {
+                w.field_str(ENF_KNOB_WEIGHT, wt)
+            }
+            w.field_u64("ino", tu.ino)
+            w.end_object()
+        }
+    }
+    w.end_object()
+}
+
+/// Encode `state.json` payload matching Rust's exact key order and optional-field omission.
+pub fn enf_state_encode(touched: Map<str, TouchedUnit>, info: Option<StateInfo>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    match info {
+        .Some(inf) => {
+            w.key("backend")
+            match inf.backend {
+                .Some(b) => w.str(b)
+                .None => w.null()
+            }
+            w.key("cap")
+            match inf.cap {
+                .Some(c) => w.str(c)
+                .None => w.null()
+            }
+            w.key("classes")
+            w.begin_object()
+            let ckeys = enf_sorted_str_keys(inf.classes)
+            for ck in ckeys {
+                if inf.classes.get_view(ck) is .Some(cv) {
+                    w.field_str(ck, cv)
+                }
+            }
+            w.end_object()
+            w.field_str("profile", inf.profile)
+            w.key("touched")
+            enf_write_touched(mut w, touched)
+            w.field_u64("unmanaged", inf.unmanaged)
+        }
+        .None => {
+            w.key("touched")
+            enf_write_touched(mut w, touched)
+        }
+    }
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+priv fn enf_fail_bad() fails { std.json.Bad } {
+    let _ = std.json.Cursor.new(b"x").as_u64()?
+}
+
+priv fn enf_decode_touched_unit(mut c: std.json.Cursor) -> TouchedUnit fails { std.json.Bad } {
+    if !(c.kind()? is .Object) {
+        enf_fail_bad()?
+    }
+    let uclamp_max: Option<str> = .None
+    let weight: Option<str> = .None
+    let ino_opt: Option<u64> = .None
+    while c.next_field()? is .Some(f) {
+        if f.key_eq(ENF_KNOB_UCLAMP_MAX) {
+            if !(f.value.kind()? is .Null) {
+                uclamp_max = .Some(f.value.as_str()?)
+            }
+        } else if f.key_eq(ENF_KNOB_WEIGHT) {
+            if !(f.value.kind()? is .Null) {
+                weight = .Some(f.value.as_str()?)
+            }
+        } else if f.key_eq("ino") {
+            ino_opt = .Some(f.value.as_u64()?)
+        }
+    }
+    let .Some(ino) = ino_opt else {
+        enf_fail_bad()?
+        return TouchedUnit { uclamp_max: .None, weight: .None, ino: 0 }
+    }
+    TouchedUnit {
+        uclamp_max: move uclamp_max
+        weight: move weight
+        ino: ino
+    }
+}
+
+priv fn enf_decode_touched_map(mut c: std.json.Cursor) -> Map<str, TouchedUnit> fails { std.json.Bad } {
+    if !(c.kind()? is .Object) {
+        enf_fail_bad()?
+    }
+    let out: Map<str, TouchedUnit> = Map.new()
+    while c.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        let v = f.value
+        let tu = enf_decode_touched_unit(mut v)?
+        out.insert(move key, move tu)
+    }
+    out
+}
+
+priv fn enf_decode_classes_map(mut c: std.json.Cursor) -> Map<str, str> fails { std.json.Bad } {
+    if !(c.kind()? is .Object) {
+        enf_fail_bad()?
+    }
+    let out: Map<str, str> = Map.new()
+    while c.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        let val = f.value.as_str()?
+        out.insert(move key, move val)
+    }
+    out
+}
+
+priv fn enf_decode_recover_touched(text: str) -> Map<str, TouchedUnit> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(text)
+    let .Some(doc_cur) = cur.next_doc()? else {
+        enf_fail_bad()?
+        return Map.new()
+    }
+    if cur.next_doc()?.is_some() {
+        enf_fail_bad()?
+    }
+    let obj = doc_cur
+    if !(obj.kind()? is .Object) {
+        enf_fail_bad()?
+    }
+    let touched_opt: Option<Map<str, TouchedUnit>> = .None
+    while obj.next_field()? is .Some(f) {
+        if f.key_eq("touched") {
+            let tv = f.value
+            touched_opt = .Some(enf_decode_touched_map(mut tv)?)
+        }
+    }
+    let .Some(touched) = touched_opt else {
+        enf_fail_bad()?
+        return Map.new()
+    }
+    touched
+}
+
+/// Decode a full `StateFile` JSON document (as read by `aurora-focus status`).
+pub fn enf_state_decode(text: str) -> StateFile fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(text)
+    let .Some(doc_cur) = cur.next_doc()? else {
+        enf_fail_bad()?
+        return StateFile { backend: .None, cap: .None, classes: Map.new(), profile: "", touched: Map.new(), unmanaged: 0 }
+    }
+    if cur.next_doc()?.is_some() {
+        enf_fail_bad()?
+    }
+    let obj = doc_cur
+    if !(obj.kind()? is .Object) {
+        enf_fail_bad()?
+    }
+    let backend: Option<str> = .None
+    let cap: Option<str> = .None
+    let classes_opt: Option<Map<str, str>> = .None
+    let profile_opt: Option<str> = .None
+    let touched_opt: Option<Map<str, TouchedUnit>> = .None
+    let unmanaged_opt: Option<u64> = .None
+
+    while obj.next_field()? is .Some(f) {
+        if f.key_eq("backend") {
+            if !(f.value.kind()? is .Null) {
+                backend = .Some(f.value.as_str()?)
+            }
+        } else if f.key_eq("cap") {
+            if !(f.value.kind()? is .Null) {
+                cap = .Some(f.value.as_str()?)
+            }
+        } else if f.key_eq("classes") {
+            let cv = f.value
+            classes_opt = .Some(enf_decode_classes_map(mut cv)?)
+        } else if f.key_eq("profile") {
+            profile_opt = .Some(f.value.as_str()?)
+        } else if f.key_eq("touched") {
+            let tv = f.value
+            touched_opt = .Some(enf_decode_touched_map(mut tv)?)
+        } else if f.key_eq("unmanaged") {
+            unmanaged_opt = .Some(f.value.as_u64()?)
+        }
+    }
+
+    let .Some(classes) = classes_opt else {
+        enf_fail_bad()?
+        return StateFile { backend: .None, cap: .None, classes: Map.new(), profile: "", touched: Map.new(), unmanaged: 0 }
+    }
+    let .Some(profile) = profile_opt else {
+        enf_fail_bad()?
+        return StateFile { backend: .None, cap: .None, classes: Map.new(), profile: "", touched: Map.new(), unmanaged: 0 }
+    }
+    let .Some(touched) = touched_opt else {
+        enf_fail_bad()?
+        return StateFile { backend: .None, cap: .None, classes: Map.new(), profile: "", touched: Map.new(), unmanaged: 0 }
+    }
+    let .Some(unmanaged) = unmanaged_opt else {
+        enf_fail_bad()?
+        return StateFile { backend: .None, cap: .None, classes: Map.new(), profile: "", touched: Map.new(), unmanaged: 0 }
+    }
+    StateFile {
+        backend: move backend
+        cap: move cap
+        classes: move classes
+        profile: move profile
+        touched: move touched
+        unmanaged: unmanaged
+    }
+}
+
+/// Writes cgroup knobs and always persists original values first so `reset` can undo
+/// everything after a crash or `SIGKILL`.
+pub struct Enforcer {
+    pub cg: Cgroups
+    pub state_path: str
+    pub touched: Map<str, TouchedUnit>
+    pub info: Option<StateInfo>
+    priv saved: Option<str>
+    priv fatal_error: Option<str>
+    priv save_count: u64
+}
+
+/// Create a new live `Enforcer` writing knobs via `cg` and persisting state to `state_path`.
+pub fn enf_new(cg: Cgroups, state_path: str) -> Enforcer {
+    Enforcer {
+        cg: cg.clone()
+        state_path: state_path.clone()
+        touched: Map.new()
+        info: .None
+        saved: .None
+        fatal_error: .None
+        save_count: 0
+    }
+}
+
+/// Take and clear any fatal persistence error recorded during `enf_apply`.
+pub fn enf_take_fatal_error(mut e: Enforcer) -> Option<str> {
+    std.mem.replace(mut e.fatal_error, .None)
+}
+
+/// Clear the cached last-saved JSON payload (forcing the next `enf_apply` to rewrite `state.json`).
+priv fn enf_clear_saved_cache(mut e: Enforcer) {
+    e.saved = .None
+}
+
+/// Return how many times `state.json` was written to disk.
+priv fn enf_save_count(e: Enforcer) -> u64 {
+    e.save_count
+}
+
+priv fn enf_save(mut e: Enforcer) needs { std.sys.Fs, AfSys } fails { std.sys.IoError } {
+    let doc = enf_state_encode(e.touched, e.info)
+    if e.saved is .Some(prev) && prev == doc {
+        return
+    }
+
+    let tmp = "${e.state_path}.tmp"
+    // Mode 0o600 = 384 (owner read/write only).
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(tmp),
+        std.sys.OpenHow.Truncate,
+        384u32,
+    )?
+    let is_native = std.sys.Fs.native_fd(fd).is_some()
+    let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, doc)
+    let cr: Result<(), std.sys.IoError> = try std.sys.Fs.close(move fd)
+    match wr {
+        .Err(err) => fail err
+        .Ok(_) => match cr {
+            .Err(err) => fail err
+            .Ok(_) => ()
+        }
+    }
+
+    if is_native {
+        let chmod_rc = AfSys.chmod_mode(tmp, 384u32)
+        if chmod_rc < 0 {
+            fail std.sys.io_of(-chmod_rc, tmp)
+        }
+        let ren_rc = AfSys.rename(tmp, e.state_path)
+        if ren_rc < 0 {
+            fail std.sys.io_of(-ren_rc, e.state_path)
+        }
+    } else {
+        std.sys.Fs.rename(tmp, e.state_path)?
+    }
+
+    e.saved = .Some(move doc)
+    e.save_count += 1
+}
+
+/// Write `value` if different. Returns `false` only when the unit exists but refused.
+priv fn enf_set_knob(e: Enforcer, unit: str, knob: str, value: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if cg_read(e.cg, unit, knob) is .Some(cur) && cur == value {
+        return true
+    }
+    let wr: Result<(), std.sys.IoError> = try cg_write(e.cg, unit, knob, value)
+    match wr {
+        .Ok(_) => true
+        .Err(err) => {
+            if cg_ident(e.cg, unit).is_none() {
+                return true
+            }
+            std.sys.Stdio.eprintln("$unit: cannot set $knob=$value: ${err.kind.message()}")
+            false
+        }
+    }
+}
+
+priv fn enf_restore_unit(e: Enforcer, unit: str, orig: TouchedUnit) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if cg_ident(e.cg, unit) != .Some(orig.ino) {
+        return true
+    }
+    let ok: bool = true
+    if orig.uclamp_max is .Some(v) {
+        if !enf_set_knob(e, unit, ENF_KNOB_UCLAMP_MAX, v) {
+            ok = false
+        }
+    }
+    if orig.weight is .Some(v) {
+        if !enf_set_knob(e, unit, ENF_KNOB_WEIGHT, v) {
+            ok = false
+        }
+    }
+    ok
+}
+
+priv fn enf_apply_knobs(e: Enforcer, unit: str, knobs: DesiredKnobs) needs { std.sys.Fs, std.sys.Stdio } {
+    if knobs.uclamp_max is .Some(v) {
+        let _ = enf_set_knob(e, unit, ENF_KNOB_UCLAMP_MAX, v)
+    }
+    if knobs.weight is .Some(v) {
+        let _ = enf_set_knob(e, unit, ENF_KNOB_WEIGHT, v)
+    }
+}
+
+priv fn enf_is_uncapped(knobs: DesiredKnobs) -> bool {
+    match knobs.uclamp_max {
+        .Some(v) => v == TOPO_NO_CAP
+        .None => true
+    }
+}
+
+/// Apply desired knob values for every listed unit and restore all others.
+pub fn enf_apply(
+    mut e: Enforcer,
+    desired: Map<str, DesiredKnobs>,
+    info: Option<StateInfo>,
+) needs { std.sys.Fs, std.sys.Stdio, AfSys } {
+    // Drop stale entries whose cgroup was recreated with a new inode.
+    let stale: Vec<str> = []
+    let touched_keys = enf_sorted_str_keys(e.touched)
+    for unit in touched_keys {
+        if e.touched.get_view(unit) is .Some(orig) {
+            if cg_ident(e.cg, unit) != .Some(orig.ino) {
+                stale.push(unit.clone())
+            }
+        }
+    }
+    for unit in stale {
+        let _ = e.touched.remove(unit)
+    }
+
+    // Restore units no longer in `desired` first (speed-ups before caps).
+    let to_restore: Vec<str> = []
+    let live_keys = enf_sorted_str_keys(e.touched)
+    for unit in live_keys {
+        if !desired.contains(unit) {
+            to_restore.push(unit.clone())
+        }
+    }
+    for unit in to_restore {
+        if e.touched.get_view(unit) is .Some(orig) {
+            let restored = enf_restore_unit(e, unit, orig.to_owned())
+            if restored {
+                let _ = e.touched.remove(unit)
+            }
+        }
+    }
+
+    let desired_keys = enf_sorted_str_keys(desired)
+
+    // Speed-ups for already-touched units have their originals on disk already,
+    // so lift their caps BEFORE writing state.json (faster uncap + safe if save fails).
+    let uncapped_early: Set<str> = Set.new()
+    for unit in desired_keys {
+        if e.touched.contains(unit) {
+            if desired.get_view(unit) is .Some(knobs) {
+                if enf_is_uncapped(knobs.to_owned()) {
+                    enf_apply_knobs(e, unit, knobs.to_owned())
+                    uncapped_early.insert(unit.clone())
+                }
+            }
+        }
+    }
+
+    // Snapshot original values for newly touched units before any write.
+    for unit in desired_keys {
+        if e.touched.contains(unit) {
+            continue
+        }
+        let .Some(knobs_v) = desired.get_view(unit) else { continue }
+        let knobs = knobs_v.to_owned()
+        let orig_uclamp: Option<str> = if knobs.uclamp_max.is_some() {
+            let .Some(v) = cg_read(e.cg, unit, ENF_KNOB_UCLAMP_MAX) else { continue }
+            .Some(move v)
+        } else {
+            .None
+        }
+        let orig_weight: Option<str> = if knobs.weight.is_some() {
+            let .Some(v) = cg_read(e.cg, unit, ENF_KNOB_WEIGHT) else { continue }
+            .Some(move v)
+        } else {
+            .None
+        }
+        let .Some(ino) = cg_ident(e.cg, unit) else { continue }
+        e.touched.insert(
+            unit.clone(),
+            TouchedUnit {
+                uclamp_max: move orig_uclamp
+                weight: move orig_weight
+                ino: ino
+            },
+        )
+    }
+
+    e.info = info.clone()
+    let save_res: Result<(), std.sys.IoError> = try enf_save(mut e)
+    if save_res is .Err(err) {
+        let msg = "cannot write state file ${e.state_path}: ${err.kind.message()}"
+        std.sys.Stdio.eprintln(msg)
+        // Restore every touched unit so nothing remains capped when state cannot persist.
+        let all_touched = enf_sorted_str_keys(e.touched)
+        for unit in all_touched {
+            if e.touched.get_view(unit) is .Some(orig) {
+                if enf_restore_unit(e, unit, orig.to_owned()) {
+                    let _ = e.touched.remove(unit)
+                }
+            }
+        }
+        e.fatal_error = .Some(move msg)
+        return
+    }
+
+    // Speed-ups first: a window that just appeared should not wait behind caps.
+    let speedups: Vec<str> = []
+    let caps: Vec<str> = []
+    for unit in desired_keys {
+        if e.touched.contains(unit) && !uncapped_early.contains(unit) {
+            if desired.get_view(unit) is .Some(knobs) {
+                if enf_is_uncapped(knobs.to_owned()) {
+                    speedups.push(unit.clone())
+                } else {
+                    caps.push(unit.clone())
+                }
+            }
+        }
+    }
+
+    for unit in speedups {
+        if desired.get_view(unit) is .Some(knobs) {
+            enf_apply_knobs(e, unit, knobs.to_owned())
+        }
+    }
+    for unit in caps {
+        if desired.get_view(unit) is .Some(knobs) {
+            enf_apply_knobs(e, unit, knobs.to_owned())
+        }
+    }
+}
+
+/// Restore every touched unit to its original values.
+pub fn enf_release(mut e: Enforcer, info: Option<StateInfo>) needs { std.sys.Fs, std.sys.Stdio, AfSys } {
+    let empty: Map<str, DesiredKnobs> = Map.new()
+    enf_apply(mut e, empty, info)
+}
+
+/// Undo whatever an earlier instance left behind. Returns `false` if any write failed.
+pub fn enf_recover(mut e: Enforcer) -> bool needs { std.sys.Fs, std.sys.Stdio, AfSys } {
+    let loaded: Map<str, TouchedUnit> = try {
+        let text = std.sys.Fs.read_text(e.state_path)?
+        enf_decode_recover_touched(text)?
+    } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => Map.new()
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("unreadable state file (${kind.message()}); sweeping app.slice instead")
+            Map.new()
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("unreadable state file (invalid utf-8); sweeping app.slice instead")
+            Map.new()
+        }
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("unreadable state file (invalid json); sweeping app.slice instead")
+            Map.new()
+        }
+    }
+    e.touched = move loaded
+
+    let ok: bool = true
+    let keys = enf_sorted_str_keys(e.touched)
+    for unit in keys {
+        if e.touched.get_view(unit) is .Some(orig) {
+            if !enf_restore_unit(e, unit, orig.to_owned()) {
+                ok = false
+            }
+        }
+    }
+
+    // Nothing else in the session caps these units, so this catches anything
+    // that a lost or corrupt state file would have hidden.
+    let all_units = cg_units(e.cg, true)
+    for unit in all_units {
+        if e.touched.contains(unit) {
+            continue
+        }
+        if cg_read(e.cg, unit, ENF_KNOB_UCLAMP_MAX) is .Some(uclamp) && uclamp != TOPO_NO_CAP {
+            if !enf_set_knob(e, unit, ENF_KNOB_UCLAMP_MAX, TOPO_NO_CAP) {
+                ok = false
+            }
+        }
+        if cg_read(e.cg, unit, ENF_KNOB_WEIGHT) is .Some(weight)
+            && (weight == TOPO_WEIGHT_VISIBLE || weight == TOPO_WEIGHT_HIDDEN)
+        {
+            if !enf_set_knob(e, unit, ENF_KNOB_WEIGHT, TOPO_WEIGHT_DEFAULT) {
+                ok = false
+            }
+        }
+    }
+
+    e.touched = Map.new()
+    e.saved = .None
+
+    let rm_res: Result<(), std.sys.IoError> = try std.sys.Fs.remove(e.state_path)
+    if rm_res is .Err(err) {
+        if !(err.kind is .NotFound) {
+            std.sys.Stdio.eprintln("cannot remove state file ${e.state_path}: ${err.kind.message()}")
+        }
+    }
+    ok
+}
+
+/// No-op enforcer that records desired knob settings without touching cgroups (for `plan`).
+pub struct ReadOnlyEnforcer {
+    pub desired: Map<str, DesiredKnobs>
+    pub info: Option<StateInfo>
+}
+
+/// Create an empty `ReadOnlyEnforcer`.
+pub fn enf_readonly_new() -> ReadOnlyEnforcer {
+    ReadOnlyEnforcer {
+        desired: Map.new()
+        info: .None
+    }
+}
+
+/// Polymorphic enforcer sink used by `Controller` (`Live` enforcement vs `ReadOnly` planning).
+pub enum EnfSink {
+    Live(Enforcer)
+    ReadOnly(ReadOnlyEnforcer)
+}
+
+/// Apply desired knobs through an `EnfSink`.
+pub fn enf_sink_apply(
+    mut sink: EnfSink,
+    desired: Map<str, DesiredKnobs>,
+    info: Option<StateInfo>,
+) needs { std.sys.Fs, std.sys.Stdio, AfSys } {
+    match move sink {
+        .Live(e) => {
+            let live = move e
+            enf_apply(mut live, desired, info)
+            sink = .Live(move live)
+        }
+        .ReadOnly(ro) => {
+            let next = move ro
+            next.desired = desired.clone()
+            next.info = info.clone()
+            sink = .ReadOnly(move next)
+        }
+    }
+}
+
+/// Release all touched units through an `EnfSink`.
+pub fn enf_sink_release(
+    mut sink: EnfSink,
+    info: Option<StateInfo>,
+) needs { std.sys.Fs, std.sys.Stdio, AfSys } {
+    match move sink {
+        .Live(e) => {
+            let live = move e
+            enf_release(mut live, info)
+            sink = .Live(move live)
+        }
+        .ReadOnly(ro) => {
+            let next = move ro
+            next.desired = Map.new()
+            next.info = info.clone()
+            sink = .ReadOnly(move next)
+        }
+    }
+}
+
+/// Take and clear any fatal persistence error from an `EnfSink`.
+pub fn enf_sink_take_fatal_error(mut sink: EnfSink) -> Option<str> {
+    match move sink {
+        .Live(e) => {
+            let live = move e
+            let err = enf_take_fatal_error(mut live)
+            sink = .Live(move live)
+            err
+        }
+        .ReadOnly(ro) => {
+            sink = .ReadOnly(move ro)
+            .None
+        }
+    }
+}

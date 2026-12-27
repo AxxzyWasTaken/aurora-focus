@@ -1,0 +1,74 @@
+// Unit tests for topology.blood.
+
+test "topo cap fits the e core on any chip" {
+    for ecap in 100u32..1000u32 {
+        let cap_str = topo_format_cap(ecap)
+        // Mirror Linux kernel's capacity_from_percent().
+        let digits = cap_str.replace(".", "")
+        let pct = std.num.parse_u64(digits)?
+        let kernel = (pct * 1024 + 5000) / 10000
+        assert kernel <= ecap.to_u64()
+        assert kernel.to_f64() > ecap.to_f64() * 0.9
+    }
+}
+
+test "topo cap matches python exact decimals" {
+    assert topo_format_cap(383) == "35.06"
+    // util = 205 * 15 / 16 = 192 -> 192 * 100 / 1024 = 18.75
+    assert topo_format_cap(205) == "18.75"
+    // Round-half-to-even check: util = 32 -> 3.125 -> "3.12"; util = 96 -> 9.375 -> "9.38"
+    assert std.text.fmt_f64_fixed_ties_even(32.0 * 100.0 / 1024.0, 2) == "3.12"
+    assert std.text.fmt_f64_fixed_ties_even(96.0 * 100.0 / 1024.0, 2) == "9.38"
+}
+
+test "topo normalize profile aliases and unknowns" {
+    assert topo_normalize_profile(.Some("balanced")) == TOPO_BALANCED
+    assert topo_normalize_profile(.Some(" balanced\n")) == TOPO_BALANCED
+    assert topo_normalize_profile(.Some("power-saver")) == TOPO_POWER_SAVER
+    assert topo_normalize_profile(.Some("low-power\n")) == TOPO_POWER_SAVER
+    assert topo_normalize_profile(.Some("performance")) == TOPO_PERFORMANCE
+    assert topo_normalize_profile(.Some("unknown-profile")) == TOPO_PERFORMANCE
+    assert topo_normalize_profile(.Some("")) == TOPO_PERFORMANCE
+    assert topo_normalize_profile(.None) == TOPO_PERFORMANCE
+}
+
+test "topo read asymmetric and symmetric cpu trees in MemFs" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/sys/cpu/cpu0/cpufreq")?
+        std.sys.Fs.make_dir_all("/sys/cpu/cpu1")?
+        std.sys.Fs.make_dir_all("/sys/cpu/cpufreq/policy0")?
+        std.sys.Fs.make_dir_all("/sys/cpu/cpufreq/policy9")?
+        std.sys.write_text("/sys/cpu/cpu0/cpu_capacity", "383\n")?
+        std.sys.write_text("/sys/cpu/cpu0/cpufreq/scaling_max_freq", "2592000\n")?
+        std.sys.write_text("/sys/cpu/cpu1/cpu_capacity", "1024\n")?
+        std.sys.write_text("/sys/cpu/cpufreq/policy0/scaling_governor", "schedutil\n")?
+
+        let t = topo_read("/sys/cpu")
+        assert t == .Some(Topology { e_capacity: 383, p_capacity: 1024, cap: "35.06" })
+        let .Some(topo) = t else { assert false; return }
+        assert !topo_is_p_core(topo, 383)
+        assert topo_is_p_core(topo, 1024)
+        assert topo_scaling_max_freq("/sys/cpu", "cpu0") == .Some(2592000)
+        assert topo_scaling_max_freq("/sys/cpu", "cpu1") == .None
+        assert topo_eas_blockers("/sys/cpu").is_empty()
+
+        std.sys.write_text("/sys/cpu/cpufreq/policy9/scaling_governor", "performance\n")?
+        let blockers = topo_eas_blockers("/sys/cpu")
+        assert blockers.len() == 1
+        assert blockers[0] == "performance"
+
+        // Symmetric chip returns None.
+        std.sys.Fs.make_dir_all("/sys/sym/cpu0")?
+        std.sys.Fs.make_dir_all("/sys/sym/cpu1")?
+        std.sys.write_text("/sys/sym/cpu0/cpu_capacity", "1024\n")?
+        std.sys.write_text("/sys/sym/cpu1/cpu_capacity", "1024\n")?
+        assert topo_read("/sys/sym") == .None
+
+        // Platform profile reading & normalization.
+        std.sys.Fs.make_dir_all("/sys/pp")?
+        std.sys.write_text("/sys/pp/profile", "low-power\n")?
+        assert topo_read_platform_profile("/sys/pp/profile") == .Some("low-power")
+        assert topo_read_platform_profile_normalized("/sys/pp/profile") == TOPO_POWER_SAVER
+        assert topo_read_platform_profile_normalized("/sys/pp/missing") == TOPO_PERFORMANCE
+    }
+}

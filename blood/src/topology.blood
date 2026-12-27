@@ -1,0 +1,202 @@
+// CPU topology discovery, power profile normalization, and policy constants.
+
+pub const TOPO_DEFAULT_CPU_ROOT: str = "/sys/devices/system/cpu"
+pub const TOPO_DEFAULT_PLATFORM_PROFILE: str = "/sys/class/platform-profile/*/profile"
+
+pub const TOPO_NO_CAP: str = "max"
+pub const TOPO_WEIGHT_DEFAULT: str = "100"
+pub const TOPO_WEIGHT_VISIBLE: str = "200"
+pub const TOPO_WEIGHT_HIDDEN: str = "25"
+
+// Cap at 15/16 of an E core, so rounding can never land above its capacity
+// (`util_fits_cpu()` treats a task as fitting the core when `uclamp.max <= capacity`).
+pub const TOPO_CAP_NUM: u32 = 15
+pub const TOPO_CAP_DEN: u32 = 16
+
+// One pegged thread can never show more than 1.0 cores, so "a full E core" has
+// to be detected a little below that.
+pub const TOPO_ENTER_CORES: f64 = 0.85
+pub const TOPO_ENTER_HOLD_S: f64 = 2.0
+
+// The same work needs only E/P of the CPU time once it runs on a P core. The
+// exit threshold is scaled by that ratio (times this margin), or a promoted app
+// would look idle at once and flip between the two states forever.
+pub const TOPO_EXIT_MARGIN: f64 = 0.6
+pub const TOPO_EXIT_HOLD_S: f64 = 3.0
+pub const TOPO_TICK_S: u64 = 1
+
+// Longest interval one sample may count for (a stalled loop is not evidence).
+pub const TOPO_MAX_CREDIT_S: f64 = 1.5
+pub const TOPO_HOLD_EPSILON_S: f64 = 0.05
+
+pub const TOPO_PERFORMANCE: str = "performance"
+pub const TOPO_BALANCED: str = "balanced"
+pub const TOPO_POWER_SAVER: str = "power-saver"
+
+pub const TOPO_VISIBLE: str = "visible"
+pub const TOPO_AUDIO: str = "audio"
+pub const TOPO_PROMOTED: str = "promoted"
+pub const TOPO_CAPPED: str = "capped"
+
+/// Asymmetric CPU capacity description and derived `cpu.uclamp.max` percentage string.
+@derive(Eq, Show)
+pub struct Topology {
+    pub e_capacity: u32
+    pub p_capacity: u32
+    pub cap: str
+}
+
+/// Normalize a power profile name; unknown or missing profiles get no caps (`performance`).
+pub fn topo_normalize_profile(name: Option<str>) -> str {
+    let .Some(raw) = name else { return TOPO_PERFORMANCE }
+    let trimmed = raw.trim()
+    if trimmed == "balanced" {
+        return TOPO_BALANCED
+    }
+    if trimmed == "power-saver" || trimmed == "low-power" {
+        return TOPO_POWER_SAVER
+    }
+    TOPO_PERFORMANCE
+}
+
+/// Format the `cpu.uclamp.max` percentage string for a given E-core capacity.
+pub fn topo_format_cap(e_capacity: u32) -> str {
+    let util: u64 = e_capacity.to_u64() * TOPO_CAP_NUM.to_u64() / TOPO_CAP_DEN.to_u64()
+    std.text.fmt_f64_fixed_ties_even(util.to_f64() * 100.0 / 1024.0, 2)
+}
+
+/// Return true if `capacity` corresponds to a performance (P) core rather than an efficiency (E) core.
+pub fn topo_is_p_core(topo: Topology, capacity: u32) -> bool {
+    capacity > topo.e_capacity
+}
+
+/// Read `scaling_max_freq` (kHz) for `cpu_name` (e.g. `"cpu0"`) under `cpu_root`, if available.
+pub fn topo_scaling_max_freq(cpu_root: str, cpu_name: str) -> Option<u64> needs { std.sys.Fs } {
+    let cpu_dir = std.path.join_in(std.path.host_flavor(), cpu_root, cpu_name)
+    let cpufreq_dir = std.path.join_in(std.path.host_flavor(), cpu_dir, "cpufreq")
+    let path = std.path.join_in(std.path.host_flavor(), cpufreq_dir, "scaling_max_freq")
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None
+    }
+    let val: u64 = try {
+        std.num.parse_u64(text.trim())?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    .Some(val)
+}
+
+/// Read a `platform_profile` sysfs file and return its trimmed raw value, if readable.
+pub fn topo_read_platform_profile(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None
+    }
+    .Some(text.trim())
+}
+
+/// Read a `platform_profile` sysfs file and map it to a normalized profile name.
+pub fn topo_read_platform_profile_normalized(path: str) -> str needs { std.sys.Fs } {
+    topo_normalize_profile(topo_read_platform_profile(path))
+}
+
+priv fn topo_is_cpu_dir(name: str) -> bool {
+    if !name.starts_with("cpu") || name.len() <= 3 {
+        return false
+    }
+    std.text.is_ascii_digit(name.byte(3))
+}
+
+/// Return the asymmetric `Topology`, or `.None` when all CPUs have equal capacity (nothing to steer).
+pub fn topo_read(cpu_root: str) -> Option<Topology> needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(cpu_root)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+
+    let min_cap: Option<i64> = .None
+    let max_cap: Option<i64> = .None
+    let flavor = std.path.host_flavor()
+
+    for entry in entries {
+        if !topo_is_cpu_dir(entry.name) {
+            continue
+        }
+        let cpu_dir = std.path.join_in(flavor, cpu_root, entry.name)
+        let cap_path = std.path.join_in(flavor, cpu_dir, "cpu_capacity")
+        let text: str = try {
+            std.sys.Fs.read_text(cap_path)?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => continue
+        }
+        let cap: i64 = try {
+            std.num.parse_i64(text.trim())?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => continue
+        }
+        min_cap = match min_cap {
+            .Some(m) => if cap < m { .Some(cap) } else { .Some(m) }
+            .None => .Some(cap)
+        }
+        max_cap = match max_cap {
+            .Some(m) => if cap > m { .Some(cap) } else { .Some(m) }
+            .None => .Some(cap)
+        }
+    }
+
+    let .Some(lo) = min_cap else { return .None }
+    let .Some(hi) = max_cap else { return .None }
+    if lo <= 0 || lo >= hi {
+        return .None
+    }
+    if lo > std.u32.MAX.to_i64() || hi > std.u32.MAX.to_i64() {
+        return .None
+    }
+    let e_capacity: u32 = lo.to_u32()
+    let p_capacity: u32 = hi.to_u32()
+    .Some(Topology {
+        e_capacity: e_capacity
+        p_capacity: p_capacity
+        cap: topo_format_cap(e_capacity)
+    })
+}
+
+/// Governors that keep energy-aware scheduling off (EAS requires `schedutil`), sorted and unique.
+pub fn topo_eas_blockers(cpu_root: str) -> Vec<str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let cpufreq = std.path.join_in(flavor, cpu_root, "cpufreq")
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(cpufreq)?
+    } catch {
+        std.sys.IoError { .. } => return []
+    }
+
+    let found: Set<str> = Set.new()
+    for entry in entries {
+        if !entry.name.starts_with("policy") {
+            continue
+        }
+        let pol_dir = std.path.join_in(flavor, cpufreq, entry.name)
+        let gov_path = std.path.join_in(flavor, pol_dir, "scaling_governor")
+        let text: str = try {
+            std.sys.Fs.read_text(gov_path)?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => continue
+        }
+        let gov = text.trim()
+        if gov != "schedutil" {
+            found.insert(move gov)
+        }
+    }
+
+    let out: Vec<str> = []
+    for g in found.items_view() {
+        out.push(g.clone())
+    }
+    out.sort()
+    out
+}

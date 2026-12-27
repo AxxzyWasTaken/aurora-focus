@@ -1,0 +1,126 @@
+// Unit tests for enforcer.blood.
+
+test "enf knobs formatting matches python and rust" {
+    assert enf_knobs_format(enf_knobs_both("35.06", "25")) == "{'cpu.uclamp.max': '35.06', 'cpu.weight': '25'}"
+    assert enf_knobs_format(enf_knobs_weight_only("200")) == "{'cpu.weight': '200'}"
+    let empty = DesiredKnobs { uclamp_max: .None, weight: .None }
+    assert enf_knobs_format(empty) == "{}"
+}
+
+test "enf state json encode and decode roundtrip" {
+    let classes: Map<str, str> = Map.new()
+    classes.insert("app-b.scope", "capped")
+    classes.insert("app-a.scope", "visible")
+    let touched: Map<str, TouchedUnit> = Map.new()
+    touched.insert("app-graphical.slice", TouchedUnit { uclamp_max: .None, weight: .Some("100"), ino: 77 })
+    touched.insert("app-b.scope", TouchedUnit { uclamp_max: .Some("max"), weight: .Some("100"), ino: 88 })
+    let info = StateInfo {
+        backend: .Some("hyprland")
+        cap: .Some("35.06")
+        classes: move classes
+        profile: "balanced"
+        unmanaged: 1
+    }
+    let text = enf_state_encode(touched, .Some(move info))
+    // Verify exact sorted keys and omitted optional cpu.uclamp.max on slice.
+    assert text.contains("\"backend\":\"hyprland\"")
+    assert text.contains("\"app-graphical.slice\":{\"cpu.weight\":\"100\",\"ino\":77}")
+    assert text.contains("\"app-b.scope\":{\"cpu.uclamp.max\":\"max\",\"cpu.weight\":\"100\",\"ino\":88}")
+
+    let decoded = enf_state_decode(text)?
+    assert decoded.backend == .Some("hyprland")
+    assert decoded.cap == .Some("35.06")
+    assert decoded.profile == "balanced"
+    assert decoded.unmanaged == 1
+    assert decoded.classes.get_view("app-a.scope") == .Some("visible")
+    assert decoded.classes.get_view("app-b.scope") == .Some("capped")
+    let .Some(sl) = decoded.touched.get_view("app-graphical.slice") else { assert false; return }
+    assert sl.uclamp_max == .None
+    assert sl.weight == .Some("100")
+    assert sl.ino == 77
+}
+
+test "enf failed state save restores all touched units and flags fatal" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, AfSys } {
+        let tmp = std.r#test.TempDir.with_prefix("af-enf")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let cg_root = "$root/cg"
+        let state_dir = "$root/state"
+        let u1 = "$cg_root/app-one.scope"
+        let u2 = "$cg_root/app-two.scope"
+        std.sys.Fs.make_dir_all(u1)?
+        std.sys.Fs.make_dir_all(u2)?
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.write_text("$u1/cpu.uclamp.max", "max\n")?
+        std.sys.write_text("$u1/cpu.weight", "100\n")?
+        std.sys.write_text("$u2/cpu.uclamp.max", "max\n")?
+        std.sys.write_text("$u2/cpu.weight", "100\n")?
+
+        let cg = cg_new(cg_root, "/app.slice")
+        let state_path = "$state_dir/state.json"
+        let enf = enf_new(cg, state_path)
+
+        // Cap app-one, boost app-two.
+        let desired: Map<str, DesiredKnobs> = Map.new()
+        desired.insert("app-one.scope", enf_knobs_both("35.06", "25"))
+        desired.insert("app-two.scope", enf_knobs_both("max", "200"))
+        enf_apply(mut enf, desired, .None)
+        assert cg_read(cg, "app-one.scope", ENF_KNOB_UCLAMP_MAX) == .Some("35.06")
+        assert enf_take_fatal_error(mut enf) == .None
+        assert enf_save_count(enf) == 1
+
+        // Verify mode 0o600 (384) on state.json.
+        let st = std.sys.Fs.stat(state_path)?
+        assert (st.mode.to_u32() & 511u32) == 384u32
+
+        // Make state_dir unwritable (0o500 = 320) so creating state.json.tmp fails on next save.
+        let rc_ro = AfSys.chmod_mode(state_dir, 320u32)
+        assert rc_ro == 0
+
+        // Switch app-one onto screen (speed-up) and cap a brand-new unit -> triggers save failure.
+        let u3 = "$cg_root/app-three.scope"
+        std.sys.Fs.make_dir_all(u3)?
+        std.sys.write_text("$u3/cpu.uclamp.max", "max\n")?
+        std.sys.write_text("$u3/cpu.weight", "100\n")?
+
+        let next: Map<str, DesiredKnobs> = Map.new()
+        next.insert("app-one.scope", enf_knobs_both("max", "200"))
+        next.insert("app-two.scope", enf_knobs_both("35.06", "25"))
+        next.insert("app-three.scope", enf_knobs_both("35.06", "25"))
+        enf_apply(mut enf, next, .None)
+
+        // Restore permissions (0o700 = 448) for cleanup before assertions.
+        let rc_rw = AfSys.chmod_mode(state_dir, 448u32)
+        assert rc_rw == 0
+
+        assert enf_take_fatal_error(mut enf).is_some()
+        // Every unit must be restored to original ("max", "100") — nothing left capped!
+        let names: [str; 3] = ["app-one.scope", "app-two.scope", "app-three.scope"]
+        for name in names {
+            assert cg_read(cg, name, ENF_KNOB_UCLAMP_MAX) == .Some("max")
+            assert cg_read(cg, name, ENF_KNOB_WEIGHT) == .Some("100")
+        }
+    }
+}
+
+test "enf recover sweeps corrupt or missing state file in MemFs" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Null, AfSys } {
+        let cg_root = "/cg"
+        let state_path = "/state/state.json"
+        let u = "app-one.scope"
+        std.sys.Fs.make_dir_all("$cg_root/$u")?
+        std.sys.Fs.make_dir_all("/state")?
+        std.sys.write_text("$cg_root/$u/cpu.uclamp.max", "35.06\n")?
+        std.sys.write_text("$cg_root/$u/cpu.weight", "25\n")?
+        std.sys.write_text(state_path, "{\"touched\": 3}")?
+
+        let cg = cg_new(cg_root, "/app.slice")
+        let enf = enf_new(cg, state_path)
+        assert enf_recover(mut enf)
+        assert cg_read(cg, u, ENF_KNOB_UCLAMP_MAX) == .Some("max")
+        assert cg_read(cg, u, ENF_KNOB_WEIGHT) == .Some("100")
+        assert !std.sys.Fs.exists(state_path)?
+    }
+}

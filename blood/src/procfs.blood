@@ -1,0 +1,198 @@
+// Lightweight `/proc` reader for process lineage (`stat`), `comm`, and cgroup v2 membership.
+
+pub const PROC_DEFAULT_ROOT: str = "/proc"
+
+/// Parsed `(ppid, starttime)` pair from `/proc/<pid>/stat`.
+@derive(Copy, Eq, Show)
+pub struct ProcStat {
+    pub ppid: i32
+    pub starttime: u64
+}
+
+/// Aggregated metadata for a single PID from `/proc/<pid>/{stat,comm,cgroup}`.
+@derive(Eq, Show)
+pub struct ProcInfo {
+    pub pid: i32
+    pub ppid: i32
+    pub starttime: u64
+    pub comm: Option<str>
+    pub cgroup: Option<str>
+}
+
+/// Reader for `/proc/<pid>/stat`, `/proc/<pid>/comm`, and `/proc/<pid>/cgroup`.
+@derive(Eq, Show)
+pub struct Proc {
+    pub root: str
+}
+
+/// Create a `Proc` reader rooted at `root`.
+pub fn proc_new(root: str) -> Proc {
+    Proc { root: root.clone() }
+}
+
+/// Create a `Proc` reader for the host `/proc`.
+pub fn proc_system() -> Proc {
+    Proc { root: PROC_DEFAULT_ROOT }
+}
+
+priv fn proc_pid_file(p: Proc, pid: i32, leaf: str) -> str {
+    let flavor = std.path.host_flavor()
+    let pid_dir = std.path.join_in(flavor, p.root, "$pid")
+    std.path.join_in(flavor, pid_dir, leaf)
+}
+
+/// Parse `(ppid, starttime)` from raw `/proc/<pid>/stat` bytes.
+pub fn proc_parse_stat(data: [u8]) -> Option<ProcStat> {
+    let n = data.len()
+    let close_pos: Option<u64> = .None
+    let idx: u64 = n
+    while idx > 0 {
+        idx -= 1
+        if data[idx] == ')' {
+            close_pos = .Some(idx)
+            break
+        }
+    }
+    let .Some(close) = close_pos else { return .None }
+
+    let pos: u64 = close + 1
+    let field_idx: u64 = 0
+    let ppid_opt: Option<i32> = .None
+    let start_opt: Option<u64> = .None
+
+    while pos < n {
+        while pos < n && std.text.is_ascii_space(data[pos]) {
+            pos += 1
+        }
+        if pos >= n {
+            break
+        }
+        let tok_start = pos
+        while pos < n && !std.text.is_ascii_space(data[pos]) {
+            pos += 1
+        }
+        let tok_end = pos
+
+        // Index 0 = state, index 1 = ppid, index 19 = starttime.
+        if field_idx == 1 {
+            let s: str = try {
+                std.text.from_utf8_slice(data[tok_start..tok_end])?
+            } catch {
+                std.Malformed { .. } => return .None
+            }
+            let parsed: i32 = try {
+                std.num.parse_i32(s)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .None
+            }
+            ppid_opt = .Some(parsed)
+        } else if field_idx == 19 {
+            let s: str = try {
+                std.text.from_utf8_slice(data[tok_start..tok_end])?
+            } catch {
+                std.Malformed { .. } => return .None
+            }
+            let parsed: u64 = try {
+                std.num.parse_u64(s)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .None
+            }
+            start_opt = .Some(parsed)
+            break
+        }
+        field_idx += 1
+    }
+
+    let .Some(ppid) = ppid_opt else { return .None }
+    let .Some(starttime) = start_opt else { return .None }
+    .Some(ProcStat { ppid: ppid, starttime: starttime })
+}
+
+/// Parse the cgroup v2 path (after `0::`) from raw `/proc/<pid>/cgroup` bytes.
+pub fn proc_parse_cgroup(data: [u8]) -> Option<str> {
+    let n = data.len()
+    let pos: u64 = 0
+    while pos < n {
+        let line_start = pos
+        while pos < n && data[pos] != '\n' {
+            pos += 1
+        }
+        let line_end = pos
+        if pos < n && data[pos] == '\n' {
+            pos += 1
+        }
+        if line_end >= line_start + 3
+            && data[line_start] == '0'
+            && data[line_start + 1] == ':'
+            && data[line_start + 2] == ':'
+        {
+            let rest: str = try {
+                std.text.from_utf8_slice(data[line_start + 3..line_end])?
+            } catch {
+                std.Malformed { .. } => return .None
+            }
+            return .Some(rest)
+        }
+    }
+    .None
+}
+
+/// Return `ProcStat` (`ppid`, `starttime`) for `pid`, or `.None` when the process is gone.
+pub fn proc_stat(p: Proc, pid: i32) -> Option<ProcStat> needs { std.sys.Fs } {
+    if pid <= 0 {
+        return .None
+    }
+    let path = proc_pid_file(p, pid, "stat")
+    let data: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    proc_parse_stat(data.view_of())
+}
+
+/// Return the trimmed process name from `/proc/<pid>/comm`, or `.None` when unavailable.
+pub fn proc_comm(p: Proc, pid: i32) -> Option<str> needs { std.sys.Fs } {
+    if pid <= 0 {
+        return .None
+    }
+    let path = proc_pid_file(p, pid, "comm")
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None
+    }
+    .Some(text.trim_end())
+}
+
+/// Return the cgroup v2 path (after `0::`) for `pid`, or `.None`.
+pub fn proc_cgroup(p: Proc, pid: i32) -> Option<str> needs { std.sys.Fs } {
+    if pid <= 0 {
+        return .None
+    }
+    let path = proc_pid_file(p, pid, "cgroup")
+    let data: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    proc_parse_cgroup(data.view_of())
+}
+
+/// Resolve `pid`'s cgroup path directly to its steerable app unit.
+pub fn proc_pid_unit(p: Proc, pid: i32, cg: Cgroups) -> Option<str> needs { std.sys.Fs } {
+    let .Some(cgroup) = proc_cgroup(p, pid) else { return .None }
+    cg_unit_of(cg, cgroup)
+}
+
+/// Read combined `stat`, `comm`, and `cgroup` info for `pid`, or `.None` if `stat` is absent.
+pub fn proc_info(p: Proc, pid: i32) -> Option<ProcInfo> needs { std.sys.Fs } {
+    let .Some(st) = proc_stat(p, pid) else { return .None }
+    .Some(ProcInfo {
+        pid: pid
+        ppid: st.ppid
+        starttime: st.starttime
+        comm: proc_comm(p, pid)
+        cgroup: proc_cgroup(p, pid)
+    })
+}

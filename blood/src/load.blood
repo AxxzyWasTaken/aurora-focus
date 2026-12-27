@@ -1,0 +1,173 @@
+// Sustained CPU-bound load hysteresis for promoting/demoting hidden units in `balanced`.
+
+@derive(Copy, Eq)
+priv struct UnitLoad {
+    last_time: f64
+    last_usec: Option<u64>
+    hot_s: f64
+    cool_s: f64
+    promoted: bool
+}
+
+/// Decides which capped units have earned full speed under sustained CPU-bound work.
+pub struct LoadTracker {
+    pub exit_cores: f64
+    priv units: Map<str, UnitLoad>
+}
+
+/// Create an empty `LoadTracker` with the given demotion `exit_cores` threshold.
+pub fn load_new(exit_cores: f64) -> LoadTracker {
+    LoadTracker {
+        exit_cores: exit_cores
+        units: Map.new()
+    }
+}
+
+/// Clear all tracked units and hysteresis state.
+pub fn load_clear(mut lt: LoadTracker) {
+    lt.units = Map.new()
+}
+
+/// Number of currently tracked units.
+pub fn load_len(lt: LoadTracker) -> u64 {
+    lt.units.len()
+}
+
+/// Return `true` if no units are currently tracked.
+pub fn load_is_empty(lt: LoadTracker) -> bool {
+    lt.units.len() == 0
+}
+
+/// Return `true` if `unit` is currently promoted out of its E-core cap.
+pub fn load_is_promoted(lt: LoadTracker, unit: str) -> bool {
+    match lt.units.lookup(unit) {
+        .Some(s) => s.promoted
+        .None => false
+    }
+}
+
+priv fn load_fresh_state(now: f64, usec: Option<u64>) -> UnitLoad {
+    UnitLoad {
+        last_time: now
+        last_usec: usec
+        hot_s: 0.0
+        cool_s: 0.0
+        promoted: false
+    }
+}
+
+priv fn load_step_unit(s: UnitLoad, now: f64, usec: Option<u64>, exit_cores: f64) -> (UnitLoad, bool) {
+    let dt = now - s.last_time
+    if dt <= 0.0 {
+        return (s, false)
+    }
+    let last_usec = s.last_usec
+    let next = UnitLoad {
+        last_time: now
+        last_usec: usec
+        hot_s: s.hot_s
+        cool_s: s.cool_s
+        promoted: s.promoted
+    }
+    let .Some(cur_u) = usec else {
+        next.hot_s = 0.0
+        next.cool_s = 0.0
+        return (next, false)
+    }
+    let .Some(prev_u) = last_usec else {
+        next.hot_s = 0.0
+        next.cool_s = 0.0
+        return (next, false)
+    }
+    if cur_u < prev_u {
+        next.hot_s = 0.0
+        next.cool_s = 0.0
+        return (next, false)
+    }
+    let cores = (cur_u - prev_u).to_f64() / 1_000_000.0 / dt
+    let credit = if dt < TOPO_MAX_CREDIT_S { dt } else { TOPO_MAX_CREDIT_S }
+    next.hot_s = if cores >= TOPO_ENTER_CORES { next.hot_s + credit } else { 0.0 }
+    next.cool_s = if cores < exit_cores { next.cool_s + credit } else { 0.0 }
+
+    let flip = if next.promoted {
+        next.cool_s >= TOPO_EXIT_HOLD_S - TOPO_HOLD_EPSILON_S
+    } else {
+        next.hot_s >= TOPO_ENTER_HOLD_S - TOPO_HOLD_EPSILON_S
+    }
+    if flip {
+        next.promoted = !next.promoted
+        next.hot_s = 0.0
+        next.cool_s = 0.0
+        return (next, true)
+    }
+    (next, false)
+}
+
+/// Follow exactly `units`, starting newly tracked units from a fresh baseline via `usage`.
+pub fn load_track(mut lt: LoadTracker, units: [str], now: f64, usage: str -> Option<u64>) {
+    let next: Map<str, UnitLoad> = Map.with_capacity(units.len())
+    for unit in units {
+        match lt.units.remove(unit) {
+            .Some(existing) => next.insert(unit.clone(), existing)
+            .None => next.insert(unit.clone(), load_fresh_state(now, usage(unit)))
+        }
+    }
+    lt.units = move next
+}
+
+/// Follow exactly `units`, reading initial `cpu.stat` baselines from `cg`.
+pub fn load_track_cg(mut lt: LoadTracker, units: [str], now: f64, cg: Cgroups) needs { std.sys.Fs } {
+    let next: Map<str, UnitLoad> = Map.with_capacity(units.len())
+    for unit in units {
+        match lt.units.remove(unit) {
+            .Some(existing) => next.insert(unit.clone(), existing)
+            .None => next.insert(unit.clone(), load_fresh_state(now, cg_cpu_usage_us(cg, unit)))
+        }
+    }
+    lt.units = move next
+}
+
+priv fn load_sorted_keys(lt: LoadTracker) -> Vec<str> {
+    let keys: Vec<str> = Vec.with_capacity(lt.units.len())
+    for k in lt.units.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    keys
+}
+
+/// Take one sample of every tracked unit via `usage`; returns sorted units whose promoted state flipped.
+pub fn load_sample(mut lt: LoadTracker, now: f64, usage: str -> Option<u64>) -> Vec<str> {
+    let changed: Vec<str> = []
+    let keys = load_sorted_keys(lt)
+    for unit in keys {
+        let .Some(s) = lt.units.lookup(unit) else { continue }
+        if now - s.last_time <= 0.0 {
+            continue
+        }
+        let res = load_step_unit(s, now, usage(unit), lt.exit_cores)
+        lt.units.insert(unit.clone(), res.0)
+        if res.1 {
+            changed.push(unit.clone())
+        }
+    }
+    changed
+}
+
+/// Take one sample of every tracked unit from `cg`'s `cpu.stat`; returns sorted units that flipped.
+pub fn load_sample_cg(mut lt: LoadTracker, now: f64, cg: Cgroups) -> Vec<str> needs { std.sys.Fs } {
+    let changed: Vec<str> = []
+    let keys = load_sorted_keys(lt)
+    for unit in keys {
+        let .Some(s) = lt.units.lookup(unit) else { continue }
+        if now - s.last_time <= 0.0 {
+            continue
+        }
+        let res = load_step_unit(s, now, cg_cpu_usage_us(cg, unit), lt.exit_cores)
+        lt.units.insert(unit.clone(), res.0)
+        if res.1 {
+            changed.push(unit.clone())
+        }
+    }
+    changed
+}

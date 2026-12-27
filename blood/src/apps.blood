@@ -1,0 +1,204 @@
+// Window-process to systemd-unit tracking across process trees and tray lifetimes.
+
+/// A window-owning process and all steerable units occupied by it or its descendants.
+pub struct AppUnit {
+    pub pid: i32
+    pub start: u64
+    /// Unit of the window's own process, if inside `app.slice`.
+    pub home: Option<str>
+    /// `unit -> cgroup inode`.
+    pub units: Map<str, u64>
+}
+
+/// Create a fresh `AppUnit` entry for `pid` with process `start` time.
+pub fn apps_unit_new(pid: i32, start: u64) -> AppUnit {
+    AppUnit {
+        pid: pid
+        start: start
+        home: .None
+        units: Map.new()
+    }
+}
+
+/// Tracks which units each window process and its descendants occupy.
+///
+/// An app is remembered after its last window closes, for as long as its units
+/// exist: closed to the tray is hidden too. Units that never had a window are
+/// never considered.
+pub struct Apps {
+    pub cg: Cgroups
+    pub proc: Proc
+    pub apps: Map<i32, AppUnit>
+}
+
+/// Create an empty `Apps` tracker bound to `cg` and `proc`.
+pub fn apps_new(cg: Cgroups, proc: Proc) -> Apps {
+    Apps {
+        cg: cg.clone()
+        proc: proc.clone()
+        apps: Map.new()
+    }
+}
+
+priv fn apps_walk_owner(
+    proc: Proc,
+    start_pid: i32,
+    is_root: i32 -> bool,
+    mut stats: Map<i32, Option<ProcStat>>,
+) -> Option<i32> needs { std.sys.Fs } {
+    let pid: i32 = start_pid
+    let seen: Vec<i32> = Vec.with_capacity(8)
+    while pid > 1 && !seen.contains(pid) {
+        if is_root(pid) {
+            return .Some(pid)
+        }
+        seen.push(pid)
+        let st: Option<ProcStat> = match stats.lookup(pid) {
+            .Some(cached) => cached
+            .None => {
+                let fresh = proc_stat(proc, pid)
+                stats.insert(pid, fresh)
+                fresh
+            }
+        }
+        let .Some(ps) = st else { return .None }
+        pid = ps.ppid
+    }
+    .None
+}
+
+/// The nearest ancestor-or-self of `pid` matching `is_root`, caching `/proc/<pid>/stat` in `stats`.
+pub fn apps_owner_of_with(
+    a: Apps,
+    pid: i32,
+    is_root: i32 -> bool,
+    mut stats: Map<i32, Option<ProcStat>>,
+) -> Option<i32> needs { std.sys.Fs } {
+    apps_walk_owner(a.proc, pid, is_root, mut stats)
+}
+
+/// The nearest ancestor-or-self of `pid` in `roots`, or `.None`.
+pub fn apps_owner_of(a: Apps, pid: i32, roots: Set<i32>) -> Option<i32> needs { std.sys.Fs } {
+    let stats: Map<i32, Option<ProcStat>> = Map.new()
+    apps_walk_owner(a.proc, pid, { p => roots.contains(p) }, mut stats)
+}
+
+/// The nearest ancestor-or-self of `pid` among tracked apps, or `.None`.
+pub fn apps_owner_of_app(a: Apps, pid: i32) -> Option<i32> needs { std.sys.Fs } {
+    let stats: Map<i32, Option<ProcStat>> = Map.new()
+    apps_walk_owner(a.proc, pid, { p => a.apps.contains(p) }, mut stats)
+}
+
+/// `true` when a rescan is needed even though no window came or went.
+pub fn apps_is_stale(a: Apps, window_pids: Set<i32>) -> bool needs { std.sys.Fs } {
+    for pid in window_pids.items_view() {
+        let .Some(app) = a.apps.get_view(pid) else { return true }
+        let current_home = proc_pid_unit(a.proc, pid, a.cg)
+        if app.home != current_home {
+            return true
+        }
+    }
+    false
+}
+
+/// Rebuild `pid -> units` mappings from `/proc` and `app.slice`.
+pub fn apps_rescan(mut a: Apps, window_pids: Set<i32>) needs { std.sys.Fs } {
+    let cap = a.apps.len() + window_pids.len()
+    let stats: Map<i32, Option<ProcStat>> = Map.with_capacity(cap)
+    let candidates: Vec<i32> = Vec.with_capacity(cap)
+    for pid in a.apps.keys_view() {
+        candidates.push(pid)
+    }
+    for pid in window_pids.items_view() {
+        if !a.apps.contains(pid) {
+            candidates.push(pid)
+        }
+    }
+
+    let next_apps: Map<i32, AppUnit> = Map.with_capacity(candidates.len())
+    let alive: Set<i32> = Set.new()
+
+    for pid in candidates {
+        let st = proc_stat(a.proc, pid)
+        stats.insert(pid, st)
+        let old = a.apps.remove(pid)
+        let .Some(ps) = st else {
+            if move old is .Some(old_app) {
+                next_apps.insert(pid, move old_app)
+            }
+            continue
+        }
+        let app: AppUnit = match move old {
+            .Some(old_app) => if old_app.start == ps.starttime {
+                old_app
+            } else {
+                apps_unit_new(pid, ps.starttime)
+            }
+            .None => apps_unit_new(pid, ps.starttime)
+        }
+        app.home = proc_pid_unit(a.proc, pid, a.cg)
+        next_apps.insert(pid, move app)
+        alive.insert(pid)
+    }
+
+    let found: Map<i32, Set<str>> = Map.with_capacity(alive.len())
+    for pid in alive.items_view() {
+        let set: Set<str> = Set.new()
+        if next_apps.get_view(pid) is .Some(app_ref) {
+            if app_ref.home is .Some(home) {
+                set.insert(home.clone())
+            }
+        }
+        found.insert(pid, move set)
+    }
+
+    let discovered_units = cg_units(a.cg, false)
+    for unit in discovered_units {
+        let pids = cg_pids(a.cg, unit)
+        for pid in pids {
+            let owner = apps_walk_owner(a.proc, pid, { p => alive.contains(p) }, mut stats)
+            if owner is .Some(owner_pid) {
+                if found.remove(owner_pid) is .Some(existing_set) {
+                    let set: Set<str> = move existing_set
+                    set.insert(unit.clone())
+                    found.insert(owner_pid, move set)
+                }
+            }
+        }
+    }
+
+    let final_apps: Map<i32, AppUnit> = Map.with_capacity(next_apps.len())
+    let next_entries = next_apps.into_entries()
+    for entry in move next_entries {
+        let pid: i32 = entry.0
+        let app: AppUnit = entry.1
+        let resolved: Map<str, u64> = Map.new()
+
+        // Keep units whose processes outlived the one that had the window.
+        let prev_units = app.units.into_entries()
+        for pair in move prev_units {
+            let old_ino: u64 = pair.1
+            let u: str = pair.0
+            if cg_ident(a.cg, u) == .Some(old_ino) {
+                resolved.insert(move u, old_ino)
+            }
+        }
+
+        if found.remove(pid) is .Some(unit_set) {
+            for u in unit_set.items_view() {
+                if !resolved.contains(u) {
+                    if cg_ident(a.cg, u) is .Some(ino) {
+                        resolved.insert(u.clone(), ino)
+                    }
+                }
+            }
+        }
+
+        app.units = move resolved
+        if !app.units.is_empty() || window_pids.contains(pid) {
+            final_apps.insert(pid, move app)
+        }
+    }
+
+    a.apps = move final_apps
+}

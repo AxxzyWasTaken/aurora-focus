@@ -1,0 +1,649 @@
+// Systemd app-unit classification and user `app.slice` cgroup v2 access.
+
+priv fn cg_hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        return .Some(b - '0')
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some(b - 'a' + 10)
+    }
+    if b >= 'A' && b <= 'F' {
+        return .Some(b - 'A' + 10)
+    }
+    .None
+}
+
+/// Decode systemd `\xHH` escapes in a unit name.
+pub fn cg_unescape_unit(name: str) -> str {
+    let n = name.len()
+    let first: Option<u64> = .None
+    let i: u64 = 0
+    while i + 3 < n {
+        if name.byte(i) == '\\'
+            && name.byte(i + 1) == 'x'
+            && cg_hex_val(name.byte(i + 2)).is_some()
+            && cg_hex_val(name.byte(i + 3)).is_some()
+        {
+            first = .Some(i)
+            break
+        }
+        i += 1
+    }
+    let .Some(start) = first else { return name.clone() }
+
+    let out: str = std.text.with_capacity(n)
+    let seg_start: u64 = 0
+    i = start
+    while i < n {
+        if i + 3 < n && name.byte(i) == '\\' && name.byte(i + 1) == 'x' {
+            let h1 = cg_hex_val(name.byte(i + 2))
+            let h2 = cg_hex_val(name.byte(i + 3))
+            if h1 is .Some(hi) && h2 is .Some(lo) {
+                if i > seg_start {
+                    let chunk: view str = name[seg_start..i]
+                    out.push(chunk)
+                }
+                let cp: u32 = ((hi.to_u32() << 4) | lo.to_u32())
+                std.text.push_scalar(mut out, cp)
+                i += 4
+                seg_start = i
+                continue
+            }
+        }
+        i += 1
+    }
+    if seg_start < n {
+        let tail: view str = name[seg_start..n]
+        out.push(tail)
+    }
+    out
+}
+
+/// Known app sub-slices under `app.slice`.
+/// `app-app\x2d*`: where systemd puts templated app units (`app-x@y.service`).
+priv fn cg_is_app_slice(name: str) -> bool {
+    name == "app-graphical.slice"
+        || name.starts_with(r"app-dbus\x2d")
+        || name.starts_with(r"app-app\x2d")
+}
+
+/// Strip `^(?:app-|dbus-:[0-9.]+-)` prefix, returning the byte offset of the remainder.
+priv fn cg_strip_app_prefix_off(plain: str) -> Option<u64> {
+    if plain.starts_with("app-") {
+        return .Some(4)
+    }
+    if !plain.starts_with("dbus-:") {
+        return .None
+    }
+    let n = plain.len()
+    let i: u64 = 6
+    while i < n && (std.text.is_ascii_digit(plain.byte(i)) || plain.byte(i) == '.') {
+        i += 1
+    }
+    if i > 6 && i < n && plain.byte(i) == '-' {
+        .Some(i + 1)
+    } else {
+        .None
+    }
+}
+
+priv fn cg_starts_with_ignore_ascii_case(s: str, off: u64, prefix: str) -> bool {
+    let plen = prefix.len()
+    if s.len() < off + plen {
+        return false
+    }
+    for j in 0..plen {
+        if std.text.ascii_lower(s.byte(off + j)) != std.text.ascii_lower(prefix.byte(j)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cg_ends_with_ignore_ascii_case(s: str, off: u64, suffix: str) -> bool {
+    let slen = suffix.len()
+    let avail = s.len() - off
+    if avail < slen {
+        return false
+    }
+    let start = s.len() - slen
+    for j in 0..slen {
+        if std.text.ascii_lower(s.byte(start + j)) != std.text.ascii_lower(suffix.byte(j)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` if `s[off..]` matches `^[0-9a-f]+\.(?:scope|service)$` (ASCII case-insensitive).
+priv fn cg_is_hex_unit_suffix(s: str, off: u64) -> bool {
+    let stem_end: u64 = if cg_ends_with_ignore_ascii_case(s, off, ".scope") {
+        s.len() - 6
+    } else if cg_ends_with_ignore_ascii_case(s, off, ".service") {
+        s.len() - 8
+    } else {
+        return false
+    }
+    if stem_end <= off {
+        return false
+    }
+    for i in off..stem_end {
+        if !std.text.is_ascii_hexdigit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Strip the leading desktop name that uwsm, GNOME, niri, and others put in front of the app's,
+/// except when it is the name of the app itself (`app-niri-1234.scope`, `gnome-shell`, etc.).
+priv fn cg_strip_desktop_prefix_off(s: str, off: u64) -> u64 {
+    let simple_desktops: [str; 6] = ["hyprland-", "sway-", "niri-", "i3-", "kde-", "xfce-"]
+    for desktop in simple_desktops {
+        if cg_starts_with_ignore_ascii_case(s, off, desktop) {
+            let rest_off = off + desktop.len()
+            return if cg_is_hex_unit_suffix(s, rest_off) { off } else { rest_off }
+        }
+    }
+
+    if cg_starts_with_ignore_ascii_case(s, off, "gnome-") {
+        let rest_off = off + 6
+        let gnome_keep: [str; 4] = ["shell", "session", "settings", "keyring"]
+        for k in gnome_keep {
+            if cg_starts_with_ignore_ascii_case(s, rest_off, k) {
+                return off
+            }
+        }
+        return if cg_is_hex_unit_suffix(s, rest_off) { off } else { rest_off }
+    }
+
+    off
+}
+
+/// Returns `true` if `lower` starts with `prefix` (already lowercase) followed by `-`, `@`, or `.`.
+priv fn cg_starts_with_boundary(lower: str, prefix: str) -> bool {
+    let plen = prefix.len()
+    if lower.len() <= plen || !lower.starts_with(prefix) {
+        return false
+    }
+    let b = lower.byte(plen)
+    b == '-' || b == '@' || b == '.'
+}
+
+priv fn cg_starts_with_boundary_at(lower: str, off: u64, prefix: str) -> bool {
+    let plen = prefix.len()
+    if lower.len() <= off + plen {
+        return false
+    }
+    for i in 0..plen {
+        if lower.byte(off + i) != prefix.byte(i) {
+            return false
+        }
+    }
+    let b = lower.byte(off + plen)
+    b == '-' || b == '@' || b == '.'
+}
+
+/// Compositors, panels, daemons: capping these would slow down the desktop itself.
+pub fn cg_is_never_touched(s: str) -> bool {
+    let lower = std.text.ascii_lower_str(s)
+
+    let line_end: u64 = try {
+        lower.find("\n")?
+    } catch {
+        NotFound { .. } => lower.len()
+    }
+    let line: view str = lower[0..line_end]
+
+    let plain_prefixes: [str; 29] = [
+        "omarchy-",
+        "aurora-",
+        "hypr",
+        "start-hyprland",
+        "waybar",
+        "quickshell",
+        "uwsm",
+        "wayland-",
+        "pipewire",
+        "wireplumber",
+        "speakerguardd",
+        "xdg-",
+        "polkit",
+        "gnome-keyring",
+        "fcitx5",
+        "mako",
+        "swayosd",
+        "dbus-broker",
+        "org.freedesktop.",
+        "org.a11y.",
+        "gnome-shell",
+        "gnome-session",
+        "gnome-settings",
+        "gsd-",
+        "csd-",
+        "xfce4-panel",
+        "xfce4-session",
+        "xfce4-notifyd",
+        "xfsettingsd",
+    ]
+    for p in plain_prefixes {
+        if lower.starts_with(p) {
+            return true
+        }
+    }
+
+    if line.contains(".portal.") || line.contains("xdg-desktop-portal") {
+        return true
+    }
+
+    let kde_off: u64 = if lower.starts_with("org.kde.") { 8 } else { 0 }
+    let kde_prefixes: [str; 12] = [
+        "kwin",
+        "plasmashell",
+        "plasma-session",
+        "plasma_session",
+        "kded",
+        "krunner",
+        "ksmserver",
+        "kglobalaccel",
+        "kaccess",
+        "polkit-kde",
+        "xembedsniproxy",
+        "xwaylandvideobridge",
+    ]
+    for p in kde_prefixes {
+        if lower.len() >= kde_off + p.len() && std.text.matches_at(lower, kde_off, p) {
+            return true
+        }
+    }
+
+    if lower.starts_with("org.gnome.") {
+        let gnome_parts: [str; 3] = ["shell", "settingsdaemon", "mutter"]
+        for p in gnome_parts {
+            if cg_starts_with_boundary_at(lower, 10, p) {
+                return true
+            }
+        }
+    }
+
+    let boundary_names: [str; 41] = [
+        "sway",
+        "swaybar",
+        "swaybg",
+        "swayidle",
+        "swaylock",
+        "swaync",
+        "swaync-client",
+        "swaynag",
+        "niri",
+        "i3",
+        "i3bar",
+        "i3blocks",
+        "i3status",
+        "i3status-rs",
+        "i3lock",
+        "mutter",
+        "muffin",
+        "cinnamon",
+        "marco",
+        "mate-panel",
+        "mate-session",
+        "metacity",
+        "compiz",
+        "xfwm4",
+        "xfdesktop",
+        "lxqt-panel",
+        "openbox",
+        "bspwm",
+        "sxhkd",
+        "awesome",
+        "picom",
+        "polybar",
+        "eww",
+        "ags",
+        "dunst",
+        "ibus-daemon",
+        "xwayland",
+        "xwayland-satellite",
+        "pulseaudio",
+        "nm-applet",
+        "blueman-applet",
+    ]
+    for p in boundary_names {
+        if cg_starts_with_boundary(lower, p) {
+            return true
+        }
+    }
+
+    false
+}
+
+/// Returns `true` if a unit directory name is a steerable application unit.
+pub fn cg_is_app_unit(name: str) -> bool {
+    if !name.ends_with(".scope") && !name.ends_with(".service") {
+        return false
+    }
+    let plain = cg_unescape_unit(name)
+    let .Some(after_prefix) = cg_strip_app_prefix_off(plain) else { return false }
+    let cand_off = cg_strip_desktop_prefix_off(plain, after_prefix)
+    let candidate: view str = plain[cand_off..]
+    !cg_is_never_touched(candidate)
+}
+
+/// Map a cgroup path relative to `app.slice` to its app unit, or `.None`.
+/// Sub-cgroups of a delegated unit map to the unit. Slices other than the known
+/// app slices are somebody else's resource policy and are left alone.
+pub fn cg_app_unit(path: str) -> Option<str> {
+    let lo: u64 = 0
+    let hi: u64 = path.len()
+    while lo < hi && path.byte(lo) == '/' {
+        lo += 1
+    }
+    while hi > lo && path.byte(hi - 1) == '/' {
+        hi -= 1
+    }
+    let trimmed: view str = path[lo..hi]
+    let tlen = trimmed.len()
+    let start: u64 = 0
+    loop {
+        let end: u64 = try {
+            trimmed.find_from("/", start)?
+        } catch {
+            NotFound { .. } => tlen
+        }
+        let part: view str = trimmed[start..end]
+        if part.ends_with(".slice") {
+            if !cg_is_app_slice(part) {
+                return .None
+            }
+        } else if cg_is_app_unit(part) {
+            let matched: view str = trimmed[0..end]
+            return .Some(matched.to_owned())
+        } else {
+            return .None
+        }
+        if end == tlen {
+            return .None
+        }
+        start = end + 1
+    }
+}
+
+/// The user's `app.slice` cgroup subtree.
+@derive(Eq, Show)
+pub struct Cgroups {
+    pub root: str
+    pub prefix: str
+}
+
+/// Create a `Cgroups` handle rooted at `root` with cgroup v2 path prefix `prefix`.
+pub fn cg_new(root: str, prefix: str) -> Cgroups {
+    let end: u64 = prefix.len()
+    while end > 0 && prefix.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let p: str = std.text.with_capacity(end + 1)
+    if end > 0 {
+        let head: view str = prefix[0..end]
+        p.push(head)
+    }
+    p.push("/")
+    Cgroups { root: root.clone(), prefix: move p }
+}
+
+/// Create a `Cgroups` handle for Linux user `uid`'s systemd `app.slice`.
+pub fn cg_for_user(uid: u32) -> Cgroups {
+    let rel = "/user.slice/user-$uid.slice/user@$uid.service/app.slice"
+    let root = "/sys/fs/cgroup$rel"
+    cg_new(root, rel)
+}
+
+/// Map a full cgroup v2 path (from `/proc/<pid>/cgroup`) to a steerable app unit.
+pub fn cg_unit_of(cg: Cgroups, cgroup: str) -> Option<str> {
+    if !cgroup.starts_with(cg.prefix) {
+        return .None
+    }
+    let rel: view str = cgroup[cg.prefix.len()..]
+    cg_app_unit(rel)
+}
+
+priv fn cg_unit_path(cg: Cgroups, rel: str) -> str {
+    if rel.is_empty() {
+        return cg.root.clone()
+    }
+    std.path.join_in(std.path.host_flavor(), cg.root, rel)
+}
+
+priv fn cg_knob_path(cg: Cgroups, rel: str, knob: str) -> str {
+    let flavor = std.path.host_flavor()
+    if rel.is_empty() {
+        return std.path.join_in(flavor, cg.root, knob)
+    }
+    let base = std.path.join_in(flavor, cg.root, rel)
+    std.path.join_in(flavor, base, knob)
+}
+
+/// Return the cgroup directory inode, or `.None` if it does not exist.
+pub fn cg_ident(cg: Cgroups, rel: str) -> Option<u64> needs { std.sys.Fs } {
+    let path = std.path.OsPath.from_str(cg_unit_path(cg, rel))
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_follow_os(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    .Some(st.inode)
+}
+
+/// Return `true` if `rel` exists under `app.slice`.
+pub fn cg_exists(cg: Cgroups, rel: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(cg_unit_path(cg, rel))?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Return `true` if the unit directory exists (same check as `cg_ident(cg, rel).is_some()`).
+pub fn cg_unit_exists(cg: Cgroups, rel: str) -> bool needs { std.sys.Fs } {
+    cg_ident(cg, rel).is_some()
+}
+
+/// Return `true` if `app.slice` exposes `cpu.uclamp.max` (`CONFIG_UCLAMP_TASK_GROUP`).
+pub fn cg_has_uclamp_max(cg: Cgroups) -> bool needs { std.sys.Fs } {
+    let path = cg_knob_path(cg, "", "cpu.uclamp.max")
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Read a small cgroup knob file and return its trimmed contents, or `.None` on error.
+pub fn cg_read(cg: Cgroups, rel: str, knob: str) -> Option<str> needs { std.sys.Fs } {
+    let path = cg_knob_path(cg, rel, knob)
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None
+    }
+    .Some(text.trim())
+}
+
+/// Write `value` directly to `root/rel/knob` (no temp file / rename, safe for Linux cgroupfs).
+pub fn cg_write(cg: Cgroups, rel: str, knob: str, value: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = cg_knob_path(cg, rel, knob)
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, value)
+    let cr: Result<(), std.sys.IoError> = try std.sys.Fs.close(move fd)
+    match wr {
+        .Err(e) => fail e
+        .Ok(_) => match cr {
+            .Err(e) => fail e
+            .Ok(_) => ()
+        }
+    }
+}
+
+/// Parse `usage_usec <N>` from `cpu.stat` bytes.
+priv fn cg_parse_usage_usec(data: [u8], eof: bool) -> Option<u64> {
+    cg_parse_usage_usec_scan(data, eof)
+}
+
+priv fn cg_parse_usage_usec_scan(data: [u8], eof: bool) -> Option<u64> {
+    let n = data.len()
+    let pos: u64 = 0
+    while pos < n {
+        let line_start = pos
+        let found_nl = false
+        while pos < n {
+            if data[pos] == '\n' {
+                found_nl = true
+                break
+            }
+            pos += 1
+        }
+        let line_end = pos
+        if found_nl {
+            pos += 1
+        } else if !eof {
+            return .None
+        }
+        let trimmed_end = if line_end > line_start && data[line_end - 1] == '\r' {
+            line_end - 1
+        } else {
+            line_end
+        }
+        // Match prefix "usage_usec " (11 bytes)
+        if trimmed_end >= line_start + 11
+            && data[line_start] == 'u'
+            && data[line_start + 1] == 's'
+            && data[line_start + 2] == 'a'
+            && data[line_start + 3] == 'g'
+            && data[line_start + 4] == 'e'
+            && data[line_start + 5] == '_'
+            && data[line_start + 6] == 'u'
+            && data[line_start + 7] == 's'
+            && data[line_start + 8] == 'e'
+            && data[line_start + 9] == 'c'
+            && data[line_start + 10] == ' '
+        {
+            let tok_start = line_start + 11
+            while tok_start < trimmed_end && std.text.is_ascii_space(data[tok_start]) {
+                tok_start += 1
+            }
+            let tok_end = tok_start
+            while tok_end < trimmed_end && !std.text.is_ascii_space(data[tok_end]) {
+                tok_end += 1
+            }
+            if tok_end == tok_start {
+                return .None
+            }
+            let tok_str: str = try {
+                std.text.from_utf8_slice(data[tok_start..tok_end])?
+            } catch {
+                std.Malformed { .. } => return .None
+            }
+            let v: u64 = try {
+                std.num.parse_u64(tok_str)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .None
+            }
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+/// Read `usage_usec` from `cpu.stat`.
+pub fn cg_cpu_usage_us(cg: Cgroups, rel: str) -> Option<u64> needs { std.sys.Fs } {
+    let path = cg_knob_path(cg, rel, "cpu.stat")
+    let data: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    cg_parse_usage_usec_scan(data.view_of(), true)
+}
+
+/// Alias matching Python's `Cgroups.usage_usec`.
+pub fn cg_usage_usec(cg: Cgroups, rel: str) -> Option<u64> needs { std.sys.Fs } {
+    cg_cpu_usage_us(cg, rel)
+}
+
+priv fn cg_collect_units(cg: Cgroups, rel: str, slices: bool, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(cg_unit_path(cg, rel))?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    for entry in entries {
+        if !(entry.kind is .Dir) {
+            continue
+        }
+        let child = if rel.is_empty() {
+            entry.name.clone()
+        } else {
+            "$rel/${entry.name}"
+        }
+        if entry.name.ends_with(".slice") {
+            if cg_is_app_slice(entry.name) {
+                if slices {
+                    out.push(child.clone())
+                }
+                cg_collect_units(cg, child, slices, mut out)
+            }
+        } else if cg_is_app_unit(entry.name) {
+            out.push(move child)
+        }
+    }
+}
+
+/// List steerable app units under `app.slice` (and optionally known app sub-slices).
+pub fn cg_units(cg: Cgroups, slices: bool) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    cg_collect_units(cg, "", slices, mut out)
+    out
+}
+
+priv fn cg_collect_pids(cg: Cgroups, rel: str, mut out: Vec<i32>) needs { std.sys.Fs } {
+    let procs_res: Result<str, std.sys.IoError> = try {
+        let bytes = std.sys.Fs.read(cg_knob_path(cg, rel, "cgroup.procs"))?
+        std.text.from_utf8_lossy(bytes.view_of())
+    }
+    if procs_res is .Ok(text) {
+        for tok in std.text.split_whitespace(text) {
+            let pid_opt: Option<i32> = try {
+                .Some(std.num.parse_i32(tok)?)
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => .None
+            }
+            if pid_opt is .Some(pid) {
+                out.push(pid)
+            }
+        }
+    }
+
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(cg_unit_path(cg, rel))?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    for entry in entries {
+        if !(entry.kind is .Dir) {
+            continue
+        }
+        let child = if rel.is_empty() {
+            entry.name.clone()
+        } else {
+            "$rel/${entry.name}"
+        }
+        cg_collect_pids(cg, child, mut out)
+    }
+}
+
+/// Collect all PIDs in `rel` and any delegated sub-cgroups beneath it.
+pub fn cg_pids(cg: Cgroups, rel: str) -> Vec<i32> needs { std.sys.Fs } {
+    let out: Vec<i32> = []
+    cg_collect_pids(cg, rel, mut out)
+    out
+}

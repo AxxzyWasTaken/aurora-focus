@@ -1,0 +1,57 @@
+// Unit tests for procfs.blood.
+
+test "proc parse stat with nested parens" {
+    let zeros = std.text.repeat("0 ", 17)
+    let line = "200 (a (b) c) S 1 ${zeros}9999 0 0\n"
+    let bytes = std.bytes.of_str(line)
+    assert proc_parse_stat(bytes.view_of()) == .Some(ProcStat { ppid: 1, starttime: 9999 })
+}
+
+test "proc parse cgroup v2 line" {
+    let content = b"1:name=systemd:/foo\n0::/user.slice/user-1001.slice/app.slice/app-x.scope\n"
+    assert proc_parse_cgroup(content) == .Some("/user.slice/user-1001.slice/app.slice/app-x.scope")
+}
+
+test "proc stat comm cgroup and pid_unit in MemFs" {
+    provide { std.sys.MemFs() } {
+        let prefix = "/user.slice/user-1001.slice/user@1001.service/app.slice"
+        let unit = "app-org.chromium.Chromium-7059.scope"
+        let zeros = std.text.repeat("0 ", 17)
+
+        std.sys.Fs.make_dir_all("/proc/200")?
+        std.sys.write_text("/proc/200/stat", "200 (chrome (gpu)) S 100 ${zeros}43210 0 0\n")?
+        std.sys.write_text("/proc/200/comm", "chromium\n")?
+        std.sys.write_text("/proc/200/cgroup", "0::$prefix/$unit\n")?
+
+        let p = proc_new("/proc")
+        let cg = cg_new("/cg", prefix)
+
+        assert proc_stat(p, 0) == .None
+        assert proc_stat(p, -5) == .None
+        assert proc_stat(p, 999) == .None
+        assert proc_stat(p, 200) == .Some(ProcStat { ppid: 100, starttime: 43210 })
+        assert proc_comm(p, 200) == .Some("chromium")
+        assert proc_cgroup(p, 200) == .Some("$prefix/$unit")
+        assert proc_pid_unit(p, 200, cg) == .Some(unit.clone())
+
+        let info = proc_info(p, 200)
+        assert info == .Some(ProcInfo {
+            pid: 200
+            ppid: 100
+            starttime: 43210
+            comm: .Some("chromium")
+            cgroup: .Some("$prefix/$unit")
+        })
+    }
+}
+
+test "proc live /proc/self/stat read works on host Linux" {
+    provide { std.sys.SystemFs, AfSys } {
+        let self_pid = AfSys.getpid()
+        let p = proc_system()
+        let st = proc_stat(p, self_pid)
+        assert st.is_some()
+        let cm = proc_comm(p, self_pid)
+        assert cm.is_some()
+    }
+}

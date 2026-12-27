@@ -1,0 +1,1458 @@
+// Comprehensive unit tests for controller.blood (100% port of src/controller.rs tests
+// plus byte-for-byte `plan` and `status` formatting tests).
+
+priv const CT_SESSION: str = "/user.slice/user-1001.slice/user@1001.service"
+priv const CT_PREFIX: str = "/user.slice/user-1001.slice/user@1001.service/app.slice"
+priv const CT_CAP: str = "35.06"
+
+priv const CT_TERM: str = "app-graphical.slice/app-Hyprland-com.mitchellh.ghostty-1a2b.scope"
+priv const CT_HELIUM: str = "app-org.chromium.Chromium-7059.scope"
+priv const CT_HELIUM_KIDS: str = "app-launcher-gio-1797980601266569484.service"
+priv const CT_SPOTIFY: str = "app-launcher-gio-1797980892399466527.service"
+priv const CT_DISCORD: str = "app-flatpak-com.discordapp.Discord-4242.scope"
+priv const CT_DAEMON: str = "podsd.service"
+
+priv struct CtMonitor {
+    disabled: bool
+    active_ws_id: i64
+    active_ws_name: str
+    special_ws_id: Option<i64>
+    special_ws_name: str
+}
+
+priv struct CtWindow {
+    address: str
+    pid: i32
+    mapped: bool
+    hidden: bool
+    pinned: bool
+    ws_id: Option<i64>
+    ws_name: str
+}
+
+priv struct CtWorld {
+    app_root: str
+    proc_root: str
+    cpu_root: str
+    runtime: str
+    state: str
+    cg: Cgroups
+    monitors: Vec<CtMonitor>
+    clients: Vec<CtWindow>
+    usage: Map<str, u64>
+}
+
+priv fn ct_write_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent_res: Result<str, std.NotFound> = try std.path.parent_in(std.path.host_flavor(), path)
+    if parent_res is .Ok(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    std.sys.write_text(path, text)?
+}
+
+priv fn ct_monitor(ws: str, special: str, disabled: bool) -> CtMonitor {
+    let ws_id: i64 = try {
+        std.num.parse_i64(ws)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => -1337
+    }
+    CtMonitor {
+        disabled: disabled
+        active_ws_id: ws_id
+        active_ws_name: ws.clone()
+        special_ws_id: .None
+        special_ws_name: special.clone()
+    }
+}
+
+priv fn ct_write_knobs(base: str, weight: u32, uclamp: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    ct_write_file("$base/cpu.weight", "$weight\n")?
+    ct_write_file("$base/cpu.uclamp.max", "$uclamp\n")?
+    ct_write_file("$base/cpu.stat", "usage_usec 0\nuser_usec 0\n")?
+}
+
+priv fn ct_world_process(w: CtWorld, pid: i32, ppid: i32, cgroup: str, start: Option<u64>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st: u64 = match start {
+        .Some(v) => v
+        .None => pid.to_u64()
+    }
+    let zeros = std.text.repeat("0 ", 17)
+    ct_write_file("${w.proc_root}/$pid/stat", "$pid (a (b) c) S $ppid ${zeros}$st 0 0\n")?
+    ct_write_file("${w.proc_root}/$pid/cgroup", "0::$cgroup\n")?
+}
+
+priv fn ct_world_unit(
+    mut w: CtWorld,
+    rel: str,
+    pids: [i32],
+    ppid: i32,
+    weight: u32,
+    uclamp: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = "${w.app_root}/$rel"
+    let rslash: Result<u64, NotFound> = try rel.rfind("/")
+    if rslash is .Ok(pos) {
+        let parent: view str = rel[0..pos]
+        let parent_dir = "${w.app_root}/$parent"
+        let has_w = std.sys.Fs.exists("$parent_dir/cpu.weight") ?? false
+        if !has_w {
+            ct_write_knobs(parent_dir, 100, "max")?
+        }
+    }
+    ct_write_knobs(base, weight, uclamp)?
+    w.usage.insert(rel.clone(), 0)
+    let procs: str = ""
+    for pid in pids {
+        procs.push("$pid\n")
+    }
+    ct_write_file("$base/cgroup.procs", procs)?
+    for pid in pids {
+        ct_world_process(w, pid, ppid, "$CT_PREFIX/$rel", .None)?
+    }
+}
+
+priv fn ct_world_add_to(w: CtWorld, rel: str, pid: i32, ppid: i32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${w.app_root}/$rel/cgroup.procs"
+    let content: str = if std.sys.Fs.exists(path)? {
+        let bytes = std.sys.Fs.read(path)?
+        std.text.from_utf8_lossy(bytes.view_of())
+    } else {
+        ""
+    }
+    content.push("$pid\n")
+    ct_write_file(path, content)?
+    ct_world_process(w, pid, ppid, "$CT_PREFIX/$rel", .None)?
+}
+
+priv fn ct_world_kill(w: CtWorld, pid: i32) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree("${w.proc_root}/$pid")
+}
+
+priv fn ct_world_remove_unit(w: CtWorld, rel: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree("${w.app_root}/$rel")
+}
+
+priv fn ct_world_burn(mut w: CtWorld, rel: str, cores: f64, seconds: f64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let prev: u64 = w.usage.lookup(rel) ?? 0
+    let delta: u64 = (cores * seconds * 1_000_000.0).to_u64()
+    let total = prev + delta
+    w.usage.insert(rel.clone(), total)
+    ct_write_file("${w.app_root}/$rel/cpu.stat", "usage_usec $total\nuser_usec 0\n")?
+}
+
+priv fn ct_world_window(mut w: CtWorld, pid: i32, ws: str) -> u64 {
+    let idx = w.clients.len()
+    let ws_id: Option<i64> = try {
+        .Some(std.num.parse_i64(ws)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+    let addr = "0x${std.text.fmt_hex_u64(0xaaaa0000 + idx, 8)}"
+    w.clients.push(CtWindow {
+        address: move addr
+        pid: pid
+        mapped: true
+        hidden: false
+        pinned: false
+        ws_id: ws_id
+        ws_name: ws.clone()
+    })
+    idx
+}
+
+priv fn ct_world_snapshot(w: CtWorld) -> Snapshot {
+    let active_ids: Set<i64> = Set.new()
+    let active_names: Set<str> = Set.new()
+    for m in w.monitors {
+        if m.disabled {
+            continue
+        }
+        if m.active_ws_id != 0 {
+            active_ids.insert(m.active_ws_id)
+        }
+        if !m.active_ws_name.is_empty() {
+            active_names.insert(m.active_ws_name.clone())
+        }
+        if m.special_ws_id is .Some(sid) && sid != 0 {
+            active_ids.insert(sid)
+        }
+        if !m.special_ws_name.is_empty() {
+            active_names.insert(m.special_ws_name.clone())
+        }
+    }
+
+    let entries: Vec<WindowEntry> = []
+    for win in w.clients {
+        if !win.mapped {
+            continue
+        }
+        let by_id = match win.ws_id {
+            .Some(id) => id != 0 && active_ids.contains(id)
+            .None => false
+        }
+        let by_name = !win.ws_name.is_empty() && active_names.contains(win.ws_name)
+        let visible = !win.hidden && (win.pinned || by_id || by_name)
+        entries.push(WindowEntry {
+            wid: win.address.clone()
+            pid: win.pid
+            visible: visible
+        })
+    }
+    make_snapshot(entries.view_of())
+}
+
+priv fn ct_world_with_caps(
+    root: str,
+    ecaps: [u32],
+    pcaps: [u32],
+    governor: str,
+) -> CtWorld needs { std.sys.Fs } fails { std.sys.IoError } {
+    let app_root = "$root/cg$CT_PREFIX"
+    let proc_root = "$root/proc"
+    let cpu_root = "$root/cpu"
+    let runtime = "$root/run"
+    let state = "$runtime/aurora-focus/state.json"
+
+    std.sys.Fs.make_dir_all("$runtime/aurora-focus")?
+    std.sys.Fs.make_dir_all(proc_root)?
+    ct_write_file("$app_root/cpu.uclamp.max", "max\n")?
+
+    let idx: u64 = 0
+    for cap in ecaps {
+        ct_write_file("$cpu_root/cpu$idx/cpu_capacity", "$cap\n")?
+        idx += 1
+    }
+    for cap in pcaps {
+        ct_write_file("$cpu_root/cpu$idx/cpu_capacity", "$cap\n")?
+        idx += 1
+    }
+    ct_write_file("$cpu_root/cpufreq/policy0/scaling_governor", governor)?
+
+    let cg = cg_new(app_root, CT_PREFIX)
+    let monitors: Vec<CtMonitor> = [ct_monitor("1", "", false)]
+    let w = CtWorld {
+        app_root: move app_root
+        proc_root: move proc_root
+        cpu_root: move cpu_root
+        runtime: move runtime
+        state: move state
+        cg: move cg
+        monitors: move monitors
+        clients: []
+        usage: Map.new()
+    }
+    ct_world_unit(mut w, CT_DAEMON, [900], 1, 100, "max")?
+    w
+}
+
+priv fn ct_world_default(root: str) -> CtWorld needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ecaps: [u32; 4] = [383, 383, 383, 383]
+    let pcaps: [u32; 10] = [1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024]
+    ct_world_with_caps(root, ecaps, pcaps, "schedutil")?
+}
+
+priv fn ct_assert_knobs(w: CtWorld, rel: str, exp_uclamp: str, exp_weight: str) needs { std.sys.Fs } {
+    assert cg_read(w.cg, rel, ENF_KNOB_UCLAMP_MAX) == .Some(exp_uclamp.clone())
+    assert cg_read(w.cg, rel, ENF_KNOB_WEIGHT) == .Some(exp_weight.clone())
+}
+
+priv struct CtRig {
+    w: CtWorld
+    ctl: Controller
+    term_idx: u64
+    web_idx: u64
+}
+
+priv fn ct_rig_from_world(
+    move w: CtWorld,
+    term_idx: u64,
+    web_idx: u64,
+) -> CtRig needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, AfSys } {
+    let enf = enf_new(w.cg, w.state)
+    let ctl = ctrl_new(
+        w.cg,
+        proc_new(w.proc_root),
+        move enf,
+        topo_read(w.cpu_root),
+        w.runtime,
+    )
+    ctrl_set_audio(mut ctl, .Some(Set.new()))
+    CtRig {
+        w: move w
+        ctl: move ctl
+        term_idx: term_idx
+        web_idx: web_idx
+    }
+}
+
+priv fn ct_rig_new(root: str) -> CtRig needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, AfSys } fails { std.sys.IoError } {
+    let w = ct_world_default(root)?
+    ct_world_unit(mut w, CT_TERM, [100], 1, 100, "max")?
+    ct_world_unit(mut w, CT_HELIUM, [200], 1, 100, "max")?
+    let term_idx = ct_world_window(mut w, 100, "1")
+    let web_idx = ct_world_window(mut w, 200, "2")
+    ct_rig_from_world(move w, term_idx, web_idx)
+}
+
+priv fn ct_rig_look(mut rig: CtRig, rescan: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, AfSys } {
+    let snap = ct_world_snapshot(rig.w)
+    ctrl_set_snapshot(mut rig.ctl, move snap, rescan)
+}
+
+priv fn ct_rig_on(mut rig: CtRig, profile: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, AfSys } {
+    let _ = ctrl_set_profile(mut rig.ctl, .Some(profile.clone()))
+    ct_rig_look(mut rig, true)
+}
+
+priv fn ct_rig_advance_s(secs: u64) needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.Duration { ns: secs.to_i64() * 1_000_000_000 })
+}
+
+priv fn ct_rig_run(
+    mut rig: CtRig,
+    rel: str,
+    cores: f64,
+    seconds: u64,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Stdio, AfSys } fails { std.sys.IoError } {
+    for _ in 0..seconds {
+        ct_world_burn(mut rig.w, rel, cores, 1.0)?
+        ct_rig_advance_s(1)
+        ctrl_tick(mut rig.ctl)
+    }
+}
+
+priv fn ct_crash_recover(w: CtWorld) -> bool needs { std.sys.Fs, std.sys.Stdio, AfSys } {
+    let e = enf_new(w.cg, w.state)
+    enf_recover(mut e)
+}
+
+// --- SpyFs forwarding layer for write counting, order assertions, fault & crash injection ---
+
+priv struct CtSpyWrite {
+    rel: str
+    knob: str
+    value: str
+}
+
+priv enum CtSpyMode {
+    Normal
+    Noop
+    FailUnit(str)
+    DeleteUnit(str)
+    CrashAfter(u64)
+}
+
+priv struct CtSpyState {
+    app_root: str
+    fd_paths: Map<i32, str>
+    writes: Vec<CtSpyWrite>
+    mode: CtSpyMode
+    crashed: bool
+}
+
+priv fn ct_spy_state_new(app_root: str) -> Shared<Mutex<CtSpyState>> {
+    Shared.new_mutex(CtSpyState {
+        app_root: app_root.clone()
+        fd_paths: Map.new()
+        writes: []
+        mode: .Normal
+        crashed: false
+    })
+}
+
+priv fn ct_parse_knob_rel(app_root: str, path: str) -> Option<(str, str)> {
+    let prefix = "$app_root/"
+    if !path.starts_with(prefix) {
+        return .None
+    }
+    let tail: view str = path[prefix.len()..]
+    let rslash: Result<u64, NotFound> = try tail.rfind("/")
+    let .Ok(pos) = rslash else { return .None }
+    let rel: view str = tail[0..pos]
+    let knob: view str = tail[pos + 1..]
+    if knob == ENF_KNOB_UCLAMP_MAX || knob == ENF_KNOB_WEIGHT {
+        return .Some((rel.to_owned(), knob.to_owned()))
+    }
+    .None
+}
+
+priv layer CtSpyFs(move state: Shared<Mutex<CtSpyState>>): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(path, how)?
+        let raw = fd.borrow().raw_fd()
+        state.with_mutex { s =>
+            s.fd_paths.insert(raw, path.clone())
+        }
+        fd
+    }
+
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        let path_opt: Option<str> = state.with_mutex { s =>
+            match s.fd_paths.get_view(raw) {
+                .Some(p) => .Some(p.to_owned())
+                .None => .None
+            }
+        }
+        let .Some(path) = path_opt else {
+            std.sys.Fs.write_all(fd, bytes)?
+            return
+        }
+        let app_root: str = state.with_mutex { s => s.app_root.clone() }
+        let parsed = ct_parse_knob_rel(app_root, path)
+        let .Some(rk) = parsed else {
+            std.sys.Fs.write_all(fd, bytes)?
+            return
+        }
+        let rel = rk.0
+        let knob = rk.1
+        let val = std.text.from_utf8_lossy(bytes)
+
+        // 0 = forward, 1 = noop, 2 = deny, 3 = delete-then-forward
+        let action: u8 = state.with_mutex { s =>
+            if s.crashed {
+                return 2u8
+            }
+            s.writes.push(CtSpyWrite { rel: rel.clone(), knob: knob.clone(), value: val.clone() })
+            match s.mode {
+                .Normal => 0u8
+                .Noop => 1u8
+                .FailUnit(target) => if rel == target { 2u8 } else { 0u8 }
+                .DeleteUnit(target) => if rel == target { 3u8 } else { 0u8 }
+                .CrashAfter(rem) => {
+                    if rem == 0 {
+                        s.crashed = true
+                        2u8
+                    } else {
+                        s.mode = .CrashAfter(rem - 1)
+                        0u8
+                    }
+                }
+            }
+        }
+
+        if action == 1u8 {
+            return
+        }
+        if action == 2u8 {
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        if action == 3u8 {
+            let dir = "$app_root/$rel"
+            let _ = try std.sys.Fs.remove_tree(dir)
+            fail std.sys.io(std.sys.IoKind.NotFound, path)
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        state.with_mutex { s =>
+            let _ = s.fd_paths.remove(raw)
+        }
+        std.sys.Fs.close(move fd)?
+    }
+    ..
+}
+
+// --- Topology tests ---
+
+test "ctrl topology cap is just below e core" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        assert rig.ctl.topology == .Some(Topology { e_capacity: 383, p_capacity: 1024, cap: CT_CAP })
+    }
+}
+
+test "ctrl topology symmetric chip is left alone" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let empty_e: [u32; 0] = []
+        let pcaps: [u32; 4] = [1024, 1024, 1024, 1024]
+        let w = ct_world_with_caps("/t", empty_e, pcaps, "schedutil")?
+        assert topo_read(w.cpu_root) == .None
+        let rig = ct_rig_from_world(move w, 0, 0)
+        let _ = ctrl_set_profile(mut rig.ctl, .Some("balanced"))
+        assert !ctrl_enforcing(rig.ctl)
+    }
+}
+
+test "ctrl topology eas blockers" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        assert topo_eas_blockers(rig.w.cpu_root).is_empty()
+        ct_write_file("${rig.w.cpu_root}/cpufreq/policy9/scaling_governor", "performance\n")?
+        let bad = topo_eas_blockers(rig.w.cpu_root)
+        assert bad.len() == 1
+        assert bad[0] == "performance"
+    }
+}
+
+// --- Profiles tests ---
+
+test "ctrl profile balanced" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_rig_on(mut rig, "balanced")
+        ct_assert_knobs(rig.w, CT_TERM, "max", "200")
+        ct_assert_knobs(rig.w, CT_HELIUM, CT_CAP, "25")
+        assert ctrl_wants_tick(rig.ctl)
+    }
+}
+
+test "ctrl profile power saver and alias" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        let names: [str; 2] = ["power-saver", "low-power\n"]
+        for name in names {
+            let _ = ctrl_set_profile(mut rig.ctl, .Some("performance"))
+            ct_rig_on(mut rig, name)
+            ct_assert_knobs(rig.w, CT_TERM, "max", "200")
+            ct_assert_knobs(rig.w, CT_HELIUM, CT_CAP, "25")
+            assert !ctrl_wants_tick(rig.ctl)
+        }
+    }
+}
+
+test "ctrl profile performance restores everything" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_rig_on(mut rig, "balanced")
+        let _ = ctrl_set_profile(mut rig.ctl, .Some("performance"))
+        ct_assert_knobs(rig.w, CT_TERM, "max", "100")
+        ct_assert_knobs(rig.w, CT_HELIUM, "max", "100")
+        ct_assert_knobs(rig.w, "app-graphical.slice", "max", "100")
+        assert !ctrl_enforcing(rig.ctl) && !ctrl_wants_tick(rig.ctl) && !ctrl_wants_audio(rig.ctl)
+    }
+}
+
+test "ctrl profile performance never writes" {
+    let spy = ct_spy_state_new("/t/cg$CT_PREFIX")
+    defer Shared.release_mutex(move spy)
+    provide { std.sys.MemFs(), CtSpyFs(spy.share()), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        spy.with_mutex { s => s.writes.clear() }
+        let _ = ctrl_set_profile(mut rig.ctl, .Some("performance"))
+        let _ = ctrl_set_profile(mut rig.ctl, .Some("unknown-profile"))
+        let _ = ctrl_set_profile(mut rig.ctl, .None)
+        let wc = spy.with_mutex { s => s.writes.len() }
+        assert wc == 0
+    }
+}
+
+test "ctrl profile direct switch between enforcing profiles" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_rig_on(mut rig, "balanced")
+        ct_rig_run(mut rig, CT_HELIUM, 1.0, 3)?
+        ct_assert_knobs(rig.w, CT_HELIUM, "max", "25")
+        let _ = ctrl_set_profile(mut rig.ctl, .Some("power-saver"))
+        ct_assert_knobs(rig.w, CT_TERM, "max", "200")
+        ct_assert_knobs(rig.w, CT_HELIUM, CT_CAP, "25")
+        let _ = ctrl_set_profile(mut rig.ctl, .Some("balanced"))
+        ct_assert_knobs(rig.w, CT_HELIUM, CT_CAP, "25")
+        assert ctrl_wants_tick(rig.ctl)
+    }
+}
+
+// --- Visibility tests ---
+
+test "ctrl visibility workspace switch" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_rig_on(mut rig, "balanced")
+        rig.w.monitors = [ct_monitor("2", "", false)]
+        ct_rig_look(mut rig, false)
+        ct_assert_knobs(rig.w, CT_TERM, CT_CAP, "25")
+        ct_assert_knobs(rig.w, CT_HELIUM, "max", "200")
+    }
+}
+
+test "ctrl visibility one visible window is enough" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        let _ = ct_world_window(mut rig.w, 200, "1")
+        ct_rig_on(mut rig, "balanced")
+        ct_assert_knobs(rig.w, CT_HELIUM, "max", "200")
+    }
+}
+
+test "ctrl visibility shared cgroup of two processes" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_world_add_to(rig.w, CT_HELIUM, 201, 1)?
+        let _ = ct_world_window(mut rig.w, 201, "1")
+        ct_rig_on(mut rig, "balanced")
+        ct_assert_knobs(rig.w, CT_HELIUM, "max", "200")
+    }
+}
+
+test "ctrl visibility children in another unit" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_world_unit(mut rig.w, CT_HELIUM_KIDS, [210], 200, 100, "max")?
+        ct_world_add_to(rig.w, CT_HELIUM_KIDS, 211, 210)?
+        ct_rig_on(mut rig, "balanced")
+        ct_assert_knobs(rig.w, CT_HELIUM, CT_CAP, "25")
+        ct_assert_knobs(rig.w, CT_HELIUM_KIDS, CT_CAP, "25")
+        rig.w.monitors = [ct_monitor("2", "", false)]
+        ct_rig_look(mut rig, false)
+        ct_assert_knobs(rig.w, CT_HELIUM, "max", "200")
+        ct_assert_knobs(rig.w, CT_HELIUM_KIDS, "max", "200")
+    }
+}
+
+test "ctrl visibility app started from terminal in own scope" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_world_unit(mut rig.w, CT_SPOTIFY, [300], 100, 100, "max")?
+        let _ = ct_world_window(mut rig.w, 300, "5")
+        ct_rig_on(mut rig, "balanced")
+        ct_assert_knobs(rig.w, CT_TERM, "max", "200")
+        ct_assert_knobs(rig.w, CT_SPOTIFY, CT_CAP, "25")
+    }
+}
+
+test "ctrl visibility special workspace" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        rig.w.clients[rig.web_idx].ws_id = .None
+        rig.w.clients[rig.web_idx].ws_name = "special:term"
+        ct_rig_on(mut rig, "balanced")
+        ct_assert_knobs(rig.w, CT_HELIUM, CT_CAP, "25")
+        rig.w.monitors = [ct_monitor("1", "special:term", false)]
+        ct_rig_look(mut rig, false)
+        ct_assert_knobs(rig.w, CT_TERM, "max", "200")
+        ct_assert_knobs(rig.w, CT_HELIUM, "max", "200")
+        rig.w.monitors = [ct_monitor("1", "", false)]
+        ct_rig_look(mut rig, false)
+        ct_assert_knobs(rig.w, CT_HELIUM, CT_CAP, "25")
+    }
+}
+
+test "ctrl visibility special workspace by id" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        rig.w.clients[rig.web_idx].ws_id = .Some(-98)
+        rig.w.clients[rig.web_idx].ws_name = "special:x"
+        rig.w.monitors[0].special_ws_id = .Some(-98)
+        rig.w.monitors[0].special_ws_name = "special:x"
+        ct_rig_on(mut rig, "balanced")
+        ct_assert_knobs(rig.w, CT_HELIUM, "max", "200")
+    }
+}
+
+test "ctrl visibility no special workspace matches nothing" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        rig.w.clients[rig.web_idx].ws_id = .Some(0)
+        rig.w.clients[rig.web_idx].ws_name = ""
+        rig.w.monitors[0].special_ws_id = .Some(0)
+        rig.w.monitors[0].special_ws_name = ""
+        ct_rig_on(mut rig, "balanced")
+        ct_assert_knobs(rig.w, CT_HELIUM, CT_CAP, "25")
+    }
+}
+
+test "ctrl visibility second monitor" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        rig.w.monitors.push(ct_monitor("2", "", false))
+        ct_rig_on(mut rig, "balanced")
+        ct_assert_knobs(rig.w, CT_TERM, "max", "200")
+        ct_assert_knobs(rig.w, CT_HELIUM, "max", "200")
+        rig.w.monitors[1].disabled = true
+        ct_rig_look(mut rig, true)
+        ct_assert_knobs(rig.w, CT_HELIUM, CT_CAP, "25")
+    }
+}
+
+test "ctrl visibility pinned window" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        rig.w.clients[rig.web_idx].pinned = true
+        ct_rig_on(mut rig, "balanced")
+        ct_assert_knobs(rig.w, CT_HELIUM, "max", "200")
+    }
+}
+
+test "ctrl visibility background tab of group" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        let ws_id = rig.w.clients[rig.term_idx].ws_id
+        let ws_name = rig.w.clients[rig.term_idx].ws_name.clone()
+        rig.w.clients[rig.web_idx].ws_id = ws_id
+        rig.w.clients[rig.web_idx].ws_name = move ws_name
+        rig.w.clients[rig.web_idx].hidden = true
+        ct_rig_on(mut rig, "balanced")
+        ct_assert_knobs(rig.w, CT_TERM, "max", "200")
+        ct_assert_knobs(rig.w, CT_HELIUM, CT_CAP, "25")
+    }
+}
+
+test "ctrl visibility window in compositor cgroup never touched" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_world_process(rig.w, 500, 1, "$CT_SESSION/session.slice/wayland-wm@hyprland.desktop.service", .None)?
+        let _ = ct_world_window(mut rig.w, 500, "7")
+        ct_rig_on(mut rig, "balanced")
+        assert rig.ctl.classes.len() == 2
+        assert rig.ctl.classes.contains(CT_TERM)
+        assert rig.ctl.classes.contains(CT_HELIUM)
+        assert ctrl_unmanaged(rig.ctl) == 1
+    }
+}
+
+test "ctrl visibility units without windows never touched" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_world_unit(mut rig.w, "app-quiet-1.scope", [901], 1, 100, "max")?
+        ct_rig_on(mut rig, "balanced")
+        ct_assert_knobs(rig.w, CT_DAEMON, "max", "100")
+        ct_assert_knobs(rig.w, "app-quiet-1.scope", "max", "100")
+    }
+}
+
+test "ctrl visibility visible app in slice lifts slice" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_rig_on(mut rig, "balanced")
+        ct_assert_knobs(rig.w, "app-graphical.slice", "max", "200")
+        rig.w.monitors = [ct_monitor("2", "", false)]
+        ct_rig_look(mut rig, true)
+        ct_assert_knobs(rig.w, "app-graphical.slice", "max", "100")
+    }
+}
+
+// --- Lifecycle tests ---
+
+test "ctrl lifecycle closed to tray stays hidden" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_rig_on(mut rig, "balanced")
+        let _ = rig.w.clients.remove(rig.web_idx)?
+        ct_rig_look(mut rig, true)
+        ct_assert_knobs(rig.w, CT_HELIUM, CT_CAP, "25")
+    }
+}
+
+test "ctrl lifecycle window process gone but unit alive" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_world_add_to(rig.w, CT_HELIUM, 201, 1)?
+        ct_rig_on(mut rig, "balanced")
+        let _ = rig.w.clients.remove(rig.web_idx)?
+        ct_world_kill(rig.w, 200)
+        ct_rig_look(mut rig, true)
+        ct_assert_knobs(rig.w, CT_HELIUM, CT_CAP, "25")
+    }
+}
+
+test "ctrl lifecycle app exits" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_rig_on(mut rig, "balanced")
+        let _ = rig.w.clients.remove(rig.web_idx)?
+        ct_world_kill(rig.w, 200)
+        ct_world_remove_unit(rig.w, CT_HELIUM)
+        ct_rig_look(mut rig, true)
+        assert rig.ctl.classes.len() == 1
+        assert rig.ctl.classes.contains(CT_TERM)
+        match rig.ctl.enforcer {
+            .Live(e) => assert !e.touched.contains(CT_HELIUM)
+            .ReadOnly(_) => assert false
+        }
+        assert !ctrl_wants_tick(rig.ctl)
+    }
+}
+
+test "ctrl lifecycle process moves without window event" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_rig_on(mut rig, "balanced")
+        ct_world_unit(mut rig.w, CT_SPOTIFY, [200], 1, 100, "max")?
+        ct_rig_look(mut rig, false)
+        ct_assert_knobs(rig.w, CT_SPOTIFY, CT_CAP, "25")
+    }
+}
+
+test "ctrl lifecycle recreated unit gets fresh originals" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let tmp = std.r#test.TempDir.with_prefix("af-recreate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let rig = ct_rig_new(tmp.path())?
+        ct_rig_on(mut rig, "balanced")
+        ct_world_remove_unit(rig.w, CT_HELIUM)
+        // Create an unrelated file to guarantee a fresh inode even on aggressive FS reuse.
+        ct_write_file("${tmp.path()}/ino-bump", "x")?
+        ct_world_unit(mut rig.w, CT_HELIUM, [200], 1, 70, "max")?
+        ct_rig_look(mut rig, true)
+        ct_assert_knobs(rig.w, CT_HELIUM, CT_CAP, "25")
+        ctrl_release(mut rig.ctl)
+        ct_assert_knobs(rig.w, CT_HELIUM, "max", "70")
+    }
+}
+
+test "ctrl lifecycle pid reuse" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_rig_on(mut rig, "balanced")
+        ct_world_process(rig.w, 200, 1, "$CT_PREFIX/$CT_SPOTIFY", .Some(9999))?
+        let no_pids: [i32; 0] = []
+        ct_world_unit(mut rig.w, CT_SPOTIFY, no_pids, 1, 100, "max")?
+        ct_write_file("${rig.w.app_root}/$CT_SPOTIFY/cgroup.procs", "200\n")?
+        let _ = rig.w.clients.remove(rig.web_idx)?
+        ct_rig_look(mut rig, true)
+        let found_old_spotify: bool = false
+        for app in rig.ctl.apps.apps.values_view() {
+            if app.start == 200 && app.units.contains(CT_SPOTIFY) {
+                found_old_spotify = true
+            }
+        }
+        assert !found_old_spotify
+    }
+}
+
+test "ctrl lifecycle unit vanishes during apply" {
+    let spy = ct_spy_state_new("/t/cg$CT_PREFIX")
+    defer Shared.release_mutex(move spy)
+    provide { std.sys.MemFs(), CtSpyFs(spy.share()), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_rig_on(mut rig, "performance")
+        let _ = ctrl_set_profile(mut rig.ctl, .Some("balanced"))
+        spy.with_mutex { s => s.mode = .DeleteUnit(CT_HELIUM) }
+        ct_rig_look(mut rig, true)
+        spy.with_mutex { s => s.mode = .Normal }
+        ct_assert_knobs(rig.w, CT_TERM, "max", "200")
+    }
+}
+
+// --- Audio tests ---
+
+test "ctrl audio unknown state means no caps" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ctrl_set_audio(mut rig.ctl, .None)
+        ct_rig_on(mut rig, "balanced")
+        ct_assert_knobs(rig.w, CT_TERM, "max", "200")
+        ct_assert_knobs(rig.w, CT_HELIUM, "max", "100")
+        assert ctrl_wants_audio(rig.ctl)
+        assert !ctrl_wants_tick(rig.ctl)
+        ctrl_set_audio(mut rig.ctl, .Some(Set.new()))
+        ct_assert_knobs(rig.w, CT_HELIUM, CT_CAP, "25")
+    }
+}
+
+test "ctrl audio playing app is left alone" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_rig_on(mut rig, "balanced")
+        let playing: Set<AudioClient> = Set.new()
+        playing.insert(audio_client_from_pid(.Some(200)))
+        ctrl_set_audio(mut rig.ctl, .Some(move playing))
+        ct_assert_knobs(rig.w, CT_HELIUM, "max", "100")
+        assert !ctrl_wants_tick(rig.ctl)
+        ctrl_set_audio(mut rig.ctl, .Some(Set.new()))
+        ct_assert_knobs(rig.w, CT_HELIUM, CT_CAP, "25")
+    }
+}
+
+test "ctrl audio exempt in power saver too" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_rig_on(mut rig, "power-saver")
+        let playing: Set<AudioClient> = Set.new()
+        playing.insert(audio_client_from_pid(.Some(200)))
+        ctrl_set_audio(mut rig.ctl, .Some(move playing))
+        ct_assert_knobs(rig.w, CT_HELIUM, "max", "100")
+    }
+}
+
+test "ctrl audio child exempts every unit of app" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_world_unit(mut rig.w, CT_HELIUM_KIDS, [210], 200, 100, "max")?
+        ct_rig_on(mut rig, "balanced")
+        let playing: Set<AudioClient> = Set.new()
+        playing.insert(audio_client_from_pid(.Some(210)))
+        ctrl_set_audio(mut rig.ctl, .Some(move playing))
+        ct_assert_knobs(rig.w, CT_HELIUM, "max", "100")
+        ct_assert_knobs(rig.w, CT_HELIUM_KIDS, "max", "100")
+    }
+}
+
+test "ctrl audio of another app changes nothing" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_rig_on(mut rig, "balanced")
+        let playing: Set<AudioClient> = Set.new()
+        playing.insert(audio_client_from_pid(.Some(900)))
+        playing.insert(audio_client_from_pid(.Some(424242)))
+        playing.insert(audio_client_from_pid(.None))
+        ctrl_set_audio(mut rig.ctl, .Some(move playing))
+        ct_assert_knobs(rig.w, CT_HELIUM, CT_CAP, "25")
+    }
+}
+
+test "ctrl audio flatpak by instance" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_world_unit(mut rig.w, CT_DISCORD, [300], 1, 100, "max")?
+        let _ = ct_world_window(mut rig.w, 300, "4")
+        ct_rig_on(mut rig, "balanced")
+        ct_assert_knobs(rig.w, CT_DISCORD, CT_CAP, "25")
+        ct_write_file("${rig.w.runtime}/.flatpak/777/pid", "300")?
+        let playing: Set<AudioClient> = Set.new()
+        playing.insert(audio_client_new(.None, .Some("777"), .Some("com.discordapp.Discord")))
+        ctrl_set_audio(mut rig.ctl, .Some(move playing))
+        ct_assert_knobs(rig.w, CT_DISCORD, "max", "100")
+        ct_assert_knobs(rig.w, CT_HELIUM, CT_CAP, "25")
+    }
+}
+
+test "ctrl audio flatpak by name" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_world_unit(mut rig.w, CT_DISCORD, [300], 1, 100, "max")?
+        let _ = ct_world_window(mut rig.w, 300, "4")
+        ct_rig_on(mut rig, "balanced")
+        let playing: Set<AudioClient> = Set.new()
+        playing.insert(audio_client_new(.None, .None, .Some("com.discordapp.Discord")))
+        ctrl_set_audio(mut rig.ctl, .Some(move playing))
+        ct_assert_knobs(rig.w, CT_DISCORD, "max", "100")
+        ct_assert_knobs(rig.w, CT_HELIUM, CT_CAP, "25")
+    }
+}
+
+// --- SustainedLoad tests ---
+
+test "ctrl load pegged thread lifted within three seconds" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_rig_on(mut rig, "balanced")
+        ct_rig_run(mut rig, CT_HELIUM, 1.0, 1)?
+        ct_assert_knobs(rig.w, CT_HELIUM, CT_CAP, "25")
+        ct_rig_run(mut rig, CT_HELIUM, 1.0, 1)?
+        ct_assert_knobs(rig.w, CT_HELIUM, "max", "25")
+        ct_assert_knobs(rig.w, CT_TERM, "max", "200")
+    }
+}
+
+test "ctrl load parallel compile" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_rig_on(mut rig, "balanced")
+        ct_rig_run(mut rig, CT_HELIUM, 4.0, 2)?
+        ct_assert_knobs(rig.w, CT_HELIUM, "max", "25")
+    }
+}
+
+test "ctrl load chatter and short bursts stay capped" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_rig_on(mut rig, "balanced")
+        let levels: [f64; 4] = [0.05, 0.2, 0.5, 0.8]
+        for cores in levels {
+            ct_rig_run(mut rig, CT_HELIUM, cores, 20)?
+            ct_assert_knobs(rig.w, CT_HELIUM, CT_CAP, "25")
+        }
+        for _ in 0..10 {
+            ct_rig_run(mut rig, CT_HELIUM, 2.0, 1)?
+            ct_rig_run(mut rig, CT_HELIUM, 0.1, 1)?
+            ct_assert_knobs(rig.w, CT_HELIUM, CT_CAP, "25")
+        }
+    }
+}
+
+test "ctrl load cooldown" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_rig_on(mut rig, "balanced")
+        ct_rig_run(mut rig, CT_HELIUM, 2.0, 3)?
+        ct_rig_run(mut rig, CT_HELIUM, 0.05, 2)?
+        ct_assert_knobs(rig.w, CT_HELIUM, "max", "25")
+        ct_rig_run(mut rig, CT_HELIUM, 0.05, 1)?
+        ct_assert_knobs(rig.w, CT_HELIUM, CT_CAP, "25")
+    }
+}
+
+test "ctrl load gap in build does not end it" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_rig_on(mut rig, "balanced")
+        ct_rig_run(mut rig, CT_HELIUM, 4.0, 3)?
+        for _ in 0..5 {
+            ct_rig_run(mut rig, CT_HELIUM, 0.0, 2)?
+            ct_rig_run(mut rig, CT_HELIUM, 1.0, 1)?
+        }
+        ct_assert_knobs(rig.w, CT_HELIUM, "max", "25")
+    }
+}
+
+test "ctrl load no flapping for any constant demand" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let ratio = 383.0 / 1024.0
+        let rig = ct_rig_new("/t")?
+        let percent: u64 = 5
+        while percent < 200 {
+            let demand = percent.to_f64() / 100.0
+            let _ = ctrl_set_profile(mut rig.ctl, .Some("performance"))
+            ct_rig_on(mut rig, "balanced")
+            let flips: u64 = 0
+            let last: bool = false
+            for _ in 0..60 {
+                let lifted = match rig.ctl.classes.get_view(CT_HELIUM) {
+                    .Some(c) => c == TOPO_PROMOTED
+                    .None => false
+                }
+                if lifted != last {
+                    flips += 1
+                }
+                last = lifted
+                let burn_cores = if lifted {
+                    demand * ratio
+                } else if demand < 4.0 {
+                    demand
+                } else {
+                    4.0
+                }
+                ct_rig_run(mut rig, CT_HELIUM, burn_cores, 1)?
+            }
+            assert flips <= 1
+            percent += 5
+        }
+    }
+}
+
+test "ctrl load power saver never lifts" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_rig_on(mut rig, "power-saver")
+        ct_rig_run(mut rig, CT_HELIUM, 4.0, 10)?
+        ct_assert_knobs(rig.w, CT_HELIUM, CT_CAP, "25")
+    }
+}
+
+test "ctrl load becoming visible forgets load" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_rig_on(mut rig, "balanced")
+        ct_rig_run(mut rig, CT_HELIUM, 1.0, 3)?
+        rig.w.monitors = [ct_monitor("2", "", false)]
+        ct_rig_look(mut rig, true)
+        ct_assert_knobs(rig.w, CT_HELIUM, "max", "200")
+        rig.w.monitors = [ct_monitor("1", "", false)]
+        ct_rig_look(mut rig, true)
+        ct_assert_knobs(rig.w, CT_HELIUM, CT_CAP, "25")
+    }
+}
+
+test "ctrl load usage before hiding does not count" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        rig.w.monitors = [ct_monitor("2", "", false)]
+        ct_rig_on(mut rig, "balanced")
+        ct_world_burn(mut rig.w, CT_HELIUM, 10.0, 100.0)?
+        rig.w.monitors = [ct_monitor("1", "", false)]
+        ct_rig_look(mut rig, true)
+        ct_rig_run(mut rig, CT_HELIUM, 0.1, 3)?
+        ct_assert_knobs(rig.w, CT_HELIUM, CT_CAP, "25")
+    }
+}
+
+test "ctrl load one long sample is not enough" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_rig_on(mut rig, "balanced")
+        ct_world_burn(mut rig.w, CT_HELIUM, 1.0, 60.0)?
+        ct_rig_advance_s(60)
+        ctrl_tick(mut rig.ctl)
+        ct_assert_knobs(rig.w, CT_HELIUM, CT_CAP, "25")
+    }
+}
+
+test "ctrl load units judged one by one" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_world_unit(mut rig.w, CT_SPOTIFY, [300], 1, 100, "max")?
+        let _ = ct_world_window(mut rig.w, 300, "4")
+        ct_rig_on(mut rig, "balanced")
+        ct_rig_run(mut rig, CT_HELIUM, 1.0, 3)?
+        ct_assert_knobs(rig.w, CT_HELIUM, "max", "25")
+        ct_assert_knobs(rig.w, CT_SPOTIFY, CT_CAP, "25")
+    }
+}
+
+test "ctrl load unreadable counter" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_rig_on(mut rig, "balanced")
+        std.sys.Fs.remove("${rig.w.app_root}/$CT_HELIUM/cpu.stat")?
+        ct_rig_advance_s(1)
+        ctrl_tick(mut rig.ctl)
+        ct_assert_knobs(rig.w, CT_HELIUM, CT_CAP, "25")
+    }
+}
+
+// --- Timer tests ---
+
+test "ctrl timer only runs with capped or lifted unit" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        assert !ctrl_wants_tick(rig.ctl)
+        ct_rig_on(mut rig, "balanced")
+        assert ctrl_wants_tick(rig.ctl)
+        ct_rig_run(mut rig, CT_HELIUM, 1.0, 3)?
+        assert ctrl_wants_tick(rig.ctl)
+        let ws_id = rig.w.clients[rig.term_idx].ws_id
+        let ws_name = rig.w.clients[rig.term_idx].ws_name.clone()
+        rig.w.clients[rig.web_idx].ws_id = ws_id
+        rig.w.clients[rig.web_idx].ws_name = move ws_name
+        ct_rig_look(mut rig, true)
+        assert !ctrl_wants_tick(rig.ctl)
+    }
+}
+
+test "ctrl timer quiet tick writes nothing" {
+    let spy = ct_spy_state_new("/t/cg$CT_PREFIX")
+    defer Shared.release_mutex(move spy)
+    provide { std.sys.MemFs(), CtSpyFs(spy.share()), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_rig_on(mut rig, "balanced")
+        spy.with_mutex { s => s.writes.clear() }
+        let saves_before: u64 = match rig.ctl.enforcer {
+            .Live(e) => enf_save_count(e)
+            .ReadOnly(_) => 999
+        }
+        ct_rig_run(mut rig, CT_HELIUM, 0.1, 10)?
+        let wc = spy.with_mutex { s => s.writes.len() }
+        let saves_after: u64 = match rig.ctl.enforcer {
+            .Live(e) => enf_save_count(e)
+            .ReadOnly(_) => 999
+        }
+        assert wc == 0
+        assert saves_after == saves_before
+    }
+}
+
+// --- Restore & Enforcer integration tests ---
+
+test "ctrl restore release puts back original values" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_world_unit(mut rig.w, CT_SPOTIFY, [300], 1, 42, "80.00")?
+        let _ = ct_world_window(mut rig.w, 300, "4")
+        ct_rig_on(mut rig, "balanced")
+        ct_assert_knobs(rig.w, CT_SPOTIFY, CT_CAP, "25")
+        ctrl_release(mut rig.ctl)
+        ct_assert_knobs(rig.w, CT_TERM, "max", "100")
+        ct_assert_knobs(rig.w, CT_HELIUM, "max", "100")
+        ct_assert_knobs(rig.w, CT_SPOTIFY, "80.00", "42")
+    }
+}
+
+test "ctrl restore recover after crash" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_world_unit(mut rig.w, CT_SPOTIFY, [300], 1, 42, "max")?
+        let _ = ct_world_window(mut rig.w, 300, "4")
+        ct_rig_on(mut rig, "balanced")
+        assert ct_crash_recover(rig.w)
+        ct_assert_knobs(rig.w, CT_TERM, "max", "100")
+        ct_assert_knobs(rig.w, CT_HELIUM, "max", "100")
+        ct_assert_knobs(rig.w, CT_SPOTIFY, "max", "42")
+        ct_assert_knobs(rig.w, "app-graphical.slice", "max", "100")
+        assert !std.sys.Fs.exists(rig.w.state)?
+    }
+}
+
+test "ctrl restore recover without usable state file" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        let payloads: [Option<str>; 6] = [
+            .None,
+            .Some(""),
+            .Some("{"),
+            .Some("[]"),
+            .Some("{\"touched\": 3}"),
+            .Some("{\"x\": 1}"),
+        ]
+        for payload in payloads {
+            ct_rig_on(mut rig, "power-saver")
+            let _ = try std.sys.Fs.remove(rig.w.state)
+            if payload is .Some(t) {
+                ct_write_file(rig.w.state, t)?
+            }
+            assert ct_crash_recover(rig.w)
+            ct_assert_knobs(rig.w, CT_TERM, "max", "100")
+            ct_assert_knobs(rig.w, CT_HELIUM, "max", "100")
+            ct_assert_knobs(rig.w, "app-graphical.slice", "max", "100")
+            let _ = ctrl_set_profile(mut rig.ctl, .Some("performance"))
+            match move rig.ctl.enforcer {
+                .Live(e) => {
+                    let live = move e
+                    enf_clear_saved_cache(mut live)
+                    rig.ctl.enforcer = .Live(move live)
+                }
+                .ReadOnly(ro) => rig.ctl.enforcer = .ReadOnly(move ro)
+            }
+        }
+    }
+}
+
+test "ctrl restore crash at every write" {
+    let spy = ct_spy_state_new("/t/cg$CT_PREFIX")
+    defer Shared.release_mutex(move spy)
+    provide { std.sys.MemFs(), CtSpyFs(spy.share()), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let w = ct_world_default("/t")?
+        ct_world_unit(mut w, CT_TERM, [100], 1, 100, "max")?
+        ct_world_unit(mut w, CT_HELIUM, [200], 1, 100, "max")?
+        let _ = ct_world_window(mut w, 100, "1")
+        let _ = ct_world_window(mut w, 200, "2")
+
+        let n: u64 = 0
+        loop {
+            spy.with_mutex { s =>
+                s.writes.clear()
+                s.crashed = false
+                s.mode = .CrashAfter(n)
+            }
+            let enf = enf_new(w.cg, w.state)
+            let ctl = ctrl_new(w.cg, proc_new(w.proc_root), move enf, topo_read(w.cpu_root), w.runtime)
+            ctrl_set_audio(mut ctl, .Some(Set.new()))
+            let _ = ctrl_set_profile(mut ctl, .Some("balanced"))
+            let snap = ct_world_snapshot(w)
+            ctrl_set_snapshot(mut ctl, move snap, true)
+
+            let died = spy.with_mutex { s => s.crashed }
+            spy.with_mutex { s =>
+                s.crashed = false
+                s.mode = .Normal
+            }
+
+            assert ct_crash_recover(w)
+            ct_assert_knobs(w, CT_TERM, "max", "100")
+            ct_assert_knobs(w, CT_HELIUM, "max", "100")
+            ct_assert_knobs(w, "app-graphical.slice", "max", "100")
+            if !died {
+                break
+            }
+            n += 1
+        }
+        assert n == 4 // slice, terminal, Helium twice
+    }
+}
+
+test "ctrl restore recover skips recreated unit" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_rig_on(mut rig, "balanced")
+        let text = std.sys.Fs.read_text(rig.w.state)?
+        let st = enf_state_decode(text)?
+        let .Some(orig_h) = st.touched.get_view(CT_HELIUM) else { assert false; return }
+        let bumped_ino = orig_h.ino + 1
+        let fake_touched: Map<str, TouchedUnit> = st.touched.clone()
+        fake_touched.insert(CT_HELIUM.clone(), TouchedUnit { uclamp_max: .Some("max"), weight: .Some("7"), ino: bumped_ino })
+        ct_write_file(rig.w.state, enf_state_encode(fake_touched, .None))?
+
+        ct_world_unit(mut rig.w, CT_HELIUM, [200], 1, 60, "max")?
+        let _ = ct_crash_recover(rig.w)
+        ct_assert_knobs(rig.w, CT_HELIUM, "max", "60")
+    }
+}
+
+test "ctrl restore refused write is reported and retried" {
+    let spy = ct_spy_state_new("/t/cg$CT_PREFIX")
+    defer Shared.release_mutex(move spy)
+    provide { std.sys.MemFs(), CtSpyFs(spy.share()), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_rig_on(mut rig, "balanced")
+
+        spy.with_mutex { s => s.mode = .FailUnit(CT_HELIUM) }
+        assert !ct_crash_recover(rig.w)
+
+        ct_rig_look(mut rig, true)
+        ctrl_release(mut rig.ctl)
+        spy.with_mutex { s => s.mode = .Normal }
+
+        match rig.ctl.enforcer {
+            .Live(e) => assert e.touched.contains(CT_HELIUM)
+            .ReadOnly(_) => assert false
+        }
+        ctrl_release(mut rig.ctl)
+        ct_assert_knobs(rig.w, CT_HELIUM, "max", "100")
+    }
+}
+
+test "ctrl restore unit gone before originals read" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        let desired: Map<str, DesiredKnobs> = Map.new()
+        desired.insert("app-gone-1.scope", enf_knobs_both(CT_CAP, "25"))
+        enf_sink_apply(mut rig.ctl.enforcer, desired, .None)
+        match rig.ctl.enforcer {
+            .Live(e) => assert e.touched.len() == 0
+            .ReadOnly(_) => assert false
+        }
+        assert ct_crash_recover(rig.w)
+    }
+}
+
+test "ctrl restore visible first" {
+    let spy = ct_spy_state_new("/t/cg$CT_PREFIX")
+    defer Shared.release_mutex(move spy)
+    provide { std.sys.MemFs(), CtSpyFs(spy.share()), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_rig_on(mut rig, "balanced")
+        rig.w.monitors = [ct_monitor("2", "", false)]
+        spy.with_mutex { s =>
+            s.writes.clear()
+            s.mode = .Noop
+        }
+        ct_rig_look(mut rig, true)
+        spy.with_mutex { s => s.mode = .Normal }
+
+        let writes: Vec<CtSpyWrite> = spy.with_mutex { s => s.writes.clone() }
+        assert writes.len() >= 3
+        assert writes[0].rel == "app-graphical.slice" // restore slice first
+
+        let uncap_helium: Option<u64> = .None
+        let cap_term: Option<u64> = .None
+        for i in 0..writes.len() {
+            if uncap_helium.is_none()
+                && writes[i].rel == CT_HELIUM
+                && writes[i].knob == ENF_KNOB_UCLAMP_MAX
+                && writes[i].value == "max"
+            {
+                uncap_helium = .Some(i)
+            }
+            if cap_term.is_none()
+                && writes[i].rel == CT_TERM
+                && writes[i].knob == ENF_KNOB_UCLAMP_MAX
+                && writes[i].value == CT_CAP
+            {
+                cap_term = .Some(i)
+            }
+        }
+        let .Some(uh) = uncap_helium else { assert false; return }
+        let .Some(ct) = cap_term else { assert false; return }
+        assert uh < ct
+    }
+}
+
+test "ctrl restore weight rewritten by systemd is corrected" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_rig_on(mut rig, "balanced")
+        cg_write(rig.w.cg, CT_HELIUM, ENF_KNOB_WEIGHT, "100")?
+        ct_rig_look(mut rig, true)
+        ct_assert_knobs(rig.w, CT_HELIUM, CT_CAP, "25")
+    }
+}
+
+test "ctrl state json matches expected schema and mode" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let tmp = std.r#test.TempDir.with_prefix("af-schema")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let rig = ct_rig_new(tmp.path())?
+        ctrl_set_backend(mut rig.ctl, .Some("hyprland"))
+        ct_rig_on(mut rig, "balanced")
+
+        let st = std.sys.Fs.stat(rig.w.state)?
+        assert (st.mode.to_u32() & 511u32) == 384u32
+
+        let text = std.sys.Fs.read_text(rig.w.state)?
+        let state = enf_state_decode(text)?
+        assert state.profile == "balanced"
+        assert state.backend == .Some("hyprland")
+        assert state.cap == .Some(CT_CAP)
+        assert state.unmanaged == 0
+        assert state.classes.get_view(CT_TERM) == .Some("visible")
+        assert state.classes.get_view(CT_HELIUM) == .Some("capped")
+
+        let .Some(sl) = state.touched.get_view("app-graphical.slice") else { assert false; return }
+        assert sl.uclamp_max == .None
+        assert sl.weight == .Some("100")
+        let .Some(he) = state.touched.get_view(CT_HELIUM) else { assert false; return }
+        assert he.uclamp_max == .Some("max")
+        assert he.weight == .Some("100")
+    }
+}
+
+test "ctrl read only enforcer captures plan without writing" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let w = ct_world_default("/t")?
+        ct_world_unit(mut w, CT_TERM, [100], 1, 100, "max")?
+        ct_world_unit(mut w, CT_HELIUM, [200], 1, 100, "max")?
+        let _ = ct_world_window(mut w, 100, "1")
+        let _ = ct_world_window(mut w, 200, "2")
+        let ctl = ctrl_new_readonly(w.cg, proc_new(w.proc_root), topo_read(w.cpu_root), w.runtime)
+        let _ = ctrl_set_profile(mut ctl, .Some("balanced"))
+        ctrl_set_audio(mut ctl, .Some(Set.new()))
+        ctrl_set_snapshot(mut ctl, move ct_world_snapshot(w), true)
+
+        match ctl.enforcer {
+            .ReadOnly(ro) => {
+                assert ro.desired.get_view(CT_HELIUM) == .Some(enf_knobs_both(CT_CAP, "25"))
+                assert ro.desired.get_view("app-graphical.slice") == .Some(enf_knobs_weight_only("200"))
+            }
+            .Live(_) => assert false
+        }
+        ct_assert_knobs(w, CT_HELIUM, "max", "100")
+        ct_assert_knobs(w, CT_TERM, "max", "100")
+    }
+}
+
+// --- Byte-for-byte `status` and `plan` formatting parity tests ---
+
+test "ctrl format status matches rust byte for byte" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let rig = ct_rig_new("/t")?
+        ct_world_process(rig.w, 500, 1, "$CT_SESSION/session.slice/wayland-wm@hyprland.desktop.service", .None)?
+        let _ = ct_world_window(mut rig.w, 500, "7")
+        ct_write_file("${rig.w.cpu_root}/cpufreq/policy9/scaling_governor", "performance\n")?
+        ctrl_set_backend(mut rig.ctl, .Some("hyprland"))
+        ct_rig_on(mut rig, "balanced")
+
+        let text = std.sys.Fs.read_text(rig.w.state)?
+        let state = enf_state_decode(text)?
+        let rendered = ctrl_format_status(state, rig.w.cg, rig.w.cpu_root)
+        let expected =
+            "profile balanced, backend hyprland, E-core cap 35.06 %\n"
+        expected.push("governor performance: energy-aware scheduling is off\n")
+        expected.push("capped    uclamp.max=35.06 weight=25  $CT_HELIUM\n")
+        expected.push("visible   uclamp.max=max weight=200  $CT_TERM\n")
+        expected.push("1 processes with windows are outside app.slice: left alone\n")
+        assert rendered == expected
+    }
+}
+
+test "ctrl format plan matches rust byte for byte" {
+    provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let w = ct_world_default("/t")?
+        ct_world_unit(mut w, CT_TERM, [100], 1, 100, "max")?
+        ct_world_unit(mut w, CT_HELIUM, [200], 1, 100, "max")?
+        ct_world_unit(mut w, CT_SPOTIFY, [300], 1, 100, "max")?
+        let _ = ct_world_window(mut w, 100, "1")
+        let _ = ct_world_window(mut w, 200, "2")
+        let _ = ct_world_window(mut w, 300, "3")
+        let ctl = ctrl_new_readonly(w.cg, proc_new(w.proc_root), topo_read(w.cpu_root), w.runtime)
+        let _ = ctrl_set_profile(mut ctl, .Some("balanced"))
+        let playing: Set<AudioClient> = Set.new()
+        playing.insert(audio_client_from_pid(.Some(300)))
+        ctrl_set_audio(mut ctl, .Some(move playing))
+        let snap = ct_world_snapshot(w)
+        ctrl_set_snapshot(mut ctl, move snap.clone(), true)
+
+        let rendered = ctrl_format_plan(ctl, "hyprland", snap)
+        let expected =
+            "backend hyprland: 3 processes with windows, 1 of them on screen\n"
+        expected.push("profile balanced, E-core cap 35.06 %, exit threshold 0.19 cores, timer on\n")
+        expected.push("slice     {'cpu.weight': '200'}  app-graphical.slice\n")
+        expected.push("visible   {'cpu.uclamp.max': 'max', 'cpu.weight': '200'}  $CT_TERM\n")
+        expected.push("capped    {'cpu.uclamp.max': '35.06', 'cpu.weight': '25'}  $CT_HELIUM\n")
+        expected.push("audio     left alone  $CT_SPOTIFY\n")
+        assert rendered == expected
+    }
+}

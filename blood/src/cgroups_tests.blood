@@ -1,0 +1,205 @@
+// Unit tests for cgroups.blood.
+
+priv const CG_TEST_SESSION: str = "/user.slice/user-1001.slice/user@1001.service"
+priv const CG_TEST_PREFIX: str = "/user.slice/user-1001.slice/user@1001.service/app.slice"
+priv const CG_TEST_TERM: str = "app-graphical.slice/app-Hyprland-com.mitchellh.ghostty-1a2b.scope"
+priv const CG_TEST_HELIUM: str = "app-org.chromium.Chromium-7059.scope"
+priv const CG_TEST_HELIUM_KIDS: str = "app-launcher-gio-1797980601266569484.service"
+priv const CG_TEST_SPOTIFY: str = "app-launcher-gio-1797980892399466527.service"
+priv const CG_TEST_DISCORD: str = "app-flatpak-com.discordapp.Discord-4242.scope"
+
+test "cg unit guard apps" {
+    let names: [str; 7] = [
+        CG_TEST_TERM,
+        CG_TEST_HELIUM,
+        CG_TEST_HELIUM_KIDS,
+        CG_TEST_SPOTIFY,
+        CG_TEST_DISCORD,
+        "app-com.mitchellh.ghostty.service",
+        r"app-dbus\x2d:1.2\x2dorg.gnome.Nautilus.slice/dbus-:1.2-org.gnome.Nautilus@0.service",
+    ]
+    for name in names {
+        assert cg_app_unit(name) == .Some(name.clone())
+    }
+}
+
+test "cg unit guard never" {
+    let names: [str; 19] = [
+        "podsd.service",
+        "speakerguardd-v2-session.service",
+        "dconf.service",
+        "omarchy-fcitx5.service",
+        "xdg-desktop-portal-gtk.service",
+        r"app-graphical.slice/app-Hyprland-omarchy\x2dhyprland\x2dmonitor\x2dwatch-f03c67de.scope",
+        "app-graphical.slice/app-Hyprland-waybar-1234.scope",
+        "app-Hyprland-hyprlock-1.scope",
+        "app-hypridle@autostart.service",
+        "app-pipewire-1.scope",
+        "app-wireplumber-1.scope",
+        "app-aurora-settings-1.scope",
+        r"app-xdg\x2ddesktop\x2dportal\x2dhyprland-1.scope",
+        r"app-dbus\x2d:1.2\x2dx.slice/dbus-:1.2-org.freedesktop.impl.portal.desktop.folio@0.service",
+        r"app-dbus\x2d:1.29\x2dx.slice/dbus-:1.29-org.a11y.atspi.Registry@0.service",
+        "app-other.slice/app-x.scope",
+        "app-models.slice/app-x.scope",
+        "app-graphical.slice",
+        "",
+    ]
+    for name in names {
+        assert cg_app_unit(name) == .None
+    }
+}
+
+test "cg unit guard other desktops allowed" {
+    let allowed: [str; 12] = [
+        "app-sway-firefox-1234.scope",
+        "app-niri-foot-1234.scope",
+        "app-i3-gimp-12ab.scope",
+        r"app-gnome-org.gnome.Nautilus-1234.scope",
+        r"app-gnome-gnome\x2dterminal-1.scope",
+        "app-org.kde.dolphin@0123abcd.service",
+        r"app-app\x2dfoo.slice/app-foo@1.service",
+        "app-org.kde.konsole-1234.scope",
+        "app-KDE-steam-1.scope",
+        r"app-graphical.slice/app-sway-swayimg-1.scope",
+        r"app-xfce4\x2dterminal-1.scope",
+        "app-shellcheck-1.scope",
+    ]
+    for name in allowed {
+        assert cg_app_unit(name) == .Some(name.clone())
+    }
+}
+
+test "cg unit guard other desktops blocked" {
+    let blocked: [str; 40] = [
+        "kwin_wayland-1.scope",
+        "kwin_x11",
+        "plasmashell",
+        "org.kde.plasmashell",
+        "org.kde.kded6",
+        "kded5",
+        "org.kde.krunner",
+        "ksmserver",
+        "gnome-shell",
+        "mutter",
+        "org.gnome.Shell",
+        "gnome-session-binary",
+        "gsd-power",
+        "sway",
+        "swaybar",
+        "swayidle",
+        "swaync",
+        "swaylock",
+        "niri",
+        "xwayland-satellite",
+        "i3",
+        "i3bar",
+        "i3status-rs",
+        "waybar",
+        "mako",
+        "dunst",
+        "polybar",
+        "picom",
+        "bspwm",
+        "sxhkd",
+        "openbox",
+        "xfwm4",
+        "xfce4-panel",
+        "pipewire-pulse",
+        "wireplumber",
+        "xdg-desktop-portal-kde",
+        "omarchy-menu",
+        "aurora-focus",
+        "cinnamon",
+        "awesome",
+    ]
+    let desktops: [str; 7] = ["", "sway-", "niri-", "i3-", "KDE-", "gnome-", "Hyprland-"]
+    let tails: [str; 3] = ["-1234.scope", "@autostart.service", ".service"]
+    for name in blocked {
+        for desktop in desktops {
+            for tail in tails {
+                let raw = "$desktop$name"
+                let combined = raw.replace("-", r"\x2d")
+                let unit = "app-$combined$tail"
+                assert cg_app_unit(unit) == .None
+            }
+        }
+    }
+}
+
+test "cg outside app slice" {
+    let cg = cg_new("/nowhere", CG_TEST_PREFIX)
+    let paths: [str; 7] = [
+        "$CG_TEST_SESSION/session.slice/wayland-wm@hyprland.desktop.service",
+        "$CG_TEST_SESSION/session.slice/app-fake.scope",
+        CG_TEST_SESSION,
+        "/",
+        "",
+        "$CG_TEST_SESSION/app.slice",
+        "$CG_TEST_SESSION/app.slice-evil/app-x.scope",
+    ]
+    for path in paths {
+        assert cg_unit_of(cg, path) == .None
+    }
+}
+
+test "cg delegated subcgroup maps to its unit" {
+    let sub = "$CG_TEST_HELIUM/surfaces/1.scope"
+    assert cg_app_unit(sub) == .Some(CG_TEST_HELIUM)
+}
+
+test "cg unescape edge cases" {
+    assert cg_unescape_unit(r"app-foo\x2dbar.scope") == "app-foo-bar.scope"
+    assert cg_unescape_unit("plain.scope") == "plain.scope"
+    assert cg_unescape_unit(r"bad\xZZ\x2.scope") == r"bad\xZZ\x2.scope"
+    assert cg_unescape_unit(r"hex\x2D\x2f") == "hex-/"
+}
+
+test "cg parse usage_usec partial vs eof" {
+    assert cg_parse_usage_usec(b"usage_usec 12345", false) == .None
+    assert cg_parse_usage_usec(b"usage_usec 12345", true) == .Some(12345)
+    assert cg_parse_usage_usec(b"usage_usec 12345\nuser_usec 10\n", false) == .Some(12345)
+}
+
+test "cg for_user builds systemd app.slice paths" {
+    let cg = cg_for_user(1001)
+    assert cg.root == "/sys/fs/cgroup/user.slice/user-1001.slice/user@1001.service/app.slice"
+    assert cg.prefix == "/user.slice/user-1001.slice/user@1001.service/app.slice/"
+}
+
+test "cg read write units pids and usage in MemFs" {
+    provide { std.sys.MemFs() } {
+        let root = "/cg/app.slice"
+        std.sys.Fs.make_dir_all("$root/app-graphical.slice/app-Hyprland-foot-1.scope")?
+        std.sys.Fs.make_dir_all("$root/app-org.chromium.Chromium-7059.scope/sub")?
+        std.sys.Fs.make_dir_all("$root/podsd.service")?
+        std.sys.write_text("$root/cpu.uclamp.max", "max\n")?
+        std.sys.write_text("$root/app-org.chromium.Chromium-7059.scope/cpu.weight", "100\n")?
+        std.sys.write_text("$root/app-org.chromium.Chromium-7059.scope/cpu.stat", "usage_usec 42000\nuser_usec 10\n")?
+        std.sys.write_text("$root/app-org.chromium.Chromium-7059.scope/cgroup.procs", "200\n201\n")?
+        std.sys.write_text("$root/app-org.chromium.Chromium-7059.scope/sub/cgroup.procs", "202\n")?
+
+        let cg = cg_new(root, CG_TEST_PREFIX)
+        assert cg_has_uclamp_max(cg)
+        assert cg_exists(cg, CG_TEST_HELIUM)
+        assert cg_unit_exists(cg, CG_TEST_HELIUM)
+        assert cg_ident(cg, CG_TEST_HELIUM).is_some()
+        assert cg_read(cg, CG_TEST_HELIUM, "cpu.weight") == .Some("100")
+        assert cg_cpu_usage_us(cg, CG_TEST_HELIUM) == .Some(42000)
+        assert cg_usage_usec(cg, CG_TEST_HELIUM) == .Some(42000)
+
+        cg_write(cg, CG_TEST_HELIUM, "cpu.weight", "25")?
+        assert cg_read(cg, CG_TEST_HELIUM, "cpu.weight") == .Some("25")
+
+        let u_no_slices = cg_units(cg, false)
+        assert u_no_slices.len() == 2
+        let u_with_slices = cg_units(cg, true)
+        assert u_with_slices.len() == 3
+
+        let pids = cg_pids(cg, CG_TEST_HELIUM)
+        assert pids.len() == 3
+        assert pids.contains(200)
+        assert pids.contains(201)
+        assert pids.contains(202)
+    }
+}
