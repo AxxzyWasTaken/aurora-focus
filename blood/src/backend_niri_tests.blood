@@ -1,0 +1,205 @@
+// Unit and fake-socket tests for the Niri backend.
+
+priv fn niri_test_set_i32(xs: [i32]) -> Set<i32> {
+    let s: Set<i32> = Set.new()
+    for x in xs {
+        let _ = s.insert(x)
+    }
+    s
+}
+
+priv fn niri_test_set_str(xs: [str]) -> Set<str> {
+    let s: Set<str> = Set.new()
+    for x in xs {
+        let _ = s.insert(x.clone())
+    }
+    s
+}
+
+priv fn niri_test_initial() -> NiriBackend {
+    let b = niri_new_unconnected()
+    let ws_line = "{\"WorkspacesChanged\":{\"workspaces\":["
+        .concat("{\"id\":1,\"idx\":1,\"name\":null,\"output\":\"eDP-1\",\"is_urgent\":false,\"is_active\":true,\"is_focused\":true,\"active_window_id\":null},")
+        .concat("{\"id\":2,\"idx\":2,\"name\":null,\"output\":\"eDP-1\",\"is_urgent\":false,\"is_active\":false,\"is_focused\":false,\"active_window_id\":null},")
+        .concat("{\"id\":3,\"idx\":3,\"name\":null,\"output\":\"DP-1\",\"is_urgent\":false,\"is_active\":true,\"is_focused\":true,\"active_window_id\":null},")
+        .concat("{\"id\":4,\"idx\":4,\"name\":null,\"output\":null,\"is_urgent\":false,\"is_active\":true,\"is_focused\":true,\"active_window_id\":null}")
+        .concat("]}}\n")
+    // Half the state is no state
+    assert niri_feed(mut b, ws_line) == .Ok(.None)
+    assert niri_snapshot(b).is_ok()
+    assert match niri_snapshot(b) {
+        .Ok(.None) => true
+        _ => false
+    }
+
+    let win_line = "{\"WindowsChanged\":{\"windows\":["
+        .concat("{\"id\":10,\"title\":\"x\",\"app_id\":\"x\",\"pid\":100,\"workspace_id\":1,\"is_focused\":false,\"is_floating\":false,\"is_urgent\":false},")
+        .concat("{\"id\":20,\"title\":\"x\",\"app_id\":\"x\",\"pid\":200,\"workspace_id\":2,\"is_focused\":false,\"is_floating\":false,\"is_urgent\":false},")
+        .concat("{\"id\":30,\"title\":\"x\",\"app_id\":\"x\",\"pid\":300,\"workspace_id\":3,\"is_focused\":false,\"is_floating\":false,\"is_urgent\":false},")
+        .concat("{\"id\":40,\"title\":\"x\",\"app_id\":\"x\",\"pid\":400,\"workspace_id\":4,\"is_focused\":false,\"is_floating\":false,\"is_urgent\":false},")
+        .concat("{\"id\":50,\"title\":\"x\",\"app_id\":\"x\",\"pid\":null,\"workspace_id\":1,\"is_focused\":false,\"is_floating\":false,\"is_urgent\":false},")
+        .concat("{\"id\":60,\"title\":\"x\",\"app_id\":\"x\",\"pid\":600,\"workspace_id\":null,\"is_focused\":false,\"is_floating\":false,\"is_urgent\":false}")
+        .concat("]}}\n")
+    assert niri_feed(mut b, win_line) == .Ok(.Rescan)
+    b
+}
+
+priv fn niri_test_unwrap_snap(b: NiriBackend) -> Snapshot {
+    match niri_snapshot(b) {
+        .Ok(.Some(s)) => s
+        _ => {
+            assert false
+            Snapshot { window_pids: Set.new(), visible_pids: Set.new(), visible_ids: Set.new() }
+        }
+    }
+}
+
+test "niri: initial state and incremental events" {
+    let b = niri_test_initial()
+    let snap = niri_test_unwrap_snap(b)
+    assert snap.window_pids == niri_test_set_i32([100, 200, 300, 400, 600])
+    assert snap.visible_pids == niri_test_set_i32([100, 300])
+    assert snap.visible_ids == niri_test_set_str(["10", "30"])
+
+    // Workspace switch is per-output (split across two feeds)
+    assert niri_feed(mut b, "{\"WorkspaceActivated\":{\"id\":2,\"focused\":true}}") == .Ok(.None)
+    assert niri_feed(mut b, "\n") == .Ok(.Refresh)
+    assert niri_test_unwrap_snap(b).visible_pids == niri_test_set_i32([200, 300])
+
+    // Move window 10 to workspace 2 -> refresh (same pid)
+    assert niri_feed(
+        mut b,
+        "{\"WindowOpenedOrChanged\":{\"window\":{\"id\":10,\"title\":\"x\",\"app_id\":\"x\",\"pid\":100,\"workspace_id\":2}}}\n",
+    ) == .Ok(.Refresh)
+    assert niri_test_unwrap_snap(b).visible_pids == niri_test_set_i32([100, 200, 300])
+
+    // Open and close window -> rescan
+    assert niri_feed(
+        mut b,
+        "{\"WindowOpenedOrChanged\":{\"window\":{\"id\":70,\"title\":\"x\",\"app_id\":\"x\",\"pid\":700,\"workspace_id\":2}}}\n",
+    ) == .Ok(.Rescan)
+    assert niri_test_unwrap_snap(b).visible_pids.contains(700)
+
+    assert niri_feed(mut b, "{\"WindowClosed\":{\"id\":70}}\n") == .Ok(.Rescan)
+    assert !niri_test_unwrap_snap(b).window_pids.contains(700)
+
+    // Noise events
+    assert niri_feed(
+        mut b,
+        "{\"WindowOpenedOrChanged\":{\"window\":{\"id\":10,\"title\":\"new title\",\"app_id\":\"x\",\"pid\":100,\"workspace_id\":2}}}\n",
+    ) == .Ok(.None)
+    assert niri_feed(mut b, "{\"WindowFocusChanged\":{\"id\":10}}\n") == .Ok(.None)
+    assert niri_feed(mut b, "{\"SomethingFromTheFuture\":{\"x\":[1]}}\n") == .Ok(.None)
+
+    // Malformed JSON
+    assert niri_feed(mut b, "nonsense\n").is_err()
+}
+
+test "niri: fake socket preserves initial events and handles split reads" {
+    provide { std.sys.Host, AfSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "afnr")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let runtime = tmp.path()
+        let sock_path = std.path.join(runtime, "niri.wayland-1.77.sock")
+        let lraw = std.os.into_raw(std.sys.Unix.listen(sock_path, 8)?)
+        let req_ok = std.sync.Atomic.new(false)
+        let step_ch = std.sync.Channel.new<u64>(8)
+        defer std.sync.Channel.release(move step_ch)
+        let step_sink = step_ch.sink()
+
+        scope {
+            let srv = fork {
+                let listener = std.os.from_raw(lraw)
+                defer std.sys.Net.close_quiet(move listener)
+                if (try std.sys.Net.accept(listener)) is .Ok(conn) {
+                    let req = std.bytes.Bytes.with_capacity(64)
+                    if (try std.sys.Net.recv_upto(conn, mut req, 64)) is .Ok(_) {
+                        if req.view_of().eq(b"\"EventStream\"\n") {
+                            req_ok.store(true, .SeqCst)
+                        }
+                        // Send Ok reply AND initial state in a single write (matching FakeNiri!)
+                        let initial = "{\"Ok\":\"Handled\"}\n"
+                            .concat("{\"WorkspacesChanged\":{\"workspaces\":[{\"id\":1,\"output\":\"eDP-1\",\"is_active\":true},{\"id\":2,\"output\":\"eDP-1\",\"is_active\":false}]}}\n")
+                            .concat("{\"WindowsChanged\":{\"windows\":[{\"id\":10,\"pid\":100,\"workspace_id\":1},{\"id\":20,\"pid\":200,\"workspace_id\":2}]}}\n")
+                            .concat("{\"KeyboardLayoutsChanged\":{\"keyboard_layouts\":{\"names\":[]}}}\n")
+                        let _ = try std.sys.Net.send(conn, initial)
+
+                        // Wait for client to consume initial state, then send WorkspaceActivated in 7-byte chunks
+                        if (try step_ch.recv()).is_ok() {
+                            let ev = "{\"WorkspaceActivated\":{\"id\":2,\"focused\":true}}\n"
+                            let ev_bytes = std.bytes.of_str(ev)
+                            let pos: u64 = 0
+                            while pos < ev_bytes.len() {
+                                let end = if pos + 7 < ev_bytes.len() { pos + 7 } else { ev_bytes.len() }
+                                let _ = try std.sys.Net.send(conn, ev_bytes.view_of()[pos..end])
+                                pos = end
+                                if pos < ev_bytes.len() {
+                                    if (try step_ch.recv()).is_err() {
+                                        break
+                                    }
+                                }
+                            }
+                        }
+
+                        // Wait for client to observe Refresh, then send garbage -> Lost
+                        if (try step_ch.recv()).is_ok() {
+                            let _ = try std.sys.Net.send(conn, b"not json at all\n")
+                            let _ = try step_ch.recv()
+                        }
+                    }
+                    std.sys.Net.close_quiet(move conn)
+                }
+            }
+
+            let conn_res = niri_connect_with_socket(runtime, .None)
+            let backend = match move conn_res {
+                .Ok(.Some(b)) => b
+                _ => {
+                    std.sync.Sink.release(move step_sink)
+                    srv.join_ok()
+                    assert false
+                    return
+                }
+            }
+            assert niri_name(backend) == "niri"
+            let fd: i32 = match niri_raw_fd(backend) {
+                .Some(f) => f
+                .None => {
+                    assert false
+                    -1
+                }
+            }
+            assert req_ok.load(.SeqCst)
+
+            // Initial WorkspacesChanged + WindowsChanged were left unread in kernel buffer
+            assert AfSys.fd_poll_read(fd, 2000) > 0
+            assert niri_on_readable(mut backend) == .Rescan
+            assert niri_test_unwrap_snap(backend).visible_pids == niri_test_set_i32([100])
+
+            // Consume 7-byte split chunks deterministically until Refresh
+            let saw_refresh: bool = false
+            for step in 0u64..16u64 {
+                assert step_sink.send(step).is_ok()
+                assert AfSys.fd_poll_read(fd, 2000) > 0
+                let ch = niri_on_readable(mut backend)
+                if ch == .Refresh {
+                    saw_refresh = true
+                    break
+                }
+                assert ch == .None
+            }
+            assert saw_refresh
+            assert niri_test_unwrap_snap(backend).visible_pids == niri_test_set_i32([200])
+
+            // Trigger garbage -> Lost + closed
+            assert step_sink.send(99u64).is_ok()
+            assert AfSys.fd_poll_read(fd, 2000) > 0
+            assert niri_on_readable(mut backend) == .Lost
+            assert niri_raw_fd(backend).is_none()
+
+            std.sync.Sink.release(move step_sink)
+            srv.join_ok()
+        }
+    }
+}

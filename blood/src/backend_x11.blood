@@ -1,0 +1,1113 @@
+// Pure-Blood X11 EWMH backend over the X11 wire protocol (no libX11).
+//
+// Uses two connections: one dedicated to event listening, the other to
+// request/reply queries, so replies and events never need to be demultiplexed.
+
+priv const X11_CONNECT_TIMEOUT_MS: i64 = 1000
+priv const X11_READ_CHUNK_SIZE: u64 = 8192
+priv const X11_MAX_PACKET: u64 = 67_108_864
+
+/// EWMH sentinel meaning a window is pinned on all virtual desktops.
+pub const X11_ALL_DESKTOPS: u32 = 4_294_967_295
+
+pub const X11_ATOM_CLIENT_LIST: u64 = 0
+pub const X11_ATOM_CURRENT_DESKTOP: u64 = 1
+pub const X11_ATOM_SUPPORTING_WM_CHECK: u64 = 2
+pub const X11_ATOM_WM_NAME: u64 = 3
+pub const X11_ATOM_WM_DESKTOP: u64 = 4
+pub const X11_ATOM_WM_STATE: u64 = 5
+pub const X11_ATOM_WM_STATE_HIDDEN: u64 = 6
+
+pub const X11_CHANGE_ATTRIBUTES: u8 = 2
+pub const X11_GET_ATTRIBUTES: u8 = 3
+pub const X11_INTERN_ATOM: u8 = 16
+pub const X11_GET_PROPERTY: u8 = 20
+pub const X11_GET_INPUT_FOCUS: u8 = 43
+pub const X11_QUERY_EXTENSION: u8 = 98
+
+pub const X11_XRES_QUERY_VERSION: u8 = 0
+pub const X11_XRES_QUERY_CLIENT_IDS: u8 = 4
+pub const X11_XRES_LOCAL_PID: u32 = 2
+
+pub const X11_CW_EVENT_MASK: u32 = 2048
+pub const X11_STRUCTURE_NOTIFY: u32 = 131_072
+pub const X11_SUBSTRUCTURE_NOTIFY: u32 = 524_288
+pub const X11_PROPERTY_CHANGE: u32 = 4_194_304
+
+pub const X11_ERROR: u8 = 0
+pub const X11_REPLY: u8 = 1
+pub const X11_UNMAP: u8 = 18
+pub const X11_MAP: u8 = 19
+pub const X11_PROPERTY: u8 = 28
+pub const X11_GENERIC: u8 = 35
+
+pub const X11_VIEWABLE: u8 = 2
+
+/// Interned EWMH atom names, indexed by `X11_ATOM_*` constants.
+pub fn x11_atom_names() -> Vec<str> {
+    [
+        "_NET_CLIENT_LIST",
+        "_NET_CURRENT_DESKTOP",
+        "_NET_SUPPORTING_WM_CHECK",
+        "_NET_WM_NAME",
+        "_NET_WM_DESKTOP",
+        "_NET_WM_STATE",
+        "_NET_WM_STATE_HIDDEN",
+    ]
+}
+
+priv fn x11_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Return true if a window manager keeps hidden-desktop windows mapped.
+pub fn x11_keeps_mapped_wm(name: str) -> bool {
+    let lower = x11_ascii_lower(name)
+    let wms: Vec<str> = [
+        "gnome shell",
+        "mutter",
+        "muffin",
+        "cinnamon",
+        "kwin",
+        "marco",
+        "metacity",
+        "compiz",
+    ]
+    for wm in wms {
+        if lower.contains(wm) {
+            return true
+        }
+    }
+    false
+}
+
+// --- Wire protocol helpers ---------------------------------------------------
+
+priv fn x11_pad_len(len: u64) -> u64 {
+    (4 - (len % 4)) % 4
+}
+
+/// Pad `data` to a 4-byte X11 boundary with zero bytes.
+pub fn x11_pad(data: [u8]) -> Vec<u8> {
+    let pad = x11_pad_len(data.len())
+    let out = std.bytes.Bytes.with_capacity(data.len() + pad)
+    out.push_bytes(data)
+    for _ in 0..pad {
+        out.push_byte(0)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Build an X11 request packet (`body.len()` must be a multiple of 4).
+pub fn x11_request(opcode: u8, minor: u8, body: [u8]) -> Vec<u8> {
+    let words: u16 = (1 + body.len() / 4).to_u16()
+    let out = std.bytes.Bytes.with_capacity(4 + body.len())
+    out.push_byte(opcode)
+    out.push_byte(minor)
+    out.push_u16_le(words)
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Build a `GetProperty` request for `(window, atom)`.
+pub fn x11_get_property(window: u32, atom: u32) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(20)
+    body.push_u32_le(window)
+    body.push_u32_le(atom)
+    body.push_u32_le(0)
+    body.push_u32_le(0)
+    body.push_u32_le(0xFFFF)
+    x11_request(X11_GET_PROPERTY, 0, body.view_of())
+}
+
+/// Build a `ChangeWindowAttributes` request setting `CWEventMask`.
+pub fn x11_select_events(window: u32, mask: u32) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(12)
+    body.push_u32_le(window)
+    body.push_u32_le(X11_CW_EVENT_MASK)
+    body.push_u32_le(mask)
+    x11_request(X11_CHANGE_ATTRIBUTES, 0, body.view_of())
+}
+
+/// Build a request taking a length-prefixed padded ASCII name (`InternAtom`, `QueryExtension`).
+pub fn x11_named(opcode: u8, minor: u8, name: str) -> Vec<u8> {
+    let pad = x11_pad_len(name.len())
+    let body = std.bytes.Bytes.with_capacity(4 + name.len() + pad)
+    body.push_u16_le(name.len().to_u16())
+    body.push_u16_le(0)
+    body.push_str(name)
+    for _ in 0..pad {
+        body.push_byte(0)
+    }
+    x11_request(opcode, minor, body.view_of())
+}
+
+/// Extract raw property payload bytes from a `GetProperty` reply.
+pub fn x11_property_bytes(reply: [u8]) -> [u8] {
+    if reply.len() < 32 {
+        return reply[0..0]
+    }
+    let fmt: u64 = reply[1].to_u64()
+    let count: u64 = std.bytes.load_u32_le(reply, 16).to_u64()
+    let size: u64 = count * (fmt / 8)
+    let raw_end: u64 = 32 + size
+    let end: u64 = if raw_end < reply.len() { raw_end } else { reply.len() }
+    reply[32..end]
+}
+
+/// Extract a format-32 property as a `Vec<u32>`; empty when missing or wrong format.
+pub fn x11_property_words(reply: [u8]) -> Vec<u32> {
+    if reply.len() < 32 || reply[1] != 32 {
+        return []
+    }
+    let data = x11_property_bytes(reply)
+    let count = data.len() / 4
+    let out: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(std.bytes.load_u32_le(data, i * 4))
+    }
+    out
+}
+
+priv fn x11_all_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Parse the display number from a local `$DISPLAY` value (`:0`, `:10.1`, `unix:3`).
+pub fn x11_display_number(name: Option<str>) -> Option<str> {
+    let .Some(s) = name else { return .None }
+    let rest: str = match (try std.text.strip_prefix(s, "unix:")) {
+        .Ok(r) => r
+        .Err(_) => match (try std.text.strip_prefix(s, ":")) {
+            .Ok(r) => r
+            .Err(_) => return .None
+        }
+    }
+    match (try std.text.split_once(rest, ".")) {
+        .Ok(p) => {
+            if x11_all_ascii_digits(p.before) && x11_all_ascii_digits(p.after) {
+                .Some(p.before)
+            } else {
+                .None
+            }
+        }
+        .Err(_) => {
+            if x11_all_ascii_digits(rest) {
+                .Some(move rest)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn x11_read_xauth_field(data: [u8], mut pos: u64) -> Option<(u64, u64)> {
+    if pos + 2 > data.len() {
+        return .None
+    }
+    let size: u64 = std.bytes.load_u16_be(data, pos).to_u64()
+    pos += 2
+    if pos + size > data.len() {
+        return .None
+    }
+    let start = pos
+    pos += size
+    .Some((start, start + size))
+}
+
+priv fn x11_slice_to_vec(data: [u8], start: u64, end: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(end - start)
+    b.push_bytes(data[start..end])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Pick `(auth_name, cookie)` for `number` and `host` out of `.Xauthority` bytes.
+pub fn x11_find_cookie(data: [u8], number: str, host: str) -> (Vec<u8>, Vec<u8>) {
+    let best_rank: u8 = 0
+    let best_name_start: u64 = 0
+    let best_name_end: u64 = 0
+    let best_cookie_start: u64 = 0
+    let best_cookie_end: u64 = 0
+    let pos: u64 = 0
+
+    while pos + 2 <= data.len() {
+        pos += 2 // address family
+        let .Some(addr_span) = x11_read_xauth_field(data, mut pos) else { break }
+        let .Some(num_span) = x11_read_xauth_field(data, mut pos) else { break }
+        let .Some(name_span) = x11_read_xauth_field(data, mut pos) else { break }
+        let .Some(cookie_span) = x11_read_xauth_field(data, mut pos) else { break }
+
+        let addr_bytes = data[addr_span.0..addr_span.1]
+        let num_bytes = data[num_span.0..num_span.1]
+        let name_bytes = data[name_span.0..name_span.1]
+
+        if name_bytes.eq(b"MIT-MAGIC-COOKIE-1")
+            && (num_bytes.len() == 0 || num_bytes.eq(number))
+        {
+            let rank: u8 = if addr_bytes.eq(host) { 2 } else { 1 }
+            if rank > best_rank {
+                best_rank = rank
+                best_name_start = name_span.0
+                best_name_end = name_span.1
+                best_cookie_start = cookie_span.0
+                best_cookie_end = cookie_span.1
+            }
+        }
+    }
+
+    (
+        x11_slice_to_vec(data, best_name_start, best_name_end),
+        x11_slice_to_vec(data, best_cookie_start, best_cookie_end),
+    )
+}
+
+priv fn x11_local_hostname() -> str needs { std.sys.Fs, std.sys.Env } {
+    let raw: Option<str> = try std.sys.Fs.read_text("/proc/sys/kernel/hostname")
+    match raw {
+        .Some(s) => s.trim()
+        .None => std.sys.Env.var_non_empty("HOSTNAME") ?? ""
+    }
+}
+
+priv fn x11_xauthority_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XAUTHORITY") is .Some(p) {
+        return .Some(move p)
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(h) {
+        return .Some(std.path.join(h, ".Xauthority"))
+    }
+    .None
+}
+
+priv fn x11_write_all_blocking(fd: i32, data: [u8]) -> Result<(), str> needs { AfSys } {
+    let sent: u64 = 0
+    while sent < data.len() {
+        let n = AfSys.fd_write(fd, data[sent..])
+        if n == 0 {
+            return .Err("write zero")
+        }
+        if n < 0 {
+            return .Err("errno ${-n}")
+        }
+        sent += n.to_u64()
+    }
+    .Ok(())
+}
+
+priv fn x11_write_all_nonblocking(fd: i32, data: [u8]) -> Result<(), str> needs { AfSys } {
+    let sent: u64 = 0
+    let eagain: i64 = -std.os.EAGAIN.to_i64()
+    let etimedout: i64 = -std.os.ETIMEDOUT.to_i64()
+    while sent < data.len() {
+        let n = AfSys.fd_write(fd, data[sent..])
+        if n > 0 {
+            sent += n.to_u64()
+        } else if n == 0 {
+            return .Err("failed to write to X11 event socket")
+        } else if n == eagain {
+            // Wait up to 1s for send-buffer space using SO_SNDTIMEO, then restore O_NONBLOCK.
+            let _ = AfSys.fd_set_timeout_ms(fd, X11_CONNECT_TIMEOUT_MS)
+            let nb_off = AfSys.fd_set_nonblock(fd, 0)
+            if nb_off < 0 {
+                return .Err("failed to wait for X11 event socket writability: errno ${-nb_off}")
+            }
+            let w = AfSys.fd_write(fd, data[sent..])
+            let _ = AfSys.fd_set_nonblock(fd, 1)
+            if w > 0 {
+                sent += w.to_u64()
+            } else if w == eagain || w == etimedout {
+                return .Err("timed out writing to X11 event socket")
+            } else if w == 0 {
+                return .Err("failed to write to X11 event socket")
+            } else {
+                return .Err("failed to write to X11 event socket: errno ${-w}")
+            }
+        } else {
+            return .Err("failed to write to X11 event socket: errno ${-n}")
+        }
+    }
+    .Ok(())
+}
+
+priv fn x11_recv_exact(fd: i32, mut dst: [u8]) -> Result<(), str> needs { AfSys } {
+    let got: u64 = 0
+    while got < dst.len() {
+        let n = AfSys.fd_read(fd, mut dst[got..])
+        if n == 0 {
+            return .Err("connection closed")
+        }
+        if n < 0 {
+            return .Err("errno ${-n}")
+        }
+        got += n.to_u64()
+    }
+    .Ok(())
+}
+
+priv fn x11_handshake(
+    fd: i32,
+    auth_name: [u8],
+    auth_cookie: [u8],
+) -> Result<(i32, u32), str> needs { AfSys } {
+    let name_pad = x11_pad_len(auth_name.len())
+    let cookie_pad = x11_pad_len(auth_cookie.len())
+    let setup = std.bytes.Bytes.with_capacity(
+        12 + auth_name.len() + name_pad + auth_cookie.len() + cookie_pad,
+    )
+    setup.push_byte('l')
+    setup.push_byte(0)
+    setup.push_u16_le(11)
+    setup.push_u16_le(0)
+    setup.push_u16_le(auth_name.len().to_u16())
+    setup.push_u16_le(auth_cookie.len().to_u16())
+    setup.push_u16_le(0)
+    setup.push_bytes(auth_name)
+    for _ in 0..name_pad {
+        setup.push_byte(0)
+    }
+    setup.push_bytes(auth_cookie)
+    for _ in 0..cookie_pad {
+        setup.push_byte(0)
+    }
+
+    if x11_write_all_blocking(fd, setup.view_of()) is .Err(e) {
+        let _ = AfSys.fd_close(fd)
+        return .Err("X11 setup write failed: $e")
+    }
+
+    let head: [u8; 8] = [0; 8]
+    if x11_recv_exact(fd, mut head) is .Err(e) {
+        let _ = AfSys.fd_close(fd)
+        return .Err("X11 setup read failed: $e")
+    }
+
+    let status = head[0]
+    let size_words: u64 = std.bytes.load_u16_le(head, 6).to_u64()
+    let info = std.bytes.Bytes.zeroed(size_words * 4)
+    if size_words > 0 {
+        let info_mut = info.slice_mut(0, size_words * 4)
+        if x11_recv_exact(fd, mut info_mut) is .Err(e) {
+            let _ = AfSys.fd_close(fd)
+            return .Err("X11 setup body read failed: $e")
+        }
+    }
+
+    if status != 1 {
+        let _ = AfSys.fd_close(fd)
+        return .Err("the X server refused the connection")
+    }
+    if info.len() < 32 {
+        let _ = AfSys.fd_close(fd)
+        return .Err("truncated X11 setup reply")
+    }
+    let vendor_len: u64 = std.bytes.load_u16_le(info.view_of(), 16).to_u64()
+    let formats: u64 = info.byte(21).to_u64()
+    let root_off: u64 = 32 + vendor_len + x11_pad_len(vendor_len) + 8 * formats
+    if info.len() < root_off + 4 {
+        let _ = AfSys.fd_close(fd)
+        return .Err("truncated X11 root window info")
+    }
+    let root = std.bytes.load_u32_le(info.view_of(), root_off)
+    .Ok((fd, root))
+}
+
+/// Open `$DISPLAY` over its local Unix socket (with Linux abstract-socket fallback)
+/// and complete the X11 handshake.
+pub fn x11_connect_display() -> Result<(i32, u32), str> needs { AfSys, std.sys.Fs, std.sys.Env } {
+    let .Some(name) = std.sys.Env.var_non_empty("DISPLAY") else {
+        return .Err("DISPLAY is not set")
+    }
+    let .Some(number) = x11_display_number(.Some(name.clone())) else {
+        return .Err("$name is not a local display")
+    }
+
+    let auth_name: Vec<u8> = []
+    let auth_cookie: Vec<u8> = []
+    if x11_xauthority_path() is .Some(xauth_path) {
+        if (try std.sys.Fs.read(xauth_path)) is .Ok(xauth_data) {
+            let host = x11_local_hostname()
+            let pair = x11_find_cookie(xauth_data.view_of(), number, host)
+            auth_name = move pair.0
+            auth_cookie = move pair.1
+        }
+    }
+
+    let sock_path = "/tmp/.X11-unix/X$number"
+    let fd = AfSys.unix_connect_path(sock_path, X11_CONNECT_TIMEOUT_MS)
+    let connected_fd = if fd >= 0 {
+        fd
+    } else {
+        AfSys.unix_connect_abstract(sock_path, X11_CONNECT_TIMEOUT_MS)
+    }
+    if connected_fd < 0 {
+        return .Err("cannot connect to X11 display $name: errno ${-connected_fd}")
+    }
+    x11_handshake(connected_fd, auth_name.view_of(), auth_cookie.view_of())
+}
+
+priv fn x11_connect_path(path: str) -> Result<(i32, u32), str> needs { AfSys } {
+    let fd = AfSys.unix_connect_path(path, X11_CONNECT_TIMEOUT_MS)
+    if fd < 0 {
+        return .Err("cannot connect to $path: errno ${-fd}")
+    }
+    let empty: [u8; 0] = []
+    x11_handshake(fd, empty, empty)
+}
+
+/// Blocking request/reply X11 connection. Reopens automatically when needed.
+pub struct X11Display {
+    priv fd: i32
+    priv socket_override: Option<str>
+    pub root: u32
+    pub xres: u8
+    pub xwayland: bool
+    pub atoms: [u32; 7]
+}
+
+/// Create a new closed `X11Display` targeting `$DISPLAY`.
+pub fn x11_display_new() -> X11Display {
+    X11Display {
+        fd: -1
+        socket_override: .None
+        root: 0
+        xres: 0
+        xwayland: false
+        atoms: [0, 0, 0, 0, 0, 0, 0]
+    }
+}
+
+/// Create an `X11Display` pointed at a specific Unix socket path (for tests).
+pub fn x11_display_with_socket_path(path: str) -> X11Display {
+    X11Display {
+        fd: -1
+        socket_override: .Some(path.clone())
+        root: 0
+        xres: 0
+        xwayland: false
+        atoms: [0, 0, 0, 0, 0, 0, 0]
+    }
+}
+
+/// Close the `X11Display` connection. Idempotent.
+pub fn x11_display_close(mut d: X11Display) needs { AfSys } {
+    if d.fd >= 0 {
+        let _ = AfSys.fd_close(d.fd)
+        d.fd = -1
+    }
+}
+
+priv fn x11_read_reply(fd: i32) -> Result<Option<Vec<u8>>, str> needs { AfSys } {
+    let head: [u8; 32] = [0; 32]
+    loop {
+        x11_recv_exact(fd, mut head)?
+        if head[0] == X11_REPLY {
+            let extra_words: u64 = std.bytes.load_u32_le(head, 4).to_u64()
+            let extra_bytes: u64 = extra_words * 4
+            if extra_bytes > X11_MAX_PACKET {
+                return .Err("X11 reply too large")
+            }
+            let reply = std.bytes.Bytes.zeroed(32 + extra_bytes)
+            reply.copy_from_slice(0, head, 0, 32)
+            if extra_bytes > 0 {
+                let tail = reply.slice_mut(32, 32 + extra_bytes)
+                x11_recv_exact(fd, mut tail)?
+            }
+            return .Ok(.Some(std.bytes.Bytes.into_vec(move reply)))
+        }
+        if head[0] == X11_ERROR {
+            return .Ok(.None) // window is gone
+        }
+        // Stray event on the query connection: skip it.
+    }
+}
+
+/// Open the display connection, query X-Resource 1.2 + XWAYLAND, and intern EWMH atoms.
+pub fn x11_display_open(mut d: X11Display) -> Result<(), str> needs { AfSys, std.sys.Fs, std.sys.Env } {
+    if d.fd >= 0 {
+        return .Ok(())
+    }
+    let conn = if d.socket_override is .Some(p) {
+        x11_connect_path(p)?
+    } else {
+        x11_connect_display()?
+    }
+    d.fd = conn.0
+    d.root = conn.1
+
+    let atom_names = x11_atom_names()
+    let reqs: Vec<Vec<u8>> = Vec.with_capacity(2 + atom_names.len())
+    reqs.push(x11_named(X11_QUERY_EXTENSION, 0, "X-Resource"))
+    reqs.push(x11_named(X11_QUERY_EXTENSION, 0, "XWAYLAND"))
+    for atom_name in atom_names {
+        reqs.push(x11_named(X11_INTERN_ATOM, 0, atom_name))
+    }
+
+    let replies = x11_display_ask(mut d, reqs.view_of())?
+
+    let xres_present: bool = match replies.get_view(0) {
+        .Some(.Some(r)) => {
+            if r.len() < 12 {
+                x11_display_close(mut d)
+                return .Err("X-Resource QueryExtension failed")
+            }
+            d.xres = r[9]
+            r[8] != 0
+        }
+        _ => {
+            x11_display_close(mut d)
+            return .Err("X-Resource QueryExtension failed")
+        }
+    }
+
+    match replies.get_view(1) {
+        .Some(.Some(r)) => {
+            if r.len() < 12 {
+                x11_display_close(mut d)
+                return .Err("XWAYLAND QueryExtension failed")
+            }
+            d.xwayland = r[8] != 0
+        }
+        _ => {
+            x11_display_close(mut d)
+            return .Err("XWAYLAND QueryExtension failed")
+        }
+    }
+
+    for i in 0..7 {
+        match replies.get_view(2 + i) {
+            .Some(.Some(r)) => {
+                if r.len() < 12 {
+                    x11_display_close(mut d)
+                    return .Err("InternAtom failed for ${atom_names[i]}")
+                }
+                d.atoms[i] = std.bytes.load_u32_le(r.view_of(), 8)
+            }
+            _ => {
+                x11_display_close(mut d)
+                return .Err("InternAtom failed for ${atom_names[i]}")
+            }
+        }
+    }
+
+    let version_ok: bool = if xres_present {
+        let ver_body: [u8; 4] = [1, 2, 0, 0]
+        let ver_reqs: Vec<Vec<u8>> = [x11_request(d.xres, X11_XRES_QUERY_VERSION, ver_body)]
+        let ver_replies = x11_display_ask(mut d, ver_reqs.view_of())?
+        match ver_replies.get_view(0) {
+            .Some(.Some(r)) => {
+                if r.len() >= 12 {
+                    let major = std.bytes.load_u16_le(r.view_of(), 8)
+                    let minor = std.bytes.load_u16_le(r.view_of(), 10)
+                    major > 1 || (major == 1 && minor >= 2)
+                } else {
+                    false
+                }
+            }
+            _ => false
+        }
+    } else {
+        false
+    }
+
+    if !version_ok {
+        x11_display_close(mut d)
+        return .Err("the X server cannot tell window pids (needs X-Resource 1.2)")
+    }
+
+    .Ok(())
+}
+
+/// Send a batch of requests that each produce a reply (or X error -> `.None`).
+pub fn x11_display_ask(
+    mut d: X11Display,
+    requests: [Vec<u8>],
+) -> Result<Vec<Option<Vec<u8>>>, str> needs { AfSys, std.sys.Fs, std.sys.Env } {
+    x11_display_open(mut d)?
+    if requests.len() == 0 {
+        return .Ok([])
+    }
+
+    let total_len: u64 = 0
+    for req in requests {
+        total_len += req.len()
+    }
+    let wire = std.bytes.Bytes.with_capacity(total_len)
+    for req in requests {
+        wire.push_bytes(req.view_of())
+    }
+
+    if x11_write_all_blocking(d.fd, wire.view_of()) is .Err(e) {
+        x11_display_close(mut d)
+        return .Err("X11 request failed: $e")
+    }
+
+    let out: Vec<Option<Vec<u8>>> = Vec.with_capacity(requests.len())
+    for _ in 0..requests.len() {
+        match x11_read_reply(d.fd) {
+            .Ok(rep) => out.push(move rep)
+            .Err(e) => {
+                x11_display_close(mut d)
+                return .Err("X11 request failed: $e")
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+/// Build an `XResQueryClientIds` request for `window`'s server-known local PID.
+pub fn x11_display_pid_request(d: X11Display, window: u32) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(12)
+    body.push_u32_le(1)
+    body.push_u32_le(window)
+    body.push_u32_le(X11_XRES_LOCAL_PID)
+    x11_request(d.xres, X11_XRES_QUERY_CLIENT_IDS, body.view_of())
+}
+
+/// Decode the local PID from an `XResQueryClientIds` reply.
+pub fn x11_decode_pid(reply: [u8]) -> Option<i32> {
+    if reply.len() < 48 {
+        return .None
+    }
+    let raw = std.bytes.load_u32_le(reply, 44)
+    if raw <= std.i32.MAX.to_u32() {
+        .Some(raw.to_i32())
+    } else {
+        .None
+    }
+}
+
+/// Query server-known local PIDs for all given X11 window IDs in a single batch.
+pub fn x11_display_pids(
+    mut d: X11Display,
+    windows: [u32],
+) -> Result<Map<u32, Option<i32>>, str> needs { AfSys, std.sys.Fs, std.sys.Env } {
+    if windows.len() == 0 {
+        return .Ok(Map.new())
+    }
+    x11_display_open(mut d)?
+    let reqs: Vec<Vec<u8>> = Vec.with_capacity(windows.len())
+    for w in windows {
+        reqs.push(x11_display_pid_request(d, w))
+    }
+    let replies = x11_display_ask(mut d, reqs.view_of())?
+    let out: Map<u32, Option<i32>> = Map.with_capacity(windows.len())
+    for i in 0..windows.len() {
+        let pid_opt: Option<i32> = match replies.get_view(i) {
+            .Some(.Some(r)) => x11_decode_pid(r.view_of())
+            _ => .None
+        }
+        out.insert(windows[i], pid_opt)
+    }
+    .Ok(move out)
+}
+
+// --- Visibility --------------------------------------------------------------
+
+/// Decide whether an X11 window is currently on screen.
+pub fn x11_on_screen(
+    viewable: bool,
+    hidden: bool,
+    desktop: Option<u32>,
+    current: Option<u32>,
+    keeps_mapped: bool,
+) -> bool {
+    if hidden || !viewable {
+        return false
+    }
+    !keeps_mapped
+        || desktop.is_none()
+        || current.is_none()
+        || desktop == current
+        || desktop == .Some(X11_ALL_DESKTOPS)
+}
+
+/// X11 EWMH compositor backend.
+pub struct X11Backend {
+    priv fd: i32
+    pub display: X11Display
+    priv rest: std.bytes.Bytes
+    priv read_buf: std.bytes.Bytes
+    priv watched: Set<u32>
+    priv keeps_mapped: Option<bool>
+}
+
+/// Create an unconnected X11 instance (for unit testing `x11_feed`).
+pub fn x11_new_unconnected() -> X11Backend {
+    X11Backend {
+        fd: -1
+        display: x11_display_new()
+        rest: std.bytes.Bytes.with_capacity(4096)
+        read_buf: std.bytes.Bytes.with_capacity(8192)
+        watched: Set.new()
+        keeps_mapped: .None
+    }
+}
+
+priv fn x11_connect_with_display(
+    move display: X11Display,
+    socket_override: Option<str>,
+) -> Result<Option<X11Backend>, str> needs { AfSys, std.sys.Fs, std.sys.Env } {
+    x11_display_open(mut display)?
+    if display.xwayland {
+        x11_display_close(mut display)
+        return .Err("this is Xwayland, which only knows some of the windows")
+    }
+    let root = display.root
+    let check_atom = display.atoms[X11_ATOM_SUPPORTING_WM_CHECK]
+    let check_reqs: Vec<Vec<u8>> = [x11_get_property(root, check_atom)]
+    let wm_check = x11_display_ask(mut display, check_reqs.view_of())?
+    let has_wm = match wm_check.get_view(0) {
+        .Some(.Some(r)) => x11_property_words(r.view_of()).len() > 0
+        _ => false
+    }
+    if !has_wm {
+        x11_display_close(mut display)
+        return .Err("no EWMH window manager is running")
+    }
+
+    let ev_conn = if socket_override is .Some(p) {
+        match x11_connect_path(p) {
+            .Ok(c) => c
+            .Err(e) => {
+                x11_display_close(mut display)
+                return .Err(move e)
+            }
+        }
+    } else {
+        match x11_connect_display() {
+            .Ok(c) => c
+            .Err(e) => {
+                x11_display_close(mut display)
+                return .Err(move e)
+            }
+        }
+    }
+    let ev_fd = ev_conn.0
+
+    let sel = x11_select_events(root, X11_PROPERTY_CHANGE | X11_SUBSTRUCTURE_NOTIFY)
+    if x11_write_all_blocking(ev_fd, sel.view_of()) is .Err(e) {
+        let _ = AfSys.fd_close(ev_fd)
+        x11_display_close(mut display)
+        return .Err("failed to select root X11 events: $e")
+    }
+    let nb = AfSys.fd_set_nonblock(ev_fd, 1)
+    if nb < 0 {
+        let _ = AfSys.fd_close(ev_fd)
+        x11_display_close(mut display)
+        return .Err("failed to set non-blocking mode: errno ${-nb}")
+    }
+
+    .Ok(.Some(X11Backend {
+        fd: ev_fd
+        display: move display
+        rest: std.bytes.Bytes.with_capacity(4096)
+        read_buf: std.bytes.Bytes.with_capacity(8192)
+        watched: Set.new()
+        keeps_mapped: .None
+    }))
+}
+
+/// Connect to the local `$DISPLAY` X11 server if an EWMH window manager is running.
+pub fn x11_connect(_runtime_dir: str) -> Result<Option<X11Backend>, str> needs { AfSys, std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var_non_empty("DISPLAY").is_none() {
+        return .Ok(.None)
+    }
+    x11_connect_with_display(x11_display_new(), .None)
+}
+
+/// Connect to an explicit X11 Unix socket path (for unit tests without `$DISPLAY`).
+pub fn x11_connect_socket_path(path: str) -> Result<Option<X11Backend>, str> needs { AfSys, std.sys.Fs, std.sys.Env } {
+    let disp = x11_display_with_socket_path(path)
+    x11_connect_with_display(move disp, .Some(path.clone()))
+}
+
+/// Lowercase backend name (`"x11"`).
+pub fn x11_name(_b: X11Backend) -> str {
+    "x11"
+}
+
+/// Non-blocking file descriptor to monitor in `epoll`.
+pub fn x11_raw_fd(b: X11Backend) -> Option<i32> {
+    if b.fd >= 0 { .Some(b.fd) } else { .None }
+}
+
+/// Buffered partial-packet bytes waiting for more data.
+pub fn x11_buffered_len(b: X11Backend) -> u64 {
+    b.rest.len()
+}
+
+/// Close both the event socket and query connection. Idempotent.
+pub fn x11_close(mut b: X11Backend) needs { AfSys } {
+    if b.fd >= 0 {
+        let _ = AfSys.fd_close(b.fd)
+        b.fd = -1
+    }
+    x11_display_close(mut b.display)
+}
+
+/// Digest bytes from the X11 event socket.
+pub fn x11_feed(mut b: X11Backend, data: [u8]) -> Result<BackendChange, str> {
+    b.rest.push_bytes(data)
+    let need: BackendChange = .None
+    let offset: u64 = 0
+    let atom_client_list = b.display.atoms[X11_ATOM_CLIENT_LIST]
+    let atom_wm_check = b.display.atoms[X11_ATOM_SUPPORTING_WM_CHECK]
+    let atom_current_desktop = b.display.atoms[X11_ATOM_CURRENT_DESKTOP]
+    let atom_wm_desktop = b.display.atoms[X11_ATOM_WM_DESKTOP]
+    let atom_wm_state = b.display.atoms[X11_ATOM_WM_STATE]
+
+    while b.rest.len() - offset >= 32 {
+        let kind: u8 = b.rest.byte(offset) & 0x7F
+        let size: u64 = 32
+        if kind == X11_REPLY || kind == X11_GENERIC {
+            let extra_words: u64 = std.bytes.load_u32_le(b.rest.view_of(), offset + 4).to_u64()
+            let extra_bytes: u64 = extra_words * 4
+            if extra_bytes > X11_MAX_PACKET {
+                b.rest.clear()
+                return .Err("X11 event packet too large")
+            }
+            size += extra_bytes
+        }
+        if b.rest.len() - offset < size {
+            break
+        }
+
+        if kind == X11_PROPERTY {
+            let atom = std.bytes.load_u32_le(b.rest.view_of(), offset + 8)
+            if atom == atom_client_list {
+                need = .Rescan
+            } else if atom == atom_wm_check {
+                b.keeps_mapped = .None
+                need = stronger_change(need, .Refresh)
+            } else if atom == atom_current_desktop
+                || atom == atom_wm_desktop
+                || atom == atom_wm_state
+            {
+                need = stronger_change(need, .Refresh)
+            }
+        } else if kind == X11_MAP || kind == X11_UNMAP || kind == X11_REPLY {
+            need = stronger_change(need, .Refresh)
+        }
+        offset += size
+    }
+
+    if offset > 0 {
+        b.rest.consume(offset)
+    }
+    .Ok(need)
+}
+
+/// Drain all currently available bytes from the X11 event socket without blocking.
+pub fn x11_on_readable(mut b: X11Backend) -> BackendChange needs { AfSys, std.sys.Stdio } {
+    if b.fd < 0 {
+        return .Lost
+    }
+
+    b.read_buf.clear()
+    let tmp: [u8; 8192] = [0; 8192]
+    let eof: bool = false
+    let eagain: i64 = -std.os.EAGAIN.to_i64()
+
+    loop {
+        let n = AfSys.fd_read(b.fd, mut tmp)
+        if n == 0 {
+            eof = true
+            break
+        }
+        if n > 0 {
+            b.read_buf.push_bytes(tmp[0..n.to_u64()])
+        } else if n == eagain {
+            break
+        } else {
+            eof = true
+            break
+        }
+    }
+
+    if eof {
+        x11_close(mut b)
+        return .Lost
+    }
+
+    let buf = std.mem.replace(mut b.read_buf, std.bytes.Bytes.new())
+    let res = x11_feed(mut b, buf.view_of())
+    b.read_buf = move buf
+
+    match res {
+        .Ok(change) => change
+        .Err(e) => {
+            std.sys.Stdio.eprintln("x11: bad event stream ($e)")
+            x11_close(mut b)
+            .Lost
+        }
+    }
+}
+
+priv fn x11_watch(mut b: X11Backend, clients: [u32]) -> Result<(), str> needs { AfSys } {
+    let next_watched: Set<u32> = Set.with_capacity(clients.len())
+    let new_windows: Vec<u32> = []
+    for w in clients {
+        if next_watched.insert(w) && !b.watched.contains(w) {
+            new_windows.push(w)
+        }
+    }
+    b.watched = move next_watched
+    if new_windows.is_empty() || b.fd < 0 {
+        return .Ok(())
+    }
+    new_windows.sort_unstable()
+    // Something may change before the server processes these selections.
+    // Trailing GetInputFocus forces a REPLY once events are armed, causing another look.
+    let wire = std.bytes.Bytes.with_capacity(new_windows.len() * 16 + 4)
+    for w in new_windows {
+        let sel = x11_select_events(w, X11_PROPERTY_CHANGE | X11_STRUCTURE_NOTIFY)
+        wire.push_bytes(sel.view_of())
+    }
+    let empty: [u8; 0] = []
+    let gif = x11_request(X11_GET_INPUT_FOCUS, 0, empty)
+    wire.push_bytes(gif.view_of())
+    if x11_write_all_nonblocking(b.fd, wire.view_of()) is .Err(e) {
+        return .Err("failed to watch X11 windows: $e")
+    }
+    .Ok(())
+}
+
+priv fn x11_ask_keeps_mapped(mut b: X11Backend) -> Result<bool, str> needs { AfSys, std.sys.Fs, std.sys.Env } {
+    let root = b.display.root
+    let check_atom = b.display.atoms[X11_ATOM_SUPPORTING_WM_CHECK]
+    let name_atom = b.display.atoms[X11_ATOM_WM_NAME]
+    let check_reqs: Vec<Vec<u8>> = [x11_get_property(root, check_atom)]
+    let check_replies = x11_display_ask(mut b.display, check_reqs.view_of())?
+    let wm_win: u32 = match check_replies.get_view(0) {
+        .Some(.Some(r)) => {
+            let words = x11_property_words(r.view_of())
+            if words.len() > 0 { words[0] } else { return .Ok(false) }
+        }
+        _ => return .Ok(false)
+    }
+    let name_reqs: Vec<Vec<u8>> = [x11_get_property(wm_win, name_atom)]
+    let name_replies = x11_display_ask(mut b.display, name_reqs.view_of())?
+    match name_replies.get_view(0) {
+        .Some(.Some(r)) => {
+            let name_bytes = x11_property_bytes(r.view_of())
+            if name_bytes.len() == 0 {
+                return .Ok(false)
+            }
+            let name = std.text.from_utf8_lossy(name_bytes)
+            .Ok(x11_keeps_mapped_wm(name))
+        }
+        _ => .Ok(false)
+    }
+}
+
+/// Query `_NET_CLIENT_LIST`, `_NET_CURRENT_DESKTOP`, per-window attributes,
+/// EWMH state/desktop, and X-Resource local PIDs to produce a snapshot.
+pub fn x11_snapshot(mut b: X11Backend) -> Result<Option<Snapshot>, str> needs { AfSys, std.sys.Fs, std.sys.Env } {
+    x11_display_open(mut b.display)?
+    let keeps_mapped: bool = match b.keeps_mapped {
+        .Some(v) => v
+        .None => {
+            let v = x11_ask_keeps_mapped(mut b)?
+            b.keeps_mapped = .Some(v)
+            v
+        }
+    }
+
+    let root = b.display.root
+    let atom_client_list = b.display.atoms[X11_ATOM_CLIENT_LIST]
+    let atom_current_desktop = b.display.atoms[X11_ATOM_CURRENT_DESKTOP]
+    let atom_wm_state = b.display.atoms[X11_ATOM_WM_STATE]
+    let atom_wm_desktop = b.display.atoms[X11_ATOM_WM_DESKTOP]
+    let hidden_atom = b.display.atoms[X11_ATOM_WM_STATE_HIDDEN]
+
+    let top_reqs: Vec<Vec<u8>> = [
+        x11_get_property(root, atom_client_list),
+        x11_get_property(root, atom_current_desktop),
+    ]
+    let top = x11_display_ask(mut b.display, top_reqs.view_of())?
+
+    let clients: Vec<u32> = match top.get_view(0) {
+        .Some(.Some(r)) => x11_property_words(r.view_of())
+        _ => []
+    }
+    let current: Option<u32> = match top.get_view(1) {
+        .Some(.Some(r)) => {
+            let words = x11_property_words(r.view_of())
+            if words.len() > 0 { .Some(words[0]) } else { .None }
+        }
+        _ => .None
+    }
+
+    x11_watch(mut b, clients.view_of())?
+
+    if clients.is_empty() {
+        let empty: Vec<WindowEntry> = []
+        return .Ok(.Some(make_snapshot(empty.view_of())))
+    }
+
+    let reqs: Vec<Vec<u8>> = Vec.with_capacity(clients.len() * 4)
+    for w in clients {
+        reqs.push(x11_display_pid_request(b.display, w))
+        let w_body = std.bytes.Bytes.with_capacity(4)
+        w_body.push_u32_le(w)
+        reqs.push(x11_request(X11_GET_ATTRIBUTES, 0, w_body.view_of()))
+        reqs.push(x11_get_property(w, atom_wm_state))
+        reqs.push(x11_get_property(w, atom_wm_desktop))
+    }
+
+    let replies = x11_display_ask(mut b.display, reqs.view_of())?
+    let found: Vec<WindowEntry> = Vec.with_capacity(clients.len())
+
+    for i in 0..clients.len() {
+        let window = clients[i]
+        let viewable: bool = match replies.get_view(4 * i + 1) {
+            .Some(.Some(attrs)) => {
+                if attrs.len() < 27 {
+                    continue
+                }
+                attrs[26] == X11_VIEWABLE
+            }
+            _ => continue // window closed just now
+        }
+        let hidden: bool = match replies.get_view(4 * i + 2) {
+            .Some(.Some(r)) => x11_property_words(r.view_of()).contains(hidden_atom)
+            _ => false
+        }
+        let desktop: Option<u32> = match replies.get_view(4 * i + 3) {
+            .Some(.Some(r)) => {
+                let words = x11_property_words(r.view_of())
+                if words.len() > 0 { .Some(words[0]) } else { .None }
+            }
+            _ => .None
+        }
+        let pid: i32 = match replies.get_view(4 * i) {
+            .Some(.Some(r)) => x11_decode_pid(r.view_of()) ?? 0
+            _ => 0
+        }
+        found.push(WindowEntry {
+            wid: "$window"
+            pid
+            visible: x11_on_screen(viewable, hidden, desktop, current, keeps_mapped)
+        })
+    }
+
+    .Ok(.Some(make_snapshot(found.view_of())))
+}

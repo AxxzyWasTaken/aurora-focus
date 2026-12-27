@@ -1,0 +1,438 @@
+// Unit and fake-server tests for the pure-Blood X11 backend.
+
+priv fn x11_test_set_i32(xs: [i32]) -> Set<i32> {
+    let s: Set<i32> = Set.new()
+    for x in xs {
+        let _ = s.insert(x)
+    }
+    s
+}
+
+priv fn x11_test_set_str(xs: [str]) -> Set<str> {
+    let s: Set<str> = Set.new()
+    for x in xs {
+        let _ = s.insert(x.clone())
+    }
+    s
+}
+
+priv fn x11_test_xauth_entry(host: [u8], number: [u8], cookie: [u8], name: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(256)
+    out.push_u16_be(host.len().to_u16())
+    out.push_bytes(host)
+    out.push_u16_be(number.len().to_u16())
+    out.push_bytes(number)
+    out.push_u16_be(name.len().to_u16())
+    out.push_bytes(name)
+    out.push_u16_be(cookie.len().to_u16())
+    out.push_bytes(cookie)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn x11_test_prop_ev(atom: u32) -> Vec<u8> {
+    let ev = std.bytes.Bytes.zeroed(32)
+    ev.set(0, X11_PROPERTY)
+    ev.put_u32_le(4, 5)
+    ev.put_u32_le(8, atom)
+    std.bytes.Bytes.into_vec(move ev)
+}
+
+priv fn x11_test_recv_exact(fd: std.os.Fd, need: u64) -> Option<std.bytes.Bytes> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(need)
+    while buf.len() < need {
+        let rem = need - buf.len()
+        match (try std.sys.Net.recv_upto(fd, mut buf, rem)) {
+            .Ok(0) => return .None
+            .Ok(_) => {}
+            .Err(_) => return .None
+        }
+    }
+    .Some(move buf)
+}
+
+priv fn x11_test_make_setup(root: u32) -> Vec<u8> {
+    let info = std.bytes.Bytes.zeroed(36)
+    info.put_u32_le(32, root)
+    let out = std.bytes.Bytes.with_capacity(44)
+    out.push_byte(1)
+    out.push_byte(0)
+    out.push_u16_le(11)
+    out.push_u16_le(0)
+    out.push_u16_le(9)
+    out.push_bytes(info.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn x11_test_make_prop_u32(vals: [u32]) -> Vec<u8> {
+    let r = std.bytes.Bytes.zeroed(32 + vals.len() * 4)
+    r.set(0, X11_REPLY)
+    r.set(1, 32)
+    r.put_u32_le(4, vals.len().to_u32())
+    r.put_u32_le(16, vals.len().to_u32())
+    for i in 0..vals.len() {
+        r.put_u32_le(32 + i * 4, vals[i])
+    }
+    std.bytes.Bytes.into_vec(move r)
+}
+
+priv fn x11_test_make_prop_str(s: str) -> Vec<u8> {
+    let padded = x11_pad(s)
+    let r = std.bytes.Bytes.zeroed(32 + padded.len())
+    r.set(0, X11_REPLY)
+    r.set(1, 8)
+    r.put_u32_le(4, (padded.len() / 4).to_u32())
+    r.put_u32_le(16, s.len().to_u32())
+    r.copy_from_str(32, s, 0, s.len())
+    std.bytes.Bytes.into_vec(move r)
+}
+
+priv fn x11_test_serve_one_e2e_query(
+    conn: std.os.Fd,
+    mut atom_map: Map<str, u32>,
+    mut next_atom: u32,
+) -> bool needs { std.sys.Net } {
+    let .Some(hdr) = x11_test_recv_exact(conn, 4) else { return false }
+    let opcode = hdr.byte(0)
+    let minor = hdr.byte(1)
+    let len_words: u64 = std.bytes.load_u16_le(hdr.view_of(), 2).to_u64()
+    let body_len = (len_words - 1) * 4
+    let .Some(body) = x11_test_recv_exact(conn, body_len) else { return false }
+
+    let xres_major: u8 = 140
+    let wm_win: u32 = 0x200
+    let win_a: u32 = 0x301
+    let win_b: u32 = 0x302
+
+    if opcode == X11_QUERY_EXTENSION {
+        let nlen: u64 = std.bytes.load_u16_le(body.view_of(), 0).to_u64()
+        let name = std.text.from_utf8_slice(body.view_range(4, 4 + nlen)) ?? ""
+        let r = std.bytes.Bytes.zeroed(32)
+        r.set(0, X11_REPLY)
+        if name == "X-Resource" {
+            r.set(8, 1)
+            r.set(9, xres_major)
+        }
+        let _ = try std.sys.Net.send(conn, r.view_of())
+    } else if opcode == X11_INTERN_ATOM {
+        let nlen: u64 = std.bytes.load_u16_le(body.view_of(), 0).to_u64()
+        let name = std.text.from_utf8_slice(body.view_range(4, 4 + nlen)) ?? ""
+        let id: u32 = match atom_map.lookup_str(name) {
+            .Some(v) => v
+            .None => {
+                let fresh = next_atom
+                next_atom += 1
+                atom_map.insert(move name, fresh)
+                fresh
+            }
+        }
+        let r = std.bytes.Bytes.zeroed(32)
+        r.set(0, X11_REPLY)
+        r.put_u32_le(8, id)
+        let _ = try std.sys.Net.send(conn, r.view_of())
+    } else if opcode == xres_major && minor == X11_XRES_QUERY_VERSION {
+        let r = std.bytes.Bytes.zeroed(32)
+        r.set(0, X11_REPLY)
+        r.put_u16_le(8, 1)
+        r.put_u16_le(10, 2)
+        let _ = try std.sys.Net.send(conn, r.view_of())
+    } else if opcode == xres_major && minor == X11_XRES_QUERY_CLIENT_IDS {
+        let win = std.bytes.load_u32_le(body.view_of(), 4)
+        let pid: u32 = if win == win_a { 100 } else { 200 }
+        let r = std.bytes.Bytes.zeroed(48)
+        r.set(0, X11_REPLY)
+        r.put_u32_le(4, 4)
+        r.put_u32_le(44, pid)
+        let _ = try std.sys.Net.send(conn, r.view_of())
+    } else if opcode == X11_GET_ATTRIBUTES {
+        let r = std.bytes.Bytes.zeroed(32)
+        r.set(0, X11_REPLY)
+        r.set(26, X11_VIEWABLE)
+        let _ = try std.sys.Net.send(conn, r.view_of())
+    } else if opcode == X11_GET_PROPERTY {
+        let win = std.bytes.load_u32_le(body.view_of(), 0)
+        let atom = std.bytes.load_u32_le(body.view_of(), 4)
+        let a_wm_check = atom_map.lookup_str("_NET_SUPPORTING_WM_CHECK") ?? 0
+        let a_wm_name = atom_map.lookup_str("_NET_WM_NAME") ?? 0
+        let a_client_list = atom_map.lookup_str("_NET_CLIENT_LIST") ?? 0
+        let a_cur_desk = atom_map.lookup_str("_NET_CURRENT_DESKTOP") ?? 0
+        let a_wm_desk = atom_map.lookup_str("_NET_WM_DESKTOP") ?? 0
+
+        let reply: Vec<u8> = if atom == a_wm_check {
+            x11_test_make_prop_u32([wm_win])
+        } else if atom == a_wm_name {
+            x11_test_make_prop_str("Mutter (Muffin)")
+        } else if atom == a_client_list {
+            x11_test_make_prop_u32([win_a, win_b])
+        } else if atom == a_cur_desk {
+            x11_test_make_prop_u32([0])
+        } else if atom == a_wm_desk {
+            x11_test_make_prop_u32([if win == win_a { 0 } else { 1 }])
+        } else {
+            let empty_u32: Vec<u32> = []
+            x11_test_make_prop_u32(empty_u32.view_of())
+        }
+        let _ = try std.sys.Net.send(conn, reply.view_of())
+    } else {
+        return false
+    }
+    true
+}
+
+test "x11: on_screen rules" {
+    assert x11_on_screen(true, false, .Some(0), .Some(0), false) == true
+    assert x11_on_screen(false, false, .Some(0), .Some(0), false) == false
+    assert x11_on_screen(true, true, .Some(0), .Some(0), false) == false
+    // mapped on another desktop: another monitor of a tiling WM
+    assert x11_on_screen(true, false, .Some(1), .Some(0), false) == true
+    // hidden under a compositor that keeps windows mapped
+    assert x11_on_screen(true, false, .Some(1), .Some(0), true) == false
+    assert x11_on_screen(true, false, .Some(0), .Some(0), true) == true
+    assert x11_on_screen(true, false, .Some(X11_ALL_DESKTOPS), .Some(0), true) == true
+    assert x11_on_screen(true, false, .None, .Some(0), true) == true
+    assert x11_on_screen(true, false, .Some(1), .None, true) == true
+}
+
+test "x11: keeps_mapped_wm detection" {
+    let yes_wms: Vec<str> = ["GNOME Shell", "Mutter (Muffin)", "KWin", "Marco", "compiz"]
+    for name in yes_wms {
+        assert x11_keeps_mapped_wm(name)
+    }
+    let no_wms: Vec<str> = ["i3", "bspwm", "Openbox", "Xfwm4", "awesome", "LG3D", "qtile"]
+    for name in no_wms {
+        assert !x11_keeps_mapped_wm(name)
+    }
+}
+
+test "x11: display names" {
+    assert x11_display_number(.Some(":0")) == .Some("0")
+    assert x11_display_number(.Some(":10.1")) == .Some("10")
+    assert x11_display_number(.Some("unix:3")) == .Some("3")
+    assert x11_display_number(.Some("host:0")) == .None
+    assert x11_display_number(.Some("localhost:10.0")) == .None
+    assert x11_display_number(.Some("")) == .None
+    assert x11_display_number(.Some(":0.")) == .None
+    assert x11_display_number(.Some(":0.1.2")) == .None
+    assert x11_display_number(.None) == .None
+}
+
+test "x11: xauthority cookies" {
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(x11_test_xauth_entry(b"other", b"0", b"A", b"MIT-MAGIC-COOKIE-1").view_of())
+    data.push_bytes(x11_test_xauth_entry(b"me", b"1", b"B", b"MIT-MAGIC-COOKIE-1").view_of())
+    data.push_bytes(x11_test_xauth_entry(b"me", b"0", b"C", b"MIT-MAGIC-COOKIE-1").view_of())
+    data.push_bytes(x11_test_xauth_entry(b"me", b"0", b"D", b"XDM-AUTHORIZATION-1").view_of())
+
+    let c1 = x11_find_cookie(data.view_of(), "0", "me")
+    assert c1.1.view_of().eq(b"C")
+    let c2 = x11_find_cookie(data.view_of(), "0", "renamed")
+    assert c2.1.view_of().eq(b"A")
+    let c3 = x11_find_cookie(data.view_of(), "5", "me")
+    assert c3.0.len() == 0 && c3.1.len() == 0
+    let c4 = x11_find_cookie(data.view_range(0, data.len() - 3), "0", "me")
+    assert c4.1.view_of().eq(b"C")
+}
+
+test "x11: event chunks" {
+    let b = x11_new_unconnected()
+    b.display.atoms = [1, 2, 3, 4, 5, 6, 7]
+
+    let other = std.bytes.Bytes.new()
+    other.push_bytes(x11_test_prop_ev(99).view_of())
+    let unknown = std.bytes.Bytes.zeroed(32)
+    unknown.set(0, 22)
+    other.push_bytes(unknown.view_of())
+
+    let generic = std.bytes.Bytes.zeroed(40)
+    generic.set(0, X11_GENERIC)
+    generic.put_u32_le(4, 2)
+
+    let batch1 = std.bytes.Bytes.new()
+    batch1.push_bytes(other.view_of())
+    batch1.push_bytes(generic.view_of())
+    let zeros: [u8; 32] = [0; 32]
+    batch1.push_bytes(zeros)
+    assert x11_feed(mut b, batch1.view_of()) == .Ok(.None)
+
+    let batch2 = std.bytes.Bytes.new()
+    batch2.push_bytes(x11_test_prop_ev(2).view_of())
+    batch2.push_bytes(other.view_of())
+    assert x11_feed(mut b, batch2.view_of()) == .Ok(.Refresh)
+
+    let batch3 = std.bytes.Bytes.new()
+    batch3.push_bytes(x11_test_prop_ev(1).view_of())
+    batch3.push_bytes(x11_test_prop_ev(2).view_of())
+    assert x11_feed(mut b, batch3.view_of()) == .Ok(.Rescan)
+
+    let p2 = x11_test_prop_ev(2)
+    assert x11_feed(mut b, p2.view_of()[0..20]) == .Ok(.None)
+    assert x11_feed(mut b, p2.view_of()[20..]) == .Ok(.Refresh)
+    assert x11_buffered_len(b) == 0
+}
+
+test "x11: fake server end to end" {
+    provide { std.sys.Host, AfSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "afx")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let sock_path = std.path.join(tmp.path(), "e2e.sock")
+        let lraw = std.os.into_raw(std.sys.Unix.listen(sock_path, 8)?)
+        let saw_watch = std.sync.Atomic.new(false)
+
+        scope {
+            let srv = fork {
+                let listener = std.os.from_raw(lraw)
+                defer std.sys.Net.close_quiet(move listener)
+
+                let root: u32 = 0x100
+                let atom_map: Map<str, u32> = Map.new()
+                let next_atom: u32 = 10
+
+                // Connection 1: Display query socket
+                if (try std.sys.Net.accept(listener)) is .Ok(qconn) {
+                    let ok_hdr = x11_test_recv_exact(qconn, 12).is_some()
+                    if ok_hdr {
+                        let setup = x11_test_make_setup(root)
+                        let _ = try std.sys.Net.send(qconn, setup.view_of())
+
+                        // Initial open + WM check: 11 requests (2 ext + 7 atoms + xres ver + wm check)
+                        let init_ok: bool = true
+                        for _ in 0..11 {
+                            if !x11_test_serve_one_e2e_query(qconn, mut atom_map, mut next_atom) {
+                                init_ok = false
+                                break
+                            }
+                        }
+
+                        if init_ok {
+                            if (try std.sys.Net.accept(listener)) is .Ok(econn) {
+                                if x11_test_recv_exact(econn, 12).is_some() {
+                                    let esetup = x11_test_make_setup(root)
+                                    let _ = try std.sys.Net.send(econn, esetup.view_of())
+                                    let _ = x11_test_recv_exact(econn, 16)
+                                    // Serve snapshot queries until client closes
+                                    while x11_test_serve_one_e2e_query(qconn, mut atom_map, mut next_atom) {}
+                                    // Verify watch requests arrived on event socket (2 * 16 + 4 = 36 bytes)
+                                    if x11_test_recv_exact(econn, 36).is_some() {
+                                        saw_watch.store(true, .SeqCst)
+                                    }
+                                }
+                                std.sys.Net.close_quiet(move econn)
+                            }
+                        }
+                    }
+                    std.sys.Net.close_quiet(move qconn)
+                }
+            }
+
+            let conn_res = x11_connect_socket_path(sock_path)
+            let backend = match move conn_res {
+                .Ok(.Some(b)) => b
+                _ => {
+                    srv.join_ok()
+                    assert false
+                    return
+                }
+            }
+            assert x11_name(backend) == "x11"
+            assert x11_raw_fd(backend).is_some()
+
+            // Mutter keeps windows mapped: win_a (desktop 0 == current 0) visible, win_b (desktop 1) hidden
+            let snap_res = x11_snapshot(mut backend)
+            let snap = match move snap_res {
+                .Ok(.Some(s)) => s
+                _ => {
+                    x11_close(mut backend)
+                    srv.join_ok()
+                    assert false
+                    return
+                }
+            }
+            assert snap.window_pids == x11_test_set_i32([100, 200])
+            assert snap.visible_pids == x11_test_set_i32([100])
+            let win_a_id: u32 = 0x301
+            assert snap.visible_ids == x11_test_set_str(["$win_a_id"])
+
+            x11_close(mut backend)
+            assert x11_raw_fd(backend).is_none()
+
+            srv.join_ok()
+            assert saw_watch.load(.SeqCst)
+        }
+    }
+}
+
+priv fn x11_test_run_reject_case(is_xwayland: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, AfSys, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new_in("/tmp", "afxr")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+
+    let sock_path = std.path.join(tmp.path(), "rej.sock")
+    let lraw = std.os.into_raw(std.sys.Unix.listen(sock_path, 8)?)
+
+    scope {
+        let srv = fork {
+            let listener = std.os.from_raw(lraw)
+            defer std.sys.Net.close_quiet(move listener)
+
+            if (try std.sys.Net.accept(listener)) is .Ok(conn) {
+                if x11_test_recv_exact(conn, 12).is_some() {
+                    let setup = x11_test_make_setup(0x100)
+                    let _ = try std.sys.Net.send(conn, setup.view_of())
+
+                    loop {
+                        let .Some(hdr) = x11_test_recv_exact(conn, 4) else { break }
+                        let opcode = hdr.byte(0)
+                        let minor = hdr.byte(1)
+                        let len_words: u64 = std.bytes.load_u16_le(hdr.view_of(), 2).to_u64()
+                        let .Some(body) = x11_test_recv_exact(conn, (len_words - 1) * 4) else { break }
+
+                        let r = std.bytes.Bytes.zeroed(32)
+                        r.set(0, X11_REPLY)
+                        if opcode == X11_QUERY_EXTENSION {
+                            let nlen: u64 = std.bytes.load_u16_le(body.view_of(), 0).to_u64()
+                            let name = std.text.from_utf8_slice(body.view_range(4, 4 + nlen)) ?? ""
+                            if name == "X-Resource" {
+                                r.set(8, 1)
+                                r.set(9, 140)
+                            } else if name == "XWAYLAND" && is_xwayland {
+                                r.set(8, 1)
+                            }
+                        } else if opcode == X11_INTERN_ATOM {
+                            r.put_u32_le(8, 1)
+                        } else if opcode == 140 && minor == X11_XRES_QUERY_VERSION {
+                            r.put_u16_le(8, 1)
+                            r.put_u16_le(10, 2)
+                        } else if opcode == X11_GET_PROPERTY {
+                            r.set(1, 0)
+                        }
+                        let _ = try std.sys.Net.send(conn, r.view_of())
+                    }
+                }
+                std.sys.Net.close_quiet(move conn)
+            }
+        }
+
+        let res = x11_connect_socket_path(sock_path)
+        let err_msg: str = match res {
+            .Err(e) => e
+            .Ok(_) => {
+                srv.join_ok()
+                assert false
+                ""
+            }
+        }
+        if is_xwayland {
+            assert err_msg.contains("Xwayland")
+        } else {
+            assert err_msg.contains("no EWMH window manager")
+        }
+        srv.join_ok()
+    }
+}
+
+test "x11: fake server rejects xwayland and missing ewmh" {
+    provide { std.sys.Host, AfSys, std.tasks.PoolTasks } {
+        x11_test_run_reject_case(true)?
+        x11_test_run_reject_case(false)?
+    }
+}
