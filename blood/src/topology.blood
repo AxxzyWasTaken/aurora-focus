@@ -46,6 +46,14 @@ pub struct Topology {
     pub cap: str
 }
 
+/// Dynamically discovered online E-core and P-core CPU ID lists (sorted ascending).
+@derive(Eq, Show)
+pub struct CpuMasks {
+    pub e_cpus: Vec<u32>
+    pub p_cpus: Vec<u32>
+    pub all_cpus: Vec<u32>
+}
+
 /// Normalize a power profile name; unknown or missing profiles get no caps (`performance`).
 pub fn topo_normalize_profile(name: Option<str>) -> str {
     let .Some(raw) = name else { return TOPO_PERFORMANCE }
@@ -108,6 +116,138 @@ priv fn topo_is_cpu_dir(name: str) -> bool {
         return false
     }
     std.text.is_ascii_digit(name.byte(3))
+}
+
+priv fn topo_parse_cpu_id(name: str) -> Option<u32> {
+    if !name.starts_with("cpu") || name.len() <= 3 {
+        return .None
+    }
+    let tail: view str = name[3..]
+    for i in 0..tail.len() {
+        if !std.text.is_ascii_digit(tail.byte(i)) {
+            return .None
+        }
+    }
+    try {
+        .Some(std.num.parse_u32(tail)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+priv fn topo_read_u64_file(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None
+    }
+    try {
+        .Some(std.num.parse_u64(text.trim())?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+priv fn topo_cpu_is_online(cpu_dir: str) -> bool needs { std.sys.Fs } {
+    let path = std.path.join_in(std.path.host_flavor(), cpu_dir, "online")
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return true
+    }
+    text.trim() != "0"
+}
+
+@derive(Copy)
+priv struct CpuScore {
+    cpu: u32
+    score: u64
+}
+
+priv fn topo_partition_masks(scores: [CpuScore]) -> Option<CpuMasks> {
+    if scores.len() < 2 {
+        return .None
+    }
+    let min_v: u64 = scores[0].score
+    let max_v: u64 = scores[0].score
+    for item in scores {
+        if item.score < min_v {
+            min_v = item.score
+        }
+        if item.score > max_v {
+            max_v = item.score
+        }
+    }
+    if min_v == 0 || min_v >= max_v {
+        return .None
+    }
+
+    let e_cpus: Vec<u32> = []
+    let p_cpus: Vec<u32> = []
+    let all_cpus: Vec<u32> = Vec.with_capacity(scores.len())
+    for item in scores {
+        all_cpus.push(item.cpu)
+        if item.score == min_v {
+            e_cpus.push(item.cpu)
+        } else {
+            p_cpus.push(item.cpu)
+        }
+    }
+    if e_cpus.is_empty() || p_cpus.is_empty() {
+        return .None
+    }
+    e_cpus.sort()
+    p_cpus.sort()
+    all_cpus.sort()
+    .Some(CpuMasks {
+        e_cpus: move e_cpus
+        p_cpus: move p_cpus
+        all_cpus: move all_cpus
+    })
+}
+
+/// Dynamically discover online E-core and P-core CPU ID lists from sysfs
+/// (`cpu_capacity`, falling back to `cpufreq/cpuinfo_max_freq` or `scaling_max_freq`).
+/// Returns `.None` on symmetric CPUs.
+pub fn topo_read_cpu_masks(cpu_root: str) -> Option<CpuMasks> needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(cpu_root)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+
+    let cap_scores: Vec<CpuScore> = []
+    let freq_scores: Vec<CpuScore> = []
+    let flavor = std.path.host_flavor()
+
+    for entry in entries {
+        let .Some(cpu_id) = topo_parse_cpu_id(entry.name) else { continue }
+        let cpu_dir = std.path.join_in(flavor, cpu_root, entry.name)
+        if !topo_cpu_is_online(cpu_dir) {
+            continue
+        }
+        let cap_path = std.path.join_in(flavor, cpu_dir, "cpu_capacity")
+        if topo_read_u64_file(cap_path) is .Some(cap) && cap > 0 {
+            cap_scores.push(CpuScore { cpu: cpu_id, score: cap })
+        }
+        let cpufreq_dir = std.path.join_in(flavor, cpu_dir, "cpufreq")
+        let max_freq_path = std.path.join_in(flavor, cpufreq_dir, "cpuinfo_max_freq")
+        let freq_opt: Option<u64> = match topo_read_u64_file(max_freq_path) {
+            .Some(f) if f > 0 => .Some(f)
+            _ => topo_read_u64_file(std.path.join_in(flavor, cpufreq_dir, "scaling_max_freq"))
+        }
+        if freq_opt is .Some(freq) && freq > 0 {
+            freq_scores.push(CpuScore { cpu: cpu_id, score: freq })
+        }
+    }
+
+    if cap_scores.len() >= 2 {
+        return topo_partition_masks(cap_scores.view_of())
+    }
+    if freq_scores.len() >= 2 {
+        return topo_partition_masks(freq_scores.view_of())
+    }
+    .None
 }
 
 /// Return the asymmetric `Topology`, or `.None` when all CPUs have equal capacity (nothing to steer).

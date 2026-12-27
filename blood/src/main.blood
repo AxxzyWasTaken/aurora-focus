@@ -204,6 +204,7 @@ priv fn cli_cmd_run(
     if topology.is_none() {
         daemon_log("all CPUs have the same capacity: nothing to do")
     }
+    let cpu_masks = topo_read_cpu_masks(args.cpu_root)
 
     let enforcer = enf_new(cg, state_path)
     let _ = enf_recover(mut enforcer)
@@ -224,6 +225,7 @@ priv fn cli_cmd_run(
     match try daemon_open(move ctl, args.backend, args.platform_profile, args.cpu_root) {
         .Ok(d) => {
             let daemon = move d
+            daemon_set_cpu_masks(mut daemon, move cpu_masks)
             daemon_run(mut daemon)
         }
         .Err(e) => {

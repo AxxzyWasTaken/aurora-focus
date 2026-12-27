@@ -13,6 +13,7 @@ priv const DAEMON_TOKEN_BACKEND: u64 = 5
 priv const DAEMON_TOKEN_PW: u64 = 6
 
 priv const DAEMON_PPD_GET_TIMEOUT_MS: u64 = 5_000
+priv const DAEMON_THREAD_SWEEP_MS: u64 = 2_000
 priv const DAEMON_EINTR: i64 = 4
 priv const DAEMON_EAGAIN: i64 = 11
 
@@ -238,6 +239,9 @@ pub struct Daemon {
     priv pw_backoff: u64
     priv backend_backoff: u64
 
+    priv thread_aff: Option<ThreadAffTracker>
+    priv thread_snap: Option<Snapshot>
+
     priv running: bool
     priv cleaned_up: bool
     priv exit_code: u8
@@ -308,10 +312,46 @@ pub fn daemon_open(
         graph: .None
         pw_backoff: 2
         backend_backoff: 1
+        thread_aff: .None
+        thread_snap: .None
         running: true
         cleaned_up: false
         exit_code: 0
     }
+}
+
+/// Enable thread-level E-core / P-core affinity tracking using dynamically detected CPU masks.
+pub fn daemon_set_cpu_masks(mut d: Daemon, move masks: Option<CpuMasks>) {
+    d.thread_aff = match move masks {
+        .Some(m) => .Some(thread_aff_new(move m))
+        .None => .None
+    }
+}
+
+priv fn daemon_needs_backend(d: Daemon) -> bool {
+    ctrl_enforcing(d.ctl) || d.thread_aff.is_some()
+}
+
+priv fn daemon_sweep_threads(mut d: Daemon) needs { AfSys, std.sys.Fs, std.sys.Stdio } {
+    let .Some(tr0) = std.mem.take(mut d.thread_aff) else {
+        return
+    }
+    let tr = move tr0
+    if d.thread_snap is .Some(snap) {
+        thread_aff_sweep(mut tr, d.ctl.proc, d.ctl.cg, snap)
+    } else {
+        thread_aff_release_all(mut tr)
+    }
+    d.thread_aff = .Some(move tr)
+}
+
+priv fn daemon_release_threads(mut d: Daemon) needs { AfSys } {
+    let .Some(tr0) = std.mem.take(mut d.thread_aff) else {
+        return
+    }
+    let tr = move tr0
+    thread_aff_release_all(mut tr)
+    d.thread_aff = .Some(move tr)
 }
 
 priv fn daemon_stop(mut d: Daemon, code: u8) {
@@ -629,6 +669,10 @@ priv fn daemon_profile_changed(mut d: Daemon) needs { AfSys, std.sys.Env, std.sy
                 let joined = std.text.join(bad, ", ")
                 daemon_log("governor $joined keeps energy-aware scheduling off: caps are set but will not move work to the E cores")
             }
+            if d.backend.is_some() && d.ctl.snap.is_none() {
+                daemon_refresh(mut d, true)
+                return
+            }
         }
     }
     daemon_sync(mut d)
@@ -637,7 +681,7 @@ priv fn daemon_profile_changed(mut d: Daemon) needs { AfSys, std.sys.Env, std.sy
 // --- Compositor windows ------------------------------------------------------
 
 priv fn daemon_open_backend(mut d: Daemon) needs { AfSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    if d.backend.is_some() || !ctrl_enforcing(d.ctl) {
+    if d.backend.is_some() || !daemon_needs_backend(d) {
         return
     }
     let conn = backend_connect(d.backend_choice, d.ctl.runtime_dir)
@@ -694,6 +738,8 @@ priv fn daemon_on_backend_lost(mut d: Daemon) needs { AfSys, std.sys.Env, std.sy
         daemon_log("${backend_name(b)} went away")
     }
     daemon_close_backend(mut d)
+    d.thread_snap = .None
+    daemon_release_threads(mut d)
     ctrl_release(mut d.ctl)
     daemon_retry_backend(mut d)
     daemon_sync(mut d)
@@ -715,7 +761,7 @@ priv fn daemon_on_backend_readable(mut d: Daemon) needs { AfSys, std.sys.Env, st
 }
 
 priv fn daemon_refresh(mut d: Daemon, rescan: bool) needs { AfSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    if d.backend.is_none() || !ctrl_enforcing(d.ctl) {
+    if d.backend.is_none() || !daemon_needs_backend(d) {
         return
     }
     let .Some(b) = std.mem.take(mut d.backend) else {
@@ -742,11 +788,19 @@ priv fn daemon_refresh(mut d: Daemon, rescan: bool) needs { AfSys, std.sys.Env, 
     match move snap {
         .Some(s) => {
             d.backend_backoff = 1
-            ctrl_set_snapshot(mut d.ctl, move s, rescan)
+            d.thread_snap = .Some(s.clone())
+            if ctrl_enforcing(d.ctl) {
+                ctrl_set_snapshot(mut d.ctl, move s, rescan)
+            }
+            daemon_sweep_threads(mut d)
         }
         .None => {
-            // Not knowing what is on screen means nothing may stay capped.
-            ctrl_release(mut d.ctl)
+            // Not knowing what is on screen means nothing may stay capped or pinned.
+            d.thread_snap = .None
+            daemon_release_threads(mut d)
+            if ctrl_enforcing(d.ctl) {
+                ctrl_release(mut d.ctl)
+            }
         }
     }
     daemon_sync(mut d)
@@ -894,6 +948,9 @@ priv fn daemon_fire_due_timers(mut d: Daemon) needs { AfSys, std.sys.Env, std.sy
                 daemon_log("power-profiles-daemon: timed out")
                 daemon_set_ppd(mut d, .None)
             }
+        } else if name == "threads" {
+            daemon_sweep_threads(mut d)
+            daemon_sync(mut d)
         }
     }
 }
@@ -906,24 +963,45 @@ priv fn daemon_sync(mut d: Daemon) needs { AfSys, std.sys.Env, std.sys.Fs, std.s
     if !d.running {
         return
     }
-    if !ctrl_enforcing(d.ctl) {
+    if !daemon_needs_backend(d) {
         daemon_close_backend(mut d)
-        daemon_stop_audio(mut d)
+        d.thread_snap = .None
+        daemon_release_threads(mut d)
         let _ = try d.timers.cancel("backend")
-        let _ = try d.timers.cancel("pw")
         let _ = try d.timers.cancel("query")
+        let _ = try d.timers.cancel("threads")
         d.backend_backoff = 1
+    } else if d.backend.is_none() && !d.timers.has_timer("backend") {
+        daemon_open_backend(mut d)
+    }
+
+    if !ctrl_enforcing(d.ctl) {
+        daemon_stop_audio(mut d)
+        let _ = try d.timers.cancel("pw")
         d.pw_backoff = 2
     } else {
-        if d.backend.is_none() && !d.timers.has_timer("backend") {
-            daemon_open_backend(mut d)
-        }
         daemon_start_audio(mut d)
     }
 
     if enf_sink_take_fatal_error(mut d.ctl.enforcer).is_some() {
         daemon_stop(mut d, 1)
         return
+    }
+
+    let wants_threads: bool = if d.thread_aff.is_some() {
+        match d.thread_snap {
+            .Some(s) => !s.window_pids.is_empty()
+            .None => false
+        }
+    } else {
+        false
+    }
+    if wants_threads {
+        if !d.timers.has_timer("threads") {
+            let _ = try d.timers.schedule_once_ms("threads", DAEMON_THREAD_SWEEP_MS)
+        }
+    } else {
+        let _ = try d.timers.cancel("threads")
     }
 
     let desired_tick: Option<u64> = if ctrl_wants_tick(d.ctl) {
@@ -942,9 +1020,11 @@ pub fn daemon_cleanup(mut d: Daemon) needs { AfSys, std.sys.Fs, std.sys.Clock, s
         return
     }
     d.cleaned_up = true
-    // Release caps FIRST so nothing stays capped even if teardown blocks,
+    // Release caps and thread pins FIRST so nothing stays capped even if teardown blocks,
     // and so daemon_stop_audio()'s ctrl_set_audio(.None) sees snap == .None.
     ctrl_release(mut d.ctl)
+    d.thread_snap = .None
+    daemon_release_threads(mut d)
     daemon_close_backend(mut d)
     daemon_stop_audio(mut d)
     daemon_stop_file_monitor(mut d)

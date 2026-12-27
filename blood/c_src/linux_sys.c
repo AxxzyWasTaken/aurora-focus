@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -11,6 +12,7 @@
 #include <sys/file.h>
 #include <sys/inotify.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -410,4 +412,45 @@ int32_t af_sleep_ms(uint64_t ms) {
         return -errno;
     }
     return 0;
+}
+
+int32_t af_sched_setaffinity(int32_t tid, const uint32_t *cpus, uint64_t count) {
+    if (tid <= 0 || !cpus || count == 0) return -EINVAL;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (uint64_t i = 0; i < count; i++) {
+        if (cpus[i] < (uint32_t)CPU_SETSIZE) {
+            CPU_SET((int)cpus[i], &set);
+        }
+    }
+    if (CPU_COUNT(&set) == 0) return -EINVAL;
+    return sched_setaffinity((pid_t)tid, sizeof(set), &set) == 0 ? 0 : -errno;
+}
+
+int64_t af_sched_getaffinity(int32_t tid, uint32_t *out_cpus, uint64_t cap) {
+    if (tid <= 0) return -EINVAL;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity((pid_t)tid, sizeof(set), &set) != 0) {
+        return -(int64_t)errno;
+    }
+    uint64_t n = 0;
+    for (int c = 0; c < CPU_SETSIZE; c++) {
+        if (CPU_ISSET(c, &set)) {
+            if (out_cpus && n < cap) {
+                out_cpus[n] = (uint32_t)c;
+            }
+            n++;
+        }
+    }
+    return (int64_t)n;
+}
+
+int32_t af_raise_tid_nice(int32_t tid, int32_t min_nice) {
+    if (tid <= 0) return -EINVAL;
+    errno = 0;
+    int cur = getpriority(PRIO_PROCESS, (id_t)tid);
+    if (cur == -1 && errno != 0) return -errno;
+    if (cur >= min_nice) return 0;
+    return setpriority(PRIO_PROCESS, (id_t)tid, min_nice) == 0 ? 0 : -errno;
 }

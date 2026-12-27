@@ -196,3 +196,85 @@ priv fn proc_info(p: Proc, pid: i32) -> Option<ProcInfo> needs { std.sys.Fs } {
         cgroup: proc_cgroup(p, pid)
     })
 }
+
+priv fn proc_strip_line_end(s: str) -> str {
+    let end = s.len()
+    while end > 0 && (s.byte(end - 1) == '\n' || s.byte(end - 1) == '\r') {
+        end -= 1
+    }
+    let slice: view str = s[0..end]
+    slice.to_owned()
+}
+
+/// Return all numeric thread IDs listed under `/proc/<pid>/task`.
+pub fn proc_task_tids(p: Proc, pid: i32) -> Vec<i32> needs { std.sys.Fs } {
+    if pid <= 0 {
+        return []
+    }
+    let task_dir = proc_pid_file(p, pid, "task")
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(task_dir)?
+    } catch {
+        std.sys.IoError { .. } => return []
+    }
+    let tids: Vec<i32> = Vec.with_capacity(entries.len())
+    for entry in entries {
+        let parsed: Option<i32> = try {
+            .Some(std.num.parse_i32(entry.name)?)
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => .None
+        }
+        if parsed is .Some(tid) && tid > 0 {
+            tids.push(tid)
+        }
+    }
+    tids
+}
+
+/// Return the thread name from `/proc/<pid>/task/<tid>/comm` (preserving interior spaces),
+/// stripping only trailing newline bytes.
+pub fn proc_task_comm(p: Proc, pid: i32, tid: i32) -> Option<str> needs { std.sys.Fs } {
+    if pid <= 0 || tid <= 0 {
+        return .None
+    }
+    let flavor = std.path.host_flavor()
+    let task_dir = proc_pid_file(p, pid, "task")
+    let tid_dir = std.path.join_in(flavor, task_dir, "$tid")
+    let path = std.path.join_in(flavor, tid_dir, "comm")
+    let data: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let text = std.text.from_utf8_lossy(data.view_of())
+    .Some(proc_strip_line_end(text))
+}
+
+/// Return direct child PIDs listed in `/proc/<pid>/task/<tid>/children`, if readable.
+pub fn proc_task_children(p: Proc, pid: i32, tid: i32) -> Vec<i32> needs { std.sys.Fs } {
+    if pid <= 0 || tid <= 0 {
+        return []
+    }
+    let flavor = std.path.host_flavor()
+    let task_dir = proc_pid_file(p, pid, "task")
+    let tid_dir = std.path.join_in(flavor, task_dir, "$tid")
+    let path = std.path.join_in(flavor, tid_dir, "children")
+    let data: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return []
+    }
+    let text = std.text.from_utf8_lossy(data.view_of())
+    let out: Vec<i32> = []
+    for tok in std.text.split_whitespace(text) {
+        let parsed: Option<i32> = try {
+            .Some(std.num.parse_i32(tok)?)
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => .None
+        }
+        if parsed is .Some(child) && child > 0 {
+            out.push(child)
+        }
+    }
+    out
+}

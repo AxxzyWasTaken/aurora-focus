@@ -1,0 +1,225 @@
+// Unit tests for threads.blood, dynamic CpuMasks discovery, and /proc task scanning.
+
+test "thread classify comm covers Mesa reopt recover and 15-char edge cases" {
+    // Mesa hk:reopt variants (u_queue_init preserves "hk:reopt" + up to 4-char proc prefix)
+    assert thread_classify_comm("wine:hk:reopt0") == .BgShaderReopt
+    assert thread_classify_comm("wine:hk:reopt1") == .BgShaderReopt
+    assert thread_classify_comm("wine:hk:reopt2") == .BgShaderReopt
+    assert thread_classify_comm("wine:hk:reopt12") == .BgShaderReopt
+    assert thread_classify_comm("spot:hk:reopt0") == .BgShaderReopt
+    assert thread_classify_comm("stea:hk:reopt0") == .BgShaderReopt
+    assert thread_classify_comm("Subn:hk:reopt0") == .BgShaderReopt
+    assert thread_classify_comm("hk:reopt0") == .BgShaderReopt
+
+    // Mesa hk:recover variants (u_queue_init preserves "hk:recover" + up to 2-char proc prefix)
+    assert thread_classify_comm("wi:hk:recover0") == .BgShaderReopt
+    assert thread_classify_comm("wi:hk:recover1") == .BgShaderReopt
+    assert thread_classify_comm("sp:hk:recover0") == .BgShaderReopt
+    assert thread_classify_comm("st:hk:recover0") == .BgShaderReopt
+    assert thread_classify_comm("Su:hk:recover0") == .BgShaderReopt
+    assert thread_classify_comm("hk:recover0") == .BgShaderReopt
+}
+
+test "thread classify comm covers UE5 frame-critical game threads and 15-char truncations" {
+    assert thread_classify_comm("RenderThread") == .GameCritical
+    assert thread_classify_comm("RenderThread 0") == .GameCritical
+    assert thread_classify_comm("RenderThread 1") == .GameCritical
+    assert thread_classify_comm("RenderThread 12") == .GameCritical
+    assert thread_classify_comm("RHIThread") == .GameCritical
+    assert thread_classify_comm("RHIThread 0") == .GameCritical
+    // Linux 15-char PR_GET_NAME truncation of "RHIInterruptThread"
+    assert thread_classify_comm("RHIInterruptThr") == .GameCritical
+    assert thread_classify_comm("RHIInterrupt") == .GameCritical
+    assert thread_classify_comm("GameThread") == .GameCritical
+    assert thread_classify_comm("GameThread 0") == .GameCritical
+}
+
+test "thread classify comm leaves foreground compiles and non-game threads untouched" {
+    // Qt/desktop render thread must NOT match RenderThread
+    assert thread_classify_comm("QSGRenderThread") == .Untouched
+    // Foreground / non-reopt Mesa and DXVK/vkd3d shader threads must NOT be degraded
+    assert thread_classify_comm("wine:hk:rt0") == .Untouched
+    assert thread_classify_comm("st:hk_fs_mono0") == .Untouched
+    assert thread_classify_comm("wine:hk:twin0") == .Untouched
+    assert thread_classify_comm("dxvk-shader") == .Untouched
+    assert thread_classify_comm("vkd3d_shader") == .Untouched
+    assert thread_classify_comm("shader_compile") == .Untouched
+    assert thread_classify_comm("steam:disk$0") == .Untouched
+    assert thread_classify_comm("Chrome_IOThread") == .Untouched
+    assert thread_classify_comm("ThreadPoolForeg") == .Untouched
+    assert thread_classify_comm("FEXInterpreter") == .Untouched
+    assert thread_classify_comm("wineserver") == .Untouched
+    assert thread_classify_comm("") == .Untouched
+}
+
+test "topo read cpu masks detects J616C layout skips offline cpus and falls back to freq" {
+    provide { std.sys.MemFs() } {
+        // J616C M4 Max layout: cpu0 + cpu5..13 = 1024 (P-cores), cpu1..4 = 383 (E-cores).
+        for c in 0u32..14u32 {
+            std.sys.Fs.make_dir_all("/sys/j616c/cpu$c")?
+            let cap = if c >= 1 && c <= 4 { "383\n" } else { "1024\n" }
+            std.sys.write_text("/sys/j616c/cpu$c/cpu_capacity", cap)?
+        }
+        // Non-CPU directory under cpu_root must be ignored.
+        std.sys.Fs.make_dir_all("/sys/j616c/cpufreq/policy0")?
+
+        let .Some(masks) = topo_read_cpu_masks("/sys/j616c") else {
+            assert false
+            return
+        }
+        let exp_e: Vec<u32> = [1, 2, 3, 4]
+        let exp_p: Vec<u32> = [0, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+        assert masks.e_cpus == exp_e
+        assert masks.p_cpus == exp_p
+        assert masks.all_cpus.len() == 14
+
+        // Mask selection helper
+        assert thread_target_cpus(masks, .BgShaderReopt) == .Some(exp_e.clone())
+        assert thread_target_cpus(masks, .GameCritical) == .Some(exp_p.clone())
+        assert thread_target_cpus(masks, .Untouched) == .None
+
+        // Offline E-core (cpu2) is excluded from mask.
+        std.sys.write_text("/sys/j616c/cpu2/online", "0\n")?
+        let .Some(m_off) = topo_read_cpu_masks("/sys/j616c") else {
+            assert false
+            return
+        }
+        let exp_e_off: Vec<u32> = [1, 3, 4]
+        assert m_off.e_cpus == exp_e_off
+        assert m_off.p_cpus == exp_p
+
+        // Fallback to cpufreq/cpuinfo_max_freq when cpu_capacity is absent.
+        std.sys.Fs.make_dir_all("/sys/freq/cpu0/cpufreq")?
+        std.sys.Fs.make_dir_all("/sys/freq/cpu1/cpufreq")?
+        std.sys.Fs.make_dir_all("/sys/freq/cpu2/cpufreq")?
+        std.sys.write_text("/sys/freq/cpu0/cpufreq/cpuinfo_max_freq", "2592000\n")?
+        std.sys.write_text("/sys/freq/cpu1/cpufreq/cpuinfo_max_freq", "4512000\n")?
+        std.sys.write_text("/sys/freq/cpu2/cpufreq/cpuinfo_max_freq", "4512000\n")?
+        let .Some(mf) = topo_read_cpu_masks("/sys/freq") else {
+            assert false
+            return
+        }
+        let exp_fe: Vec<u32> = [0]
+        let exp_fp: Vec<u32> = [1, 2]
+        assert mf.e_cpus == exp_fe
+        assert mf.p_cpus == exp_fp
+
+        // Symmetric CPU returns None.
+        std.sys.Fs.make_dir_all("/sys/sym/cpu0")?
+        std.sys.Fs.make_dir_all("/sys/sym/cpu1")?
+        std.sys.write_text("/sys/sym/cpu0/cpu_capacity", "1024\n")?
+        std.sys.write_text("/sys/sym/cpu1/cpu_capacity", "1024\n")?
+        assert topo_read_cpu_masks("/sys/sym") == .None
+    }
+}
+
+priv fn tt_add_task(proc_root: str, pid: i32, tid: i32, comm: str, children: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "$proc_root/$pid/task/$tid"
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text("$dir/comm", "$comm\n")?
+    if !children.is_empty() {
+        std.sys.write_text("$dir/children", children)?
+    }
+}
+
+test "thread aff plan separates visible game critical threads hidden reopt and ignores non-games" {
+    provide { std.sys.MemFs() } {
+        let prefix = "/user.slice/user-1001.slice/user@1001.service/app.slice"
+        let cg_root = "/cg$prefix"
+        let proc_root = "/proc"
+        let game_unit = "app-steam-subnautica2.scope"
+        let bg_unit = "app-steam-client.scope"
+        let browser_unit = "app-helium.scope"
+
+        std.sys.Fs.make_dir_all("$cg_root/$game_unit")?
+        std.sys.Fs.make_dir_all("$cg_root/$bg_unit")?
+        std.sys.Fs.make_dir_all("$cg_root/$browser_unit")?
+
+        // Visible game launcher PID 1000 spawns child game process PID 1050.
+        std.sys.write_text("$cg_root/$game_unit/cgroup.procs", "1000\n1050\n")?
+        std.sys.Fs.make_dir_all("$proc_root/1000")?
+        std.sys.write_text("$proc_root/1000/cgroup", "0::$prefix/$game_unit\n")?
+        tt_add_task(proc_root, 1000, 1000, "reaper", "1050")?
+
+        std.sys.Fs.make_dir_all("$proc_root/1050")?
+        std.sys.write_text("$proc_root/1050/cgroup", "0::$prefix/$game_unit\n")?
+        tt_add_task(proc_root, 1050, 1051, "wine:hk:reopt0", "")?
+        tt_add_task(proc_root, 1050, 1052, "wine:hk:reopt1", "")?
+        tt_add_task(proc_root, 1050, 1053, "wi:hk:recover0", "")?
+        tt_add_task(proc_root, 1050, 1054, "RenderThread 0", "")?
+        tt_add_task(proc_root, 1050, 1055, "RHIThread", "")?
+        tt_add_task(proc_root, 1050, 1056, "RHIInterruptThr", "")?
+        tt_add_task(proc_root, 1050, 1057, "GameThread", "")?
+        tt_add_task(proc_root, 1050, 1058, "dxvk-shader", "")?
+        tt_add_task(proc_root, 1050, 1059, "FEXInterpreter", "")?
+
+        // Hidden game/Steam window PID 2000 (not visible): reopt -> E-cores, RenderThread NOT pinned to P-cores!
+        std.sys.write_text("$cg_root/$bg_unit/cgroup.procs", "2000\n2050\n")?
+        std.sys.Fs.make_dir_all("$proc_root/2000")?
+        std.sys.write_text("$proc_root/2000/cgroup", "0::$prefix/$bg_unit\n")?
+        tt_add_task(proc_root, 2000, 2001, "stea:hk:reopt0", "")?
+        std.sys.Fs.make_dir_all("$proc_root/2050")?
+        std.sys.write_text("$proc_root/2050/cgroup", "0::$prefix/$bg_unit\n")?
+        tt_add_task(proc_root, 2050, 2051, "st:hk:recover0", "")?
+        tt_add_task(proc_root, 2050, 2052, "RenderThread 0", "")?
+
+        // Visible desktop/browser window PID 3000: QSGRenderThread & Chrome_IOThread untouched!
+        std.sys.write_text("$cg_root/$browser_unit/cgroup.procs", "3000\n")?
+        std.sys.Fs.make_dir_all("$proc_root/3000")?
+        std.sys.write_text("$proc_root/3000/cgroup", "0::$prefix/$browser_unit\n")?
+        tt_add_task(proc_root, 3000, 3001, "QSGRenderThread", "")?
+        tt_add_task(proc_root, 3000, 3002, "Chrome_IOThread", "")?
+
+        // Unrelated system process PID 9000 (not in any window): never scanned!
+        std.sys.Fs.make_dir_all("$proc_root/9000")?
+        tt_add_task(proc_root, 9000, 9001, "wine:hk:reopt0", "")?
+        tt_add_task(proc_root, 9000, 9002, "RenderThread 0", "")?
+
+        let entries: Vec<WindowEntry> = [
+            WindowEntry { wid: "w1", pid: 1000, visible: true },
+            WindowEntry { wid: "w2", pid: 2000, visible: false },
+            WindowEntry { wid: "w3", pid: 3000, visible: true },
+        ]
+        let snap = make_snapshot(entries.view_of())
+        let plan = thread_aff_plan(proc_new(proc_root), cg_new(cg_root, prefix), snap)
+
+        // Visible game reopt/recover -> BgShaderReopt (E-cores)
+        assert plan.roles.lookup(1051) == .Some(.BgShaderReopt)
+        assert plan.roles.lookup(1052) == .Some(.BgShaderReopt)
+        assert plan.roles.lookup(1053) == .Some(.BgShaderReopt)
+        // Visible game frame-critical threads -> GameCritical (P-cores)
+        assert plan.roles.lookup(1054) == .Some(.GameCritical)
+        assert plan.roles.lookup(1055) == .Some(.GameCritical)
+        assert plan.roles.lookup(1056) == .Some(.GameCritical)
+        assert plan.roles.lookup(1057) == .Some(.GameCritical)
+        // Foreground shader compiles & FEX main -> untouched
+        assert !plan.roles.contains(1058)
+        assert !plan.roles.contains(1059)
+
+        // Hidden window reopt/recover -> still confined to E-cores; hidden RenderThread NOT pinned to P-cores
+        assert plan.roles.lookup(2001) == .Some(.BgShaderReopt)
+        assert plan.roles.lookup(2051) == .Some(.BgShaderReopt)
+        assert !plan.roles.contains(2052)
+
+        // Non-game desktop/browser threads -> untouched
+        assert !plan.roles.contains(3001)
+        assert !plan.roles.contains(3002)
+
+        // Non-window process -> never scanned
+        assert !plan.roles.contains(9001)
+        assert !plan.roles.contains(9002)
+    }
+}
+
+test "AfSys sched_getaffinity works on self and rejects invalid tid" {
+    provide { AfSys } {
+        let self_pid = AfSys.getpid()
+        let buf: [u32; 1024] = [0u32; 1024]
+        let n = AfSys.sched_getaffinity(self_pid, mut buf)
+        assert n > 0
+        let bad = AfSys.sched_getaffinity(-1, mut buf)
+        assert bad < 0
+        let bad_nice = AfSys.raise_tid_nice(-1, 10)
+        assert bad_nice < 0
+    }
+}

@@ -1,0 +1,332 @@
+// Thread-level CPU affinity enforcement for asymmetric (P-core / E-core) systems:
+// - Confines Mesa background shader recompiler/recovery threads (`*hk:reopt*`, `*hk:recover*`)
+//   to E-cores (plus nice >= 10, preserving higher nice values like +19).
+// - Pins frame-critical foreground game threads (`RenderThread*`, `RHIThread*`,
+//   `RHIInterrupt*`, `GameThread*`) to P-cores while their window is visible.
+// - Leaves non-game apps and foreground shader compiles untouched, and restores
+//   original CPU masks on unfocus or daemon exit.
+
+/// Minimum nice value applied to background shader recompiler threads (never lowers nice).
+pub const THREAD_REOPT_MIN_NICE: i32 = 10
+
+priv const THREAD_MAX_TREE_DEPTH: u64 = 6
+priv const THREAD_MAX_SCAN_PIDS: u64 = 256
+priv const THREAD_AFF_BUF_CAP: u64 = 1024
+
+/// Scheduling role assigned to an individual OS thread based on its `/proc/.../comm`.
+@derive(Copy, Eq, Show)
+pub enum ThreadRole {
+    /// Background Mesa Tier-1 shader reoptimizer/recovery worker -> E-cores.
+    BgShaderReopt
+    /// Frame-critical foreground game thread -> P-cores while visible.
+    GameCritical
+    /// All other threads (including foreground shader compiles & desktop apps).
+    Untouched
+}
+
+/// Classify a Linux thread `comm` (up to 15 bytes, `PR_GET_NAME`) into a scheduling role.
+///
+/// Mesa's `util_queue_init()` preserves the full queue name (`hk:reopt` = 8 chars,
+/// `hk:recover` = 10 chars) and truncates only the process prefix, so every worker
+/// `comm` (e.g. `wine:hk:reopt0`, `wi:hk:recover0`, `stea:hk:reopt0`, `hk:reopt0`)
+/// contains `"hk:reopt"` or `"hk:recover"`.
+///
+/// Frame-critical UE5 game thread names use exact `starts_with` prefixes so unrelated
+/// desktop threads like `QSGRenderThread` never match.
+pub fn thread_classify_comm(comm: str) -> ThreadRole {
+    if comm.is_empty() {
+        return .Untouched
+    }
+    if comm.contains("hk:reopt") || comm.contains("hk:recover") {
+        return .BgShaderReopt
+    }
+    if comm.starts_with("RenderThread")
+        || comm.starts_with("RHIThread")
+        || comm.starts_with("RHIInterrupt")
+        || comm.starts_with("GameThread")
+    {
+        return .GameCritical
+    }
+    .Untouched
+}
+
+/// Return the target CPU list for `role`, or `.None` when the thread should be left alone.
+pub fn thread_target_cpus(masks: CpuMasks, role: ThreadRole) -> Option<Vec<u32>> {
+    match role {
+        .BgShaderReopt => if masks.e_cpus.is_empty() { .None } else { .Some(masks.e_cpus.clone()) }
+        .GameCritical => if masks.p_cpus.is_empty() { .None } else { .Some(masks.p_cpus.clone()) }
+        .Untouched => .None
+    }
+}
+
+/// Desired per-thread affinity plan computed from a window snapshot.
+pub struct ThreadSweepPlan {
+    pub roles: Map<i32, ThreadRole>
+    pub comms: Map<i32, str>
+}
+
+priv fn thread_expand_pid_tree(
+    proc: Proc,
+    cg: Cgroups,
+    roots: Set<i32>,
+    mut out: Set<i32>,
+) needs { std.sys.Fs } {
+    let queue: Vec<i32> = Vec.with_capacity(roots.len())
+    let depths: Vec<u64> = Vec.with_capacity(roots.len())
+    let seen_units: Set<str> = Set.new()
+
+    for pid in roots.items_view() {
+        if pid > 1 && out.len() < THREAD_MAX_SCAN_PIDS && !out.contains(pid) {
+            out.insert(pid)
+            queue.push(pid)
+            depths.push(0)
+        }
+        // Include sibling/helper processes in the same steerable `app.slice` unit
+        // (never scans `session.slice` or `never_touched` units).
+        if proc_pid_unit(proc, pid, cg) is .Some(unit) && !seen_units.contains(unit) {
+            seen_units.insert(unit.clone())
+            let unit_pids = cg_pids(cg, unit)
+            for upid in unit_pids {
+                if upid > 1 && out.len() < THREAD_MAX_SCAN_PIDS && !out.contains(upid) {
+                    out.insert(upid)
+                    queue.push(upid)
+                    depths.push(0)
+                }
+            }
+        }
+    }
+
+    let head: u64 = 0
+    while head < queue.len() && out.len() < THREAD_MAX_SCAN_PIDS {
+        let pid = queue[head]
+        let depth = depths[head]
+        head += 1
+        if depth >= THREAD_MAX_TREE_DEPTH {
+            continue
+        }
+        let tids = proc_task_tids(proc, pid)
+        for tid in tids {
+            let kids = proc_task_children(proc, pid, tid)
+            for child in kids {
+                if child > 1 && out.len() < THREAD_MAX_SCAN_PIDS && !out.contains(child) {
+                    out.insert(child)
+                    queue.push(child)
+                    depths.push(depth + 1)
+                }
+            }
+        }
+    }
+}
+
+/// Compute desired thread roles across the focused/visible and tracked window process trees
+/// without scanning unrelated system processes.
+pub fn thread_aff_plan(
+    proc: Proc,
+    cg: Cgroups,
+    snap: Snapshot,
+) -> ThreadSweepPlan needs { std.sys.Fs } {
+    let visible_pids: Set<i32> = Set.new()
+    thread_expand_pid_tree(proc, cg, snap.visible_pids, mut visible_pids)
+
+    let all_pids: Set<i32> = visible_pids.clone()
+    let hidden_roots: Set<i32> = Set.new()
+    for pid in snap.window_pids.items_view() {
+        if !snap.visible_pids.contains(pid) {
+            hidden_roots.insert(pid)
+        }
+    }
+    if !hidden_roots.is_empty() {
+        thread_expand_pid_tree(proc, cg, hidden_roots, mut all_pids)
+    }
+
+    let roles: Map<i32, ThreadRole> = Map.new()
+    let comms: Map<i32, str> = Map.new()
+
+    for pid in all_pids.items_view() {
+        let is_visible = visible_pids.contains(pid)
+        let tids = proc_task_tids(proc, pid)
+        for tid in tids {
+            let .Some(comm) = proc_task_comm(proc, pid, tid) else { continue }
+            let role = thread_classify_comm(comm)
+            match role {
+                .BgShaderReopt => {
+                    roles.insert(tid, .BgShaderReopt)
+                    comms.insert(tid, move comm)
+                }
+                .GameCritical => {
+                    if is_visible {
+                        roles.insert(tid, .GameCritical)
+                        comms.insert(tid, move comm)
+                    }
+                }
+                .Untouched => {}
+            }
+        }
+    }
+
+    ThreadSweepPlan {
+        roles: move roles
+        comms: move comms
+    }
+}
+
+/// Saved original affinity mask for a thread currently pinned by `aurora-focus`.
+@derive(Eq, Show)
+pub struct PinnedThread {
+    pub role: ThreadRole
+    pub orig_cpus: Vec<u32>
+}
+
+/// Stateful thread-affinity tracker that applies E-core / P-core masks and restores
+/// original masks cleanly when windows unfocus or the daemon exits.
+pub struct ThreadAffTracker {
+    pub masks: CpuMasks
+    pub pinned: Map<i32, PinnedThread>
+}
+
+/// Create a new `ThreadAffTracker` using dynamically detected `masks`.
+pub fn thread_aff_new(move masks: CpuMasks) -> ThreadAffTracker {
+    ThreadAffTracker {
+        masks: move masks
+        pinned: Map.new()
+    }
+}
+
+priv fn thread_read_affinity(tid: i32) -> Option<Vec<u32>> needs { AfSys } {
+    let buf: [u32; 1024] = [0u32; 1024]
+    let n = AfSys.sched_getaffinity(tid, mut buf)
+    if n <= 0 {
+        return .None
+    }
+    let count: u64 = if n.to_u64() > THREAD_AFF_BUF_CAP { THREAD_AFF_BUF_CAP } else { n.to_u64() }
+    let out: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(buf[i])
+    }
+    .Some(move out)
+}
+
+priv fn thread_cpus_equal(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn thread_role_label(role: ThreadRole) -> str {
+    match role {
+        .BgShaderReopt => "E-cores"
+        .GameCritical => "P-cores"
+        .Untouched => "untouched"
+    }
+}
+
+/// Apply `plan` to live threads via `sched_setaffinity` / `setpriority`, restoring any
+/// previously pinned threads that are no longer desired.
+pub fn thread_aff_apply_plan(
+    mut tr: ThreadAffTracker,
+    plan: ThreadSweepPlan,
+) needs { AfSys, std.sys.Stdio } {
+    // 1. Restore and remove any previously pinned TIDs that are no longer in `plan`.
+    let to_restore: Vec<i32> = []
+    for tid in tr.pinned.keys_view() {
+        if !plan.roles.contains(tid) {
+            to_restore.push(tid)
+        }
+    }
+    for tid in to_restore {
+        if tr.pinned.remove(tid) is .Some(prev) {
+            if !prev.orig_cpus.is_empty() {
+                let _ = AfSys.sched_setaffinity(tid, prev.orig_cpus.view_of())
+            }
+        }
+    }
+
+    // 2. Apply desired masks to matched threads.
+    for tid in plan.roles.keys_view() {
+        let .Some(role) = plan.roles.lookup(tid) else { continue }
+        let .Some(target) = thread_target_cpus(tr.masks, role) else { continue }
+        let comm: str = match plan.comms.get_view(tid) {
+            .Some(c) => c.to_owned()
+            .None => "?"
+        }
+
+        let prev_role: Option<ThreadRole> = match tr.pinned.get_view(tid) {
+            .Some(p) => .Some(p.role)
+            .None => .None
+        }
+
+        match prev_role {
+            .None => {
+                let .Some(orig) = thread_read_affinity(tid) else { continue }
+                let need_set = !thread_cpus_equal(orig.view_of(), target.view_of())
+                if need_set {
+                    let rc = AfSys.sched_setaffinity(tid, target.view_of())
+                    if rc < 0 {
+                        continue
+                    }
+                }
+                if role == .BgShaderReopt {
+                    let _ = AfSys.raise_tid_nice(tid, THREAD_REOPT_MIN_NICE)
+                }
+                tr.pinned.insert(tid, PinnedThread { role: role, orig_cpus: move orig })
+                daemon_log("thread $tid ($comm) -> ${thread_role_label(role)}")
+            }
+            .Some(old_role) => {
+                let cur_opt = thread_read_affinity(tid)
+                let .Some(cur) = cur_opt else {
+                    let _ = tr.pinned.remove(tid)
+                    continue
+                }
+                if old_role != role || !thread_cpus_equal(cur.view_of(), target.view_of()) {
+                    let rc = AfSys.sched_setaffinity(tid, target.view_of())
+                    if rc < 0 {
+                        let _ = tr.pinned.remove(tid)
+                        continue
+                    }
+                    if old_role != role {
+                        if tr.pinned.remove(tid) is .Some(prev) {
+                            let updated = PinnedThread { role: role, orig_cpus: move prev.orig_cpus }
+                            tr.pinned.insert(tid, move updated)
+                        }
+                        daemon_log("thread $tid ($comm) -> ${thread_role_label(role)}")
+                    }
+                }
+                if role == .BgShaderReopt {
+                    let _ = AfSys.raise_tid_nice(tid, THREAD_REOPT_MIN_NICE)
+                }
+            }
+        }
+    }
+}
+
+/// Sweep `snap` and apply thread-level E-core / P-core affinity masks.
+pub fn thread_aff_sweep(
+    mut tr: ThreadAffTracker,
+    proc: Proc,
+    cg: Cgroups,
+    snap: Snapshot,
+) needs { std.sys.Fs, std.sys.Stdio, AfSys } {
+    let plan = thread_aff_plan(proc, cg, snap)
+    thread_aff_apply_plan(mut tr, plan)
+}
+
+/// Restore original CPU affinity masks for every thread pinned by this tracker.
+pub fn thread_aff_release_all(mut tr: ThreadAffTracker) needs { AfSys } {
+    let tids: Vec<i32> = Vec.with_capacity(tr.pinned.len())
+    for tid in tr.pinned.keys_view() {
+        tids.push(tid)
+    }
+    for tid in tids {
+        if tr.pinned.remove(tid) is .Some(prev) {
+            if !prev.orig_cpus.is_empty() {
+                let _ = AfSys.sched_setaffinity(tid, prev.orig_cpus.view_of())
+            }
+        }
+    }
+}
