@@ -29,12 +29,12 @@ pub fn load_clear(mut lt: LoadTracker) {
 }
 
 /// Number of currently tracked units.
-pub fn load_len(lt: LoadTracker) -> u64 {
+priv fn load_len(lt: LoadTracker) -> u64 {
     lt.units.len()
 }
 
 /// Return `true` if no units are currently tracked.
-pub fn load_is_empty(lt: LoadTracker) -> bool {
+priv fn load_is_empty(lt: LoadTracker) -> bool {
     lt.units.len() == 0
 }
 
@@ -104,7 +104,7 @@ priv fn load_step_unit(s: UnitLoad, now: f64, usec: Option<u64>, exit_cores: f64
 }
 
 /// Follow exactly `units`, starting newly tracked units from a fresh baseline via `usage`.
-pub fn load_track(mut lt: LoadTracker, units: [str], now: f64, usage: str -> Option<u64>) {
+priv fn load_track(mut lt: LoadTracker, units: [str], now: f64, usage: str -> Option<u64>) {
     let next: Map<str, UnitLoad> = Map.with_capacity(units.len())
     for unit in units {
         match lt.units.remove(unit) {
@@ -137,7 +137,7 @@ priv fn load_sorted_keys(lt: LoadTracker) -> Vec<str> {
 }
 
 /// Take one sample of every tracked unit via `usage`; returns sorted units whose promoted state flipped.
-pub fn load_sample(mut lt: LoadTracker, now: f64, usage: str -> Option<u64>) -> Vec<str> {
+priv fn load_sample(mut lt: LoadTracker, now: f64, usage: str -> Option<u64>) -> Vec<str> {
     let changed: Vec<str> = []
     let keys = load_sorted_keys(lt)
     for unit in keys {

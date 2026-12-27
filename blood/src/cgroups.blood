@@ -435,7 +435,7 @@ pub fn cg_ident(cg: Cgroups, rel: str) -> Option<u64> needs { std.sys.Fs } {
 }
 
 /// Return `true` if `rel` exists under `app.slice`.
-pub fn cg_exists(cg: Cgroups, rel: str) -> bool needs { std.sys.Fs } {
+priv fn cg_exists(cg: Cgroups, rel: str) -> bool needs { std.sys.Fs } {
     try {
         std.sys.Fs.exists(cg_unit_path(cg, rel))?
     } catch {
@@ -444,7 +444,7 @@ pub fn cg_exists(cg: Cgroups, rel: str) -> bool needs { std.sys.Fs } {
 }
 
 /// Return `true` if the unit directory exists (same check as `cg_ident(cg, rel).is_some()`).
-pub fn cg_unit_exists(cg: Cgroups, rel: str) -> bool needs { std.sys.Fs } {
+priv fn cg_unit_exists(cg: Cgroups, rel: str) -> bool needs { std.sys.Fs } {
     cg_ident(cg, rel).is_some()
 }
 
@@ -566,7 +566,7 @@ pub fn cg_cpu_usage_us(cg: Cgroups, rel: str) -> Option<u64> needs { std.sys.Fs 
 }
 
 /// Alias matching Python's `Cgroups.usage_usec`.
-pub fn cg_usage_usec(cg: Cgroups, rel: str) -> Option<u64> needs { std.sys.Fs } {
+priv fn cg_usage_usec(cg: Cgroups, rel: str) -> Option<u64> needs { std.sys.Fs } {
     cg_cpu_usage_us(cg, rel)
 }
 

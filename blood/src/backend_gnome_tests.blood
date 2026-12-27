@@ -320,14 +320,14 @@ test "gnome full lifecycle spoof rejection extension toggle and shell vanish" {
         assert gnome_test_wait_bus_ready(addr)
 
         // Without GNOME Shell on the bus, connect returns .None.
-        assert GnomeBackend.connect_on_address(td.path(), addr, .Some("wayland"))?.is_none()
+        assert gnome_connect_on_address(td.path(), addr, .Some("wayland"))?.is_none()
 
         let mock = gnome_test_spawn_mock(sock_path, true, r#"[[1, 100, true], [2, 200, false]]"#)?
         defer gnome_test_stop_child(move mock)
         let out_buf = std.bytes.Bytes.new()
         assert gnome_test_read_line(mut mock, mut out_buf) == .Some("READY")
 
-        let .Some(g) = GnomeBackend.connect_on_address(td.path(), addr, .Some("wayland"))? else {
+        let .Some(g) = gnome_connect_on_address(td.path(), addr, .Some("wayland"))? else {
             assert false
             return
         }
@@ -348,7 +348,7 @@ test "gnome full lifecycle spoof rejection extension toggle and shell vanish" {
         assert snap0.visible_ids.contains("1")
 
         // Spoofed unicast Changed signal from unauthorized peer must be ignored!
-        let .Some(target_unique) = g.unique_name() else {
+        let .Some(target_unique) = gnome_unique_name(g) else {
             g.close()
             assert false
             return
@@ -438,10 +438,10 @@ test "gnome extension missing x11 fallback vs wayland zero polling wait" {
         assert gnome_test_read_line(mut mock, mut out_buf) == .Some("READY")
 
         // Under X11 without extension, returns .None so the X11 backend can take over.
-        assert GnomeBackend.connect_on_address(td.path(), addr, .Some("x11"))?.is_none()
+        assert gnome_connect_on_address(td.path(), addr, .Some("x11"))?.is_none()
 
         // Under Wayland without extension, stays connected with .None snapshot and waits.
-        let .Some(g) = GnomeBackend.connect_on_address(td.path(), addr, .Some("wayland"))? else {
+        let .Some(g) = gnome_connect_on_address(td.path(), addr, .Some("wayland"))? else {
             assert false
             return
         }

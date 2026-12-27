@@ -30,4 +30,9 @@ pub extern service AfSys {
     fn unlink(path: [u8]) -> i32 = "af_unlink"
     fn rename(src: [u8], dst: [u8]) -> i32 = "af_rename"
     fn kill_zero(pid: i32) -> i32 = "af_kill_zero"
+    fn flock_open(path: [u8]) -> i32 = "af_flock_open"
+    fn spawn_pw_dump(monitor: i32, mut out_pid: i32, mut out_fd: i32) -> i32 = "af_spawn_pw_dump"
+    fn child_kill_wait(pid: i32) -> i32 = "af_child_kill_wait"
+    fn child_try_wait(pid: i32, mut out_status: i32) -> i32 = "af_child_try_wait"
+    fn sleep_ms(ms: u64) -> i32 = "af_sleep_ms"
 }

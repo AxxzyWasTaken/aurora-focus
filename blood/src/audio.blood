@@ -81,7 +81,7 @@ pub fn audio_graph_new() -> AudioGraph {
 }
 
 /// Pending unparsed bytes buffered across chunk boundaries.
-pub fn audio_graph_buffered_len(g: AudioGraph) -> u64 {
+priv fn audio_graph_buffered_len(g: AudioGraph) -> u64 {
     g.buf.len()
 }
 
@@ -297,7 +297,7 @@ pub fn audio_graph_active(g: AudioGraph) -> Set<AudioClient> {
 }
 
 /// Extract the set of non-null host PIDs from a set of active `AudioClient`s.
-pub fn audio_active_pids(clients: Set<AudioClient>) -> Set<i32> {
+priv fn audio_active_pids(clients: Set<AudioClient>) -> Set<i32> {
     let out: Set<i32> = Set.new()
     for client in clients.items_view() {
         if client.pid is .Some(pid) {
@@ -308,7 +308,7 @@ pub fn audio_active_pids(clients: Set<AudioClient>) -> Set<i32> {
 }
 
 /// Run `pw-dump --no-colors` once with a millisecond timeout and return raw stdout bytes.
-pub fn audio_run_pw_dump_once(timeout_ms: u64) -> Vec<u8> needs { std.sys.Process } fails { AudioError } {
+priv fn audio_run_pw_dump_once(timeout_ms: u64) -> Vec<u8> needs { std.sys.Process } fails { AudioError } {
     let cmd = std.sys.command("pw-dump")
     std.sys.arg(mut cmd, "--no-colors")
     cmd.stderr = std.sys.Stream.Null

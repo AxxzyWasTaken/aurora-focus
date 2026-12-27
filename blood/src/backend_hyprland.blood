@@ -116,7 +116,7 @@ pub fn hypr_event_parser_new() -> HyprEventParser {
 }
 
 /// Buffered partial-line bytes waiting for the next newline.
-pub fn hypr_event_parser_buffered_len(p: HyprEventParser) -> u64 {
+priv fn hypr_event_parser_buffered_len(p: HyprEventParser) -> u64 {
     p.rest.len()
 }
 

@@ -357,14 +357,14 @@ test "kwin full lifecycle spoof rejection vanish and crash cleanup" {
         assert kwin_test_wait_bus_ready(addr)
 
         // Without KWin on the bus, connect returns .None.
-        assert KWinBackend.connect_on_address(runtime, addr)?.is_none()
+        assert kwin_connect_on_address(runtime, addr)?.is_none()
 
         let mock = kwin_test_spawn_mock(sock_path, "normal", r#"[["a", 100, true], ["b", 200, false]]"#)?
         defer kwin_test_stop_child(move mock)
         let out_buf = std.bytes.Bytes.new()
         assert kwin_test_read_line(mut mock, mut out_buf) == .Some("READY")
 
-        let .Some(kw) = KWinBackend.connect_on_address(runtime, addr)? else {
+        let .Some(kw) = kwin_connect_on_address(runtime, addr)? else {
             assert false
             return
         }
@@ -388,7 +388,7 @@ test "kwin full lifecycle spoof rejection vanish and crash cleanup" {
         assert snap0.visible_ids.contains("a")
 
         // Spoofed sender calls Update: must receive empty MethodReturn AND be ignored!
-        let .Some(target_unique) = kw.unique_name() else {
+        let .Some(target_unique) = kwin_unique_name(kw) else {
             kw.close()
             assert false
             return
@@ -477,7 +477,7 @@ test "kwin full lifecycle spoof rejection vanish and crash cleanup" {
         assert kwin_test_read_line(mut mock, mut out_buf) == .Some("unloadScript aurora-focus-99999")
 
         // Reconnect and kill KWin -> NameOwnerChanged vanish -> BackendChange.Lost.
-        let .Some(kw2) = KWinBackend.connect_on_address(runtime, addr)? else {
+        let .Some(kw2) = kwin_connect_on_address(runtime, addr)? else {
             assert false
             return
         }
@@ -506,7 +506,7 @@ test "kwin loadScript returning negative cleans up temp file" {
         let out_buf = std.bytes.Bytes.new()
         assert kwin_test_read_line(mut mock, mut out_buf) == .Some("READY")
 
-        let res = try KWinBackend.connect_on_address(runtime, addr)
+        let res = try kwin_connect_on_address(runtime, addr)
         assert res is .Err(e) && e.detail.contains("did not load the script")
         assert kwin_leftover_scripts(runtime).is_empty()
     }

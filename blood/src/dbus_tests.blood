@@ -153,23 +153,23 @@ test "dbus wire encoder and decoder all basic types and alignment" {
 
     let enc = DbusEncoder.new()
     enc.write_byte(0x7f)
-    enc.write_i16(-1234)
-    enc.write_u16(54321)
-    enc.write_bool(true)
-    enc.write_i32(-999_999)
+    dbus_enc_write_i16(mut enc, -1234)
+    dbus_enc_write_u16(mut enc, 54321)
+    dbus_enc_write_bool(mut enc, true)
+    dbus_enc_write_i32(mut enc, -999_999)
     enc.write_u32(3_000_000_000)
-    enc.write_i64(-9_000_000_000_000)
-    enc.write_u64(18_000_000_000_000)
-    enc.write_f64(3.25)
+    dbus_enc_write_i64(mut enc, -9_000_000_000_000)
+    dbus_enc_write_u64(mut enc, 18_000_000_000_000)
+    dbus_enc_write_f64(mut enc, 3.25)
     enc.write_string("hello")
     enc.write_object_path("/org/example/Obj")
     enc.write_signature("a{sv}")
     enc.write_struct { s =>
         s.write_byte(42)
-        s.write_u64(0x1122_3344_5566_7788)
+        dbus_enc_write_u64(mut s, 0x1122_3344_5566_7788)
         s.write_string("nested")
     }
-    enc.write_variant("i") { v => v.write_i32(-77) }
+    enc.write_variant("i") { v => dbus_enc_write_i32(mut v, -77) }
 
     let sig = "ynqbiuxtdsog(yts)v"
     let wire = dbus_encode_message(
@@ -203,23 +203,23 @@ test "dbus wire encoder and decoder all basic types and alignment" {
 
     let vals = frame.msg.decode_body()?
     assert vals.len() == 14
-    assert vals[0].as_u8() == .Some(0x7f)
-    assert vals[1].as_i16() == .Some(-1234)
-    assert vals[2].as_u16() == .Some(54321)
-    assert vals[3].as_bool() == .Some(true)
-    assert vals[4].as_i32() == .Some(-999_999)
+    assert dbus_val_as_u8(vals[0]) == .Some(0x7f)
+    assert dbus_val_as_i16(vals[1]) == .Some(-1234)
+    assert dbus_val_as_u16(vals[2]) == .Some(54321)
+    assert dbus_val_as_bool(vals[3]) == .Some(true)
+    assert dbus_val_as_i32(vals[4]) == .Some(-999_999)
     assert vals[5].as_u32() == .Some(3_000_000_000)
-    assert vals[6].as_i64() == .Some(-9_000_000_000_000)
-    assert vals[7].as_u64() == .Some(18_000_000_000_000)
-    assert vals[8].as_f64() == .Some(3.25)
+    assert dbus_val_as_i64(vals[6]) == .Some(-9_000_000_000_000)
+    assert dbus_val_as_u64(vals[7]) == .Some(18_000_000_000_000)
+    assert dbus_val_as_f64(vals[8]) == .Some(3.25)
     assert vals[9].as_str() == .Some("hello")
     assert vals[10].as_str() == .Some("/org/example/Obj")
     assert vals[11].as_str() == .Some("a{sv}")
-    assert vals[13].as_i32() == .Some(-77)
+    assert dbus_val_as_i32(vals[13]) == .Some(-77)
     if vals[12] is .Struct(fields) {
         assert fields.len() == 3
-        assert fields[0].as_u8() == .Some(42)
-        assert fields[1].as_u64() == .Some(0x1122_3344_5566_7788)
+        assert dbus_val_as_u8(fields[0]) == .Some(42)
+        assert dbus_val_as_u64(fields[1]) == .Some(0x1122_3344_5566_7788)
         assert fields[2].as_str() == .Some("nested")
     } else {
         assert false
@@ -232,7 +232,7 @@ test "dbus empty dict array alignment after length prefix" {
     enc.write_string(DBUS_PPD_DEST)
     enc.write_array(8) { _ => {} }
     let inv: [str; 1] = ["InvalidProp"]
-    enc.write_string_array(inv)
+    dbus_enc_write_string_array(mut enc, inv)
 
     let wire = dbus_encode_message(
         .Signal,
@@ -351,10 +351,10 @@ test "dbus big endian decoder complex variants and partial chunking" {
     assert pc.interface == DBUS_PPD_DEST
     assert pc.invalidated.is_empty()
     assert pc.changed.get_view("ActiveProfile") is .Some(ap) && ap.as_str() == .Some("power-saver")
-    assert pc.changed.get_view("Count") is .Some(cnt) && cnt.as_i32() == .Some(-42)
-    assert pc.changed.get_view("Flag") is .Some(fl) && fl.as_bool() == .Some(true)
-    assert pc.changed.get_view("Short") is .Some(sh) && sh.as_u16() == .Some(0x1234)
-    assert pc.changed.get_view("Big64") is .Some(b64) && b64.as_u64() == .Some(0x0102_0304_0506_0708)
+    assert pc.changed.get_view("Count") is .Some(cnt) && dbus_val_as_i32(cnt) == .Some(-42)
+    assert pc.changed.get_view("Flag") is .Some(fl) && dbus_val_as_bool(fl) == .Some(true)
+    assert pc.changed.get_view("Short") is .Some(sh) && dbus_val_as_u16(sh) == .Some(0x1234)
+    assert pc.changed.get_view("Big64") is .Some(b64) && dbus_val_as_u64(b64) == .Some(0x0102_0304_0506_0708)
     assert frame.msg.decode_active_profile_changed()? == .Some("power-saver")
 }
 
@@ -382,7 +382,7 @@ test "dbus malformed protocol errors and spoofed ppd sender rejection" {
         }
     }
     let empty_s: [str; 0] = []
-    enc.write_string_array(empty_s)
+    dbus_enc_write_string_array(mut enc, empty_s)
     let body = DbusEncoder.into_bytes(move enc)
 
     let legit_msg = DbusMessage {
@@ -473,7 +473,7 @@ test "dbus real daemon ppd get properties changed spoof rejection and name owner
         // Second connection acts as power-profiles-daemon.
         let ppd = DbusConn.connect_address(addr)?
         defer ppd.close()
-        let rc = ppd.request_name(DBUS_PPD_DEST, 0)?
+        let rc = dbus_conn_request_name(mut ppd, DBUS_PPD_DEST, 0)?
         assert rc == 1
         let ppd_unique = ppd.unique_name()
 
@@ -540,7 +540,7 @@ test "dbus real daemon ppd get properties changed spoof rejection and name owner
             }
         }
         let empty_arr: [str; 0] = []
-        spoof_enc.write_string_array(empty_arr)
+        dbus_enc_write_string_array(mut spoof_enc, empty_arr)
         let spoof_bytes = dbus_encode_message(
             .Signal,
             0,
@@ -569,8 +569,8 @@ test "dbus real daemon ppd get properties changed spoof rejection and name owner
                 e.write_variant("s") { v => v.write_string("power-saver") }
             }
         }
-        sig_enc.write_string_array(empty_arr)
-        ppd.send_signal(DBUS_PPD_PATH, DBUS_PROPS_IFACE, "PropertiesChanged", "sa{sv}as", sig_enc.view_of())?
+        dbus_enc_write_string_array(mut sig_enc, empty_arr)
+        dbus_conn_send_signal(mut ppd, DBUS_PPD_PATH, DBUS_PROPS_IFACE, "PropertiesChanged", "sa{sv}as", sig_enc.view_of())?
 
         let saw_spoof_rejected = false
         let got_changed: Option<str> = .None
@@ -637,7 +637,7 @@ test "dbus abstract socket fallback interleaved signals and disconnect" {
             for label in labels {
                 let enc = DbusEncoder.new()
                 enc.write_string(label)
-                peer.send_signal("/io/test", "io.test.Ping", "Beat", "s", enc.view_of())?
+                dbus_conn_send_signal(mut peer, "/io/test", "io.test.Ping", "Beat", "s", enc.view_of())?
             }
             // Round-trip sync on peer guarantees dbus-daemon has dispatched both signals to client.
             assert peer.get_name_owner(DBUS_DEST)? == .Some(DBUS_DEST)

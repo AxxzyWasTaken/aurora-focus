@@ -70,7 +70,7 @@ pub fn KWinError.display(e: KWinError) -> str {
 }
 
 /// Return the embedded KWin JavaScript template (exact parity with `backends/kwin.js`).
-pub fn kwin_embedded_js() -> str {
+priv fn kwin_embedded_js() -> str {
     KWIN_JS
 }
 
@@ -242,7 +242,7 @@ pub fn KWinBackend.connect_new(runtime_dir: str) -> Option<KWinBackend> needs { 
 }
 
 /// Connect using an explicit D-Bus address (primarily for tests).
-pub fn KWinBackend.connect_on_address(runtime_dir: str, bus_address: str) -> Option<KWinBackend> needs { AfSys, std.sys.Fs, std.sys.Stdio } fails { KWinError } {
+priv fn kwin_connect_on_address(runtime_dir: str, bus_address: str) -> Option<KWinBackend> needs { AfSys, std.sys.Fs, std.sys.Stdio } fails { KWinError } {
     let bus = DbusConn.connect_address(bus_address) catch {
         e => fail KWinError { detail: "no session bus (${e.display()})" }
     }
@@ -509,7 +509,7 @@ pub fn KWinBackend.raw_fd(b: KWinBackend) -> Option<i32> {
 }
 
 /// Unique D-Bus name of the backend connection, or `.None` if closed.
-pub fn KWinBackend.unique_name(b: KWinBackend) -> Option<str> {
+priv fn kwin_unique_name(b: KWinBackend) -> Option<str> {
     match b.bus {
         .Some(bus) => .Some(bus.unique_name())
         .None => .None
@@ -616,7 +616,7 @@ pub fn kwin_clean_up(runtime_dir: str) needs { AfSys, std.sys.Env, std.sys.Fs } 
 }
 
 /// Clean up leftovers against an explicit D-Bus address (primarily for tests).
-pub fn kwin_clean_up_on_address(runtime_dir: str, bus_address: str) needs { AfSys, std.sys.Fs } {
+priv fn kwin_clean_up_on_address(runtime_dir: str, bus_address: str) needs { AfSys, std.sys.Fs } {
     let paths = kwin_leftover_scripts(runtime_dir)
     if paths.is_empty() {
         return

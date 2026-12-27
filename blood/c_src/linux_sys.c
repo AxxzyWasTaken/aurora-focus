@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/file.h>
 #include <sys/inotify.h>
 #include <sys/prctl.h>
 #include <sys/signalfd.h>
@@ -15,6 +16,7 @@
 #include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -263,4 +265,149 @@ int32_t af_rename(const uint8_t *src, uint64_t slen, const uint8_t *dst, uint64_
 int32_t af_kill_zero(int32_t pid) {
     if (kill((pid_t)pid, 0) == 0) return 0;
     return -errno;
+}
+
+int32_t af_flock_open(const uint8_t *path, uint64_t len) {
+    char buf[4096];
+    if (len == 0 || len >= sizeof(buf)) return -ENAMETOOLONG;
+    memcpy(buf, path, (size_t)len);
+    buf[len] = '\0';
+    int fd = open(buf, O_WRONLY | O_CREAT | O_CLOEXEC, 0666);
+    if (fd < 0) return -errno;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        int e = errno;
+        close(fd);
+        return -e;
+    }
+    return fd;
+}
+
+int32_t af_spawn_pw_dump(int32_t monitor, int32_t *out_pid, int32_t *out_fd) {
+    int pfd[2];
+    if (pipe2(pfd, O_CLOEXEC) != 0) return -errno;
+    int errp[2];
+    if (pipe2(errp, O_CLOEXEC) != 0) {
+        int e = errno;
+        close(pfd[0]);
+        close(pfd[1]);
+        return -e;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        int e = errno;
+        close(pfd[0]); close(pfd[1]);
+        close(errp[0]); close(errp[1]);
+        return -e;
+    }
+
+    if (pid == 0) {
+        close(pfd[0]);
+        close(errp[0]);
+
+        sigset_t mask;
+        sigemptyset(&mask);
+        sigaddset(&mask, SIGTERM);
+        sigaddset(&mask, SIGINT);
+        sigaddset(&mask, SIGHUP);
+        sigprocmask(SIG_UNBLOCK, &mask, NULL);
+        prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0);
+
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        dup2(pfd[1], STDOUT_FILENO);
+        if (pfd[1] > STDERR_FILENO) close(pfd[1]);
+
+        if (monitor) {
+            char *argv[] = { "pw-dump", "--monitor", "--no-colors", NULL };
+            execvp("pw-dump", argv);
+        } else {
+            char *argv[] = { "pw-dump", "--no-colors", NULL };
+            execvp("pw-dump", argv);
+        }
+
+        int e = errno;
+        ssize_t ignored = write(errp[1], &e, sizeof(e));
+        (void)ignored;
+        _exit(127);
+    }
+
+    close(pfd[1]);
+    close(errp[1]);
+
+    int child_err = 0;
+    ssize_t n;
+    for (;;) {
+        n = read(errp[0], &child_err, sizeof(child_err));
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    close(errp[0]);
+
+    if (n == (ssize_t)sizeof(child_err)) {
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        close(pfd[0]);
+        return child_err > 0 ? -child_err : -ENOENT;
+    }
+
+    int flags = fcntl(pfd[0], F_GETFL, 0);
+    if (flags < 0 || fcntl(pfd[0], F_SETFL, flags | O_NONBLOCK) < 0) {
+        int e = errno;
+        close(pfd[0]);
+        kill(pid, SIGKILL);
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        return -e;
+    }
+
+    if (out_pid) *out_pid = (int32_t)pid;
+    if (out_fd) *out_fd = (int32_t)pfd[0];
+    return 0;
+}
+
+int32_t af_child_kill_wait(int32_t pid) {
+    if (pid <= 0) return 0;
+    (void)kill((pid_t)pid, SIGKILL);
+    int st = 0;
+    for (;;) {
+        if (waitpid((pid_t)pid, &st, 0) >= 0) return 0;
+        if (errno == EINTR) continue;
+        if (errno == ECHILD) return 0;
+        return -errno;
+    }
+}
+
+int32_t af_child_try_wait(int32_t pid, int32_t *out_status) {
+    if (pid <= 0) return -ECHILD;
+    int st = 0;
+    for (;;) {
+        pid_t rc = waitpid((pid_t)pid, &st, WNOHANG);
+        if (rc == 0) return 0;
+        if (rc > 0) {
+            if (out_status) {
+                if (WIFEXITED(st)) *out_status = WEXITSTATUS(st);
+                else if (WIFSIGNALED(st)) *out_status = -WTERMSIG(st);
+                else *out_status = -1;
+            }
+            return 1;
+        }
+        if (errno == EINTR) continue;
+        return -errno;
+    }
+}
+
+int32_t af_sleep_ms(uint64_t ms) {
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ms / 1000ULL);
+    ts.tv_nsec = (long)((ms % 1000ULL) * 1000000ULL);
+    while (nanosleep(&ts, &ts) < 0) {
+        if (errno == EINTR) continue;
+        return -errno;
+    }
+    return 0;
 }

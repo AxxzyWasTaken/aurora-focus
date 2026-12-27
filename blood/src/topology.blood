@@ -66,12 +66,12 @@ pub fn topo_format_cap(e_capacity: u32) -> str {
 }
 
 /// Return true if `capacity` corresponds to a performance (P) core rather than an efficiency (E) core.
-pub fn topo_is_p_core(topo: Topology, capacity: u32) -> bool {
+priv fn topo_is_p_core(topo: Topology, capacity: u32) -> bool {
     capacity > topo.e_capacity
 }
 
 /// Read `scaling_max_freq` (kHz) for `cpu_name` (e.g. `"cpu0"`) under `cpu_root`, if available.
-pub fn topo_scaling_max_freq(cpu_root: str, cpu_name: str) -> Option<u64> needs { std.sys.Fs } {
+priv fn topo_scaling_max_freq(cpu_root: str, cpu_name: str) -> Option<u64> needs { std.sys.Fs } {
     let cpu_dir = std.path.join_in(std.path.host_flavor(), cpu_root, cpu_name)
     let cpufreq_dir = std.path.join_in(std.path.host_flavor(), cpu_dir, "cpufreq")
     let path = std.path.join_in(std.path.host_flavor(), cpufreq_dir, "scaling_max_freq")
@@ -89,7 +89,7 @@ pub fn topo_scaling_max_freq(cpu_root: str, cpu_name: str) -> Option<u64> needs 
 }
 
 /// Read a `platform_profile` sysfs file and return its trimmed raw value, if readable.
-pub fn topo_read_platform_profile(path: str) -> Option<str> needs { std.sys.Fs } {
+priv fn topo_read_platform_profile(path: str) -> Option<str> needs { std.sys.Fs } {
     let text: str = try {
         std.sys.Fs.read_text(path)?
     } catch {
@@ -99,7 +99,7 @@ pub fn topo_read_platform_profile(path: str) -> Option<str> needs { std.sys.Fs }
 }
 
 /// Read a `platform_profile` sysfs file and map it to a normalized profile name.
-pub fn topo_read_platform_profile_normalized(path: str) -> str needs { std.sys.Fs } {
+priv fn topo_read_platform_profile_normalized(path: str) -> str needs { std.sys.Fs } {
     topo_normalize_profile(topo_read_platform_profile(path))
 }
 

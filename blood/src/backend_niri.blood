@@ -511,7 +511,7 @@ priv fn niri_write_all(fd: i32, data: [u8]) -> Result<(), str> needs { AfSys } {
 // --- Public API --------------------------------------------------------------
 
 /// Create an unconnected instance (for unit testing `niri_feed` and `niri_snapshot`).
-pub fn niri_new_unconnected() -> NiriBackend {
+priv fn niri_new_unconnected() -> NiriBackend {
     NiriBackend {
         fd: -1
         rest: std.bytes.Bytes.with_capacity(4096)

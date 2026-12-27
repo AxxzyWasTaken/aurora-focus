@@ -71,7 +71,7 @@ pub fn EpollLoop.open() -> EpollLoop needs { AfSys } fails { EpollError } {
     EpollLoop { fd }
 }
 
-pub fn EpollLoop.raw_fd(ep: EpollLoop) -> i32 {
+priv fn epoll_loop_raw_fd(ep: EpollLoop) -> i32 {
     ep.fd
 }
 
@@ -452,7 +452,7 @@ pub fn TimerWheel.set_tick_ms(mut tw: TimerWheel, interval_ms: Option<u64>) need
 }
 
 /// True if the periodic tick timer is currently enabled.
-pub fn TimerWheel.tick_active(tw: TimerWheel) -> bool {
+priv fn epoll_tw_tick_active(tw: TimerWheel) -> bool {
     tw.tick_interval_ns.is_some()
 }
 
@@ -484,7 +484,7 @@ pub fn TimerWheel.cancel(mut tw: TimerWheel, name: str) -> bool needs { AfSys } 
 }
 
 /// Cancel all pending one-shot retry timers (e.g. when leaving enforcing mode).
-pub fn TimerWheel.cancel_all_oneshot(mut tw: TimerWheel) needs { AfSys } fails { EpollError } {
+priv fn epoll_tw_cancel_all_oneshot(mut tw: TimerWheel) needs { AfSys } fails { EpollError } {
     if !tw.oneshots.is_empty() {
         tw.oneshots = Map.new()
         epoll_tw_rearm(tw)?
@@ -492,12 +492,12 @@ pub fn TimerWheel.cancel_all_oneshot(mut tw: TimerWheel) needs { AfSys } fails {
 }
 
 /// True if neither the periodic tick nor any one-shot timer is armed.
-pub fn TimerWheel.is_idle(tw: TimerWheel) -> bool {
+priv fn epoll_tw_is_idle(tw: TimerWheel) -> bool {
     tw.next_tick_ns.is_none() && tw.oneshots.is_empty()
 }
 
 /// Remaining milliseconds until the next armed deadline, or `.None` when idle.
-pub fn TimerWheel.next_timeout_ms(tw: TimerWheel) -> Option<u64> needs { AfSys } {
+priv fn epoll_tw_next_timeout_ms(tw: TimerWheel) -> Option<u64> needs { AfSys } {
     let .Some(dl) = epoll_tw_earliest_ns(tw) else {
         return .None
     }

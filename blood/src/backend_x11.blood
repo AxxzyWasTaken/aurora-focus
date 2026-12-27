@@ -97,7 +97,7 @@ priv fn x11_pad_len(len: u64) -> u64 {
 }
 
 /// Pad `data` to a 4-byte X11 boundary with zero bytes.
-pub fn x11_pad(data: [u8]) -> Vec<u8> {
+priv fn x11_pad(data: [u8]) -> Vec<u8> {
     let pad = x11_pad_len(data.len())
     let out = std.bytes.Bytes.with_capacity(data.len() + pad)
     out.push_bytes(data)
@@ -750,7 +750,7 @@ pub struct X11Backend {
 }
 
 /// Create an unconnected X11 instance (for unit testing `x11_feed`).
-pub fn x11_new_unconnected() -> X11Backend {
+priv fn x11_new_unconnected() -> X11Backend {
     X11Backend {
         fd: -1
         display: x11_display_new()
@@ -834,7 +834,7 @@ pub fn x11_connect(_runtime_dir: str) -> Result<Option<X11Backend>, str> needs {
 }
 
 /// Connect to an explicit X11 Unix socket path (for unit tests without `$DISPLAY`).
-pub fn x11_connect_socket_path(path: str) -> Result<Option<X11Backend>, str> needs { AfSys, std.sys.Fs, std.sys.Env } {
+priv fn x11_connect_socket_path(path: str) -> Result<Option<X11Backend>, str> needs { AfSys, std.sys.Fs, std.sys.Env } {
     let disp = x11_display_with_socket_path(path)
     x11_connect_with_display(move disp, .Some(path.clone()))
 }
@@ -850,7 +850,7 @@ pub fn x11_raw_fd(b: X11Backend) -> Option<i32> {
 }
 
 /// Buffered partial-packet bytes waiting for more data.
-pub fn x11_buffered_len(b: X11Backend) -> u64 {
+priv fn x11_buffered_len(b: X11Backend) -> u64 {
     b.rest.len()
 }
 

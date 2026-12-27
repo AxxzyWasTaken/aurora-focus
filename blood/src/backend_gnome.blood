@@ -179,7 +179,7 @@ pub fn GnomeBackend.connect_new(_runtime_dir: str) -> Option<GnomeBackend> needs
 }
 
 /// Connect against an explicit D-Bus address and session type (primarily for tests).
-pub fn GnomeBackend.connect_on_address(
+priv fn gnome_connect_on_address(
     _runtime_dir: str,
     bus_address: str,
     session_type: Option<str>,
@@ -387,7 +387,7 @@ pub fn GnomeBackend.raw_fd(b: GnomeBackend) -> Option<i32> {
 }
 
 /// Unique D-Bus name of the backend connection, or `.None` if closed.
-pub fn GnomeBackend.unique_name(b: GnomeBackend) -> Option<str> {
+priv fn gnome_unique_name(b: GnomeBackend) -> Option<str> {
     match b.bus {
         .Some(bus) => .Some(bus.unique_name())
         .None => .None

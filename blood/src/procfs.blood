@@ -31,7 +31,7 @@ pub fn proc_new(root: str) -> Proc {
 }
 
 /// Create a `Proc` reader for the host `/proc`.
-pub fn proc_system() -> Proc {
+priv fn proc_system() -> Proc {
     Proc { root: PROC_DEFAULT_ROOT }
 }
 
@@ -152,7 +152,7 @@ pub fn proc_stat(p: Proc, pid: i32) -> Option<ProcStat> needs { std.sys.Fs } {
 }
 
 /// Return the trimmed process name from `/proc/<pid>/comm`, or `.None` when unavailable.
-pub fn proc_comm(p: Proc, pid: i32) -> Option<str> needs { std.sys.Fs } {
+priv fn proc_comm(p: Proc, pid: i32) -> Option<str> needs { std.sys.Fs } {
     if pid <= 0 {
         return .None
     }
@@ -186,7 +186,7 @@ pub fn proc_pid_unit(p: Proc, pid: i32, cg: Cgroups) -> Option<str> needs { std.
 }
 
 /// Read combined `stat`, `comm`, and `cgroup` info for `pid`, or `.None` if `stat` is absent.
-pub fn proc_info(p: Proc, pid: i32) -> Option<ProcInfo> needs { std.sys.Fs } {
+priv fn proc_info(p: Proc, pid: i32) -> Option<ProcInfo> needs { std.sys.Fs } {
     let .Some(st) = proc_stat(p, pid) else { return .None }
     .Some(ProcInfo {
         pid: pid

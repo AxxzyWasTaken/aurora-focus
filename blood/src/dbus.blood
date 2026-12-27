@@ -166,7 +166,7 @@ pub fn DbusValue.into_string(move v: DbusValue) -> Option<str> {
     }
 }
 
-pub fn DbusValue.as_i32(v: DbusValue) -> Option<i32> {
+priv fn dbus_val_as_i32(v: DbusValue) -> Option<i32> {
     match v {
         .Variant { sig: _, value } => match value.view() {
             .Int32(n) => .Some(n)
@@ -188,7 +188,7 @@ pub fn DbusValue.as_u32(v: DbusValue) -> Option<u32> {
     }
 }
 
-pub fn DbusValue.as_bool(v: DbusValue) -> Option<bool> {
+priv fn dbus_val_as_bool(v: DbusValue) -> Option<bool> {
     match v {
         .Variant { sig: _, value } => match value.view() {
             .Bool(b) => .Some(b)
@@ -199,7 +199,7 @@ pub fn DbusValue.as_bool(v: DbusValue) -> Option<bool> {
     }
 }
 
-pub fn DbusValue.as_u8(v: DbusValue) -> Option<u8> {
+priv fn dbus_val_as_u8(v: DbusValue) -> Option<u8> {
     match v {
         .Variant { sig: _, value } => match value.view() {
             .Byte(n) => .Some(n)
@@ -210,7 +210,7 @@ pub fn DbusValue.as_u8(v: DbusValue) -> Option<u8> {
     }
 }
 
-pub fn DbusValue.as_i16(v: DbusValue) -> Option<i16> {
+priv fn dbus_val_as_i16(v: DbusValue) -> Option<i16> {
     match v {
         .Variant { sig: _, value } => match value.view() {
             .Int16(n) => .Some(n)
@@ -221,7 +221,7 @@ pub fn DbusValue.as_i16(v: DbusValue) -> Option<i16> {
     }
 }
 
-pub fn DbusValue.as_u16(v: DbusValue) -> Option<u16> {
+priv fn dbus_val_as_u16(v: DbusValue) -> Option<u16> {
     match v {
         .Variant { sig: _, value } => match value.view() {
             .Uint16(n) => .Some(n)
@@ -232,7 +232,7 @@ pub fn DbusValue.as_u16(v: DbusValue) -> Option<u16> {
     }
 }
 
-pub fn DbusValue.as_i64(v: DbusValue) -> Option<i64> {
+priv fn dbus_val_as_i64(v: DbusValue) -> Option<i64> {
     match v {
         .Variant { sig: _, value } => match value.view() {
             .Int64(n) => .Some(n)
@@ -243,7 +243,7 @@ pub fn DbusValue.as_i64(v: DbusValue) -> Option<i64> {
     }
 }
 
-pub fn DbusValue.as_u64(v: DbusValue) -> Option<u64> {
+priv fn dbus_val_as_u64(v: DbusValue) -> Option<u64> {
     match v {
         .Variant { sig: _, value } => match value.view() {
             .Uint64(n) => .Some(n)
@@ -254,7 +254,7 @@ pub fn DbusValue.as_u64(v: DbusValue) -> Option<u64> {
     }
 }
 
-pub fn DbusValue.as_f64(v: DbusValue) -> Option<f64> {
+priv fn dbus_val_as_f64(v: DbusValue) -> Option<f64> {
     match v {
         .Variant { sig: _, value } => match value.view() {
             .Double(n) => .Some(n)
@@ -335,7 +335,7 @@ pub fn DbusMessage.decode_i32(m: DbusMessage) -> i32 fails { DbusError } {
     dec.read_i32()?
 }
 
-pub fn DbusMessage.decode_u32(m: DbusMessage) -> u32 fails { DbusError } {
+priv fn DbusMessage.decode_u32(m: DbusMessage) -> u32 fails { DbusError } {
     if m.signature != "u" {
         fail DbusError.Protocol { detail: "expected signature 'u', got '${m.signature}'" }
     }
@@ -497,7 +497,7 @@ priv fn dbus_align_up(pos: u64, align: u64) -> u64 {
 }
 
 /// Return the alignment requirement (1, 2, 4, or 8) for the first complete type in `sig`.
-pub fn dbus_type_alignment(sig: str) -> u64 fails { DbusError } {
+priv fn dbus_type_alignment(sig: str) -> u64 fails { DbusError } {
     if sig.is_empty() {
         fail DbusError.Protocol { detail: "empty type signature" }
     }
@@ -600,22 +600,22 @@ pub fn DbusEncoder.write_byte(mut e: DbusEncoder, v: u8) {
     e.buf.push_byte(v)
 }
 
-pub fn DbusEncoder.write_bool(mut e: DbusEncoder, v: bool) {
+priv fn dbus_enc_write_bool(mut e: DbusEncoder, v: bool) {
     let n: u32 = if v { 1 } else { 0 }
     e.write_u32(n)
 }
 
-pub fn DbusEncoder.write_i16(mut e: DbusEncoder, v: i16) {
+priv fn dbus_enc_write_i16(mut e: DbusEncoder, v: i16) {
     e.pad_to(2)
     e.buf.push_u16_le(v.to_u16())
 }
 
-pub fn DbusEncoder.write_u16(mut e: DbusEncoder, v: u16) {
+priv fn dbus_enc_write_u16(mut e: DbusEncoder, v: u16) {
     e.pad_to(2)
     e.buf.push_u16_le(v)
 }
 
-pub fn DbusEncoder.write_i32(mut e: DbusEncoder, v: i32) {
+priv fn dbus_enc_write_i32(mut e: DbusEncoder, v: i32) {
     e.pad_to(4)
     e.buf.push_u32_le(v.to_u32())
 }
@@ -625,17 +625,17 @@ pub fn DbusEncoder.write_u32(mut e: DbusEncoder, v: u32) {
     e.buf.push_u32_le(v)
 }
 
-pub fn DbusEncoder.write_i64(mut e: DbusEncoder, v: i64) {
+priv fn dbus_enc_write_i64(mut e: DbusEncoder, v: i64) {
     e.pad_to(8)
     e.buf.push_u64_le(v.to_u64())
 }
 
-pub fn DbusEncoder.write_u64(mut e: DbusEncoder, v: u64) {
+priv fn dbus_enc_write_u64(mut e: DbusEncoder, v: u64) {
     e.pad_to(8)
     e.buf.push_u64_le(v)
 }
 
-pub fn DbusEncoder.write_f64(mut e: DbusEncoder, v: f64) {
+priv fn dbus_enc_write_f64(mut e: DbusEncoder, v: f64) {
     e.pad_to(8)
     e.buf.push_u64_le(std.f64.to_bits(v))
 }
@@ -683,7 +683,7 @@ pub fn DbusEncoder.write_variant(mut e: DbusEncoder, sig: str, f: (mut DbusEncod
 }
 
 /// Convenience helper to encode `as` (array of strings).
-pub fn DbusEncoder.write_string_array(mut e: DbusEncoder, items: [str]) {
+priv fn dbus_enc_write_string_array(mut e: DbusEncoder, items: [str]) {
     e.write_array(4) { enc =>
         for s in items {
             enc.write_string(s)
@@ -1744,7 +1744,7 @@ pub fn DbusConn.send_error(
 }
 
 /// Emit a D-Bus `Signal`.
-pub fn DbusConn.send_signal(
+priv fn dbus_conn_send_signal(
     mut c: DbusConn,
     path: str,
     iface: str,
@@ -1820,7 +1820,7 @@ pub fn DbusConn.get_name_owner(mut c: DbusConn, name: str) -> Option<str> needs 
 }
 
 /// Request ownership of a well-known bus name (`org.freedesktop.DBus.RequestName`).
-pub fn DbusConn.request_name(mut c: DbusConn, name: str, flags: u32) -> u32 needs { AfSys } fails { DbusError } {
+priv fn dbus_conn_request_name(mut c: DbusConn, name: str, flags: u32) -> u32 needs { AfSys } fails { DbusError } {
     let enc = DbusEncoder.new()
     enc.write_string(name)
     enc.write_u32(flags)

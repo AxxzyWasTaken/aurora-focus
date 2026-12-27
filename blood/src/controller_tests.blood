@@ -783,9 +783,9 @@ test "ctrl lifecycle recreated unit gets fresh originals" {
         defer std.r#test.TempDir.close_quiet(move tmp)
         let rig = ct_rig_new(tmp.path())?
         ct_rig_on(mut rig, "balanced")
-        ct_world_remove_unit(rig.w, CT_HELIUM)
-        // Create an unrelated file to guarantee a fresh inode even on aggressive FS reuse.
-        ct_write_file("${tmp.path()}/ino-bump", "x")?
+        // Move the old unit directory aside (keeping its inode allocated) so the
+        // recreated unit is guaranteed a distinct inode on every Linux filesystem.
+        let _ = AfSys.rename("${rig.w.app_root}/$CT_HELIUM", "${tmp.path()}/old-helium")
         ct_world_unit(mut rig.w, CT_HELIUM, [200], 1, 70, "max")?
         ct_rig_look(mut rig, true)
         ct_assert_knobs(rig.w, CT_HELIUM, CT_CAP, "25")

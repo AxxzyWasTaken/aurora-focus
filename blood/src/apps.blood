@@ -78,7 +78,7 @@ pub fn apps_owner_of_with(
 }
 
 /// The nearest ancestor-or-self of `pid` in `roots`, or `.None`.
-pub fn apps_owner_of(a: Apps, pid: i32, roots: Set<i32>) -> Option<i32> needs { std.sys.Fs } {
+priv fn apps_owner_of(a: Apps, pid: i32, roots: Set<i32>) -> Option<i32> needs { std.sys.Fs } {
     let stats: Map<i32, Option<ProcStat>> = Map.new()
     apps_walk_owner(a.proc, pid, { p => roots.contains(p) }, mut stats)
 }

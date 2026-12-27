@@ -845,7 +845,7 @@ pub struct SwayBackend {
     priv inner: I3IpcInner
 }
 
-pub fn sway_new_unconnected() -> SwayBackend {
+priv fn sway_new_unconnected() -> SwayBackend {
     SwayBackend { inner: i3_inner_new_unconnected(.Sway) }
 }
 
@@ -871,11 +871,11 @@ pub fn sway_raw_fd(b: SwayBackend) -> Option<i32> {
     if b.inner.fd >= 0 { .Some(b.inner.fd) } else { .None }
 }
 
-pub fn sway_buffered_len(b: SwayBackend) -> u64 {
+priv fn sway_buffered_len(b: SwayBackend) -> u64 {
     b.inner.rest.len()
 }
 
-pub fn sway_feed(mut b: SwayBackend, data: [u8]) -> Result<BackendChange, str> {
+priv fn sway_feed(mut b: SwayBackend, data: [u8]) -> Result<BackendChange, str> {
     i3_inner_feed(mut b.inner, data)
 }
 
