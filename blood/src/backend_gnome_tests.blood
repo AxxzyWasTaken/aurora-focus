@@ -1,0 +1,465 @@
+// Unit and real dbus-daemon lifecycle tests for GNOME Shell push backend.
+
+priv const GNOME_TEST_MOCK_PY: str = r#"import os, select, socket, struct, sys
+
+sock_path = sys.argv[1]
+start_enabled = sys.argv[2] == "1"
+windows = sys.argv[3] if len(sys.argv) > 3 else "[]"
+
+SHELL = "org.gnome.Shell"
+EXT = "io.github.axxzywastaken.AuroraFocus.GnomeShell"
+PATH = "/io/github/axxzywastaken/AuroraFocus"
+IFACE = "io.github.axxzywastaken.AuroraFocus.GnomeShell"
+
+def pad(buf, align):
+    r = len(buf) % align
+    if r:
+        buf.extend(b"\x00" * (align - r))
+
+def enc_u32(buf, v):
+    pad(buf, 4); buf.extend(struct.pack("<I", v))
+
+def enc_str(buf, s):
+    b = s.encode()
+    enc_u32(buf, len(b)); buf.extend(b); buf.append(0)
+
+def enc_sig(buf, s):
+    b = s.encode()
+    buf.append(len(b)); buf.extend(b); buf.append(0)
+
+def enc_msg(mtype, flags, serial, fields, body=b""):
+    h = bytearray([ord("l"), mtype, flags, 1])
+    enc_u32(h, len(body))
+    enc_u32(h, serial)
+    fbuf = bytearray()
+    for code, sig, val in fields:
+        pad(fbuf, 8)
+        fbuf.append(code)
+        enc_sig(fbuf, sig)
+        if sig in ("o", "s"):
+            enc_str(fbuf, val)
+        elif sig == "u":
+            enc_u32(fbuf, val)
+        elif sig == "g":
+            enc_sig(fbuf, val)
+    enc_u32(h, len(fbuf))
+    pad(h, 8)
+    h.extend(fbuf)
+    pad(h, 8)
+    h.extend(body)
+    return bytes(h)
+
+def align_up(pos, a):
+    return (pos + a - 1) & ~(a - 1)
+
+def dec_str(buf, pos):
+    pos = align_up(pos, 4)
+    n = struct.unpack_from("<I", buf, pos)[0]; pos += 4
+    s = buf[pos:pos + n].decode()
+    return s, pos + n + 1
+
+def dec_sig(buf, pos):
+    n = buf[pos]; pos += 1
+    s = buf[pos:pos + n].decode()
+    return s, pos + n + 1
+
+def try_decode(buf):
+    if len(buf) < 16:
+        return None
+    mtype, flags = buf[1], buf[2]
+    body_len, serial, flen = struct.unpack_from("<III", buf, 4)
+    hdr_end = align_up(16 + flen, 8)
+    total = hdr_end + body_len
+    if len(buf) < total:
+        return None
+    pos, fend = 16, 16 + flen
+    hdr = {}
+    while pos < fend:
+        pos = align_up(pos, 8)
+        code = buf[pos]; pos += 1
+        sig, pos = dec_sig(buf, pos)
+        if sig in ("o", "s"):
+            val, pos = dec_str(buf, pos)
+        elif sig == "u":
+            pos = align_up(pos, 4)
+            val = struct.unpack_from("<I", buf, pos)[0]; pos += 4
+        elif sig == "g":
+            val, pos = dec_sig(buf, pos)
+        else:
+            break
+        hdr[code] = val
+    return (mtype, flags, serial, hdr, bytes(buf[hdr_end:total])), total
+
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sock_path)
+uid_hex = str(os.getuid()).encode().hex()
+s.sendall(b"\x00AUTH EXTERNAL " + uid_hex.encode() + b"\r\n")
+line = b""
+while not line.endswith(b"\r\n"):
+    line += s.recv(1)
+assert line.startswith(b"OK")
+s.sendall(b"BEGIN\r\n")
+
+next_ser = [1]
+def alloc():
+    v = next_ser[0]; next_ser[0] += 1; return v
+
+def req_name(name):
+    b = bytearray(); enc_str(b, name); enc_u32(b, 0)
+    ser = alloc()
+    s.sendall(enc_msg(1, 0, ser, [
+        (1, "o", "/org/freedesktop/DBus"), (2, "s", "org.freedesktop.DBus"),
+        (3, "s", "RequestName"), (6, "s", "org.freedesktop.DBus"), (8, "g", "su"),
+    ], bytes(b)))
+    return ser
+
+def rel_name(name):
+    b = bytearray(); enc_str(b, name)
+    ser = alloc()
+    s.sendall(enc_msg(1, 0, ser, [
+        (1, "o", "/org/freedesktop/DBus"), (2, "s", "org.freedesktop.DBus"),
+        (3, "s", "ReleaseName"), (6, "s", "org.freedesktop.DBus"), (8, "g", "s"),
+    ], bytes(b)))
+    return ser
+
+s.sendall(enc_msg(1, 0, alloc(), [
+    (1, "o", "/org/freedesktop/DBus"), (2, "s", "org.freedesktop.DBus"),
+    (3, "s", "Hello"), (6, "s", "org.freedesktop.DBus"),
+]))
+if start_enabled:
+    req_name(EXT)
+shell_ser = req_name(SHELL)
+
+rbuf = bytearray()
+ready = False
+while not ready:
+    chunk = s.recv(4096)
+    if not chunk:
+        sys.exit(1)
+    rbuf.extend(chunk)
+    while True:
+        res = try_decode(rbuf)
+        if res is None:
+            break
+        msg, consumed = res
+        del rbuf[:consumed]
+        if msg[0] == 2 and msg[3].get(5) == shell_ser:
+            ready = True
+            break
+
+sys.stdout.write("READY\n")
+sys.stdout.flush()
+
+stdin_buf = b""
+while True:
+    rlist, _, _ = select.select([s, sys.stdin.fileno()], [], [], 0.05)
+    if sys.stdin.fileno() in rlist:
+        data = os.read(sys.stdin.fileno(), 4096)
+        if not data:
+            break
+        stdin_buf += data
+        while b"\n" in stdin_buf:
+            raw_line, stdin_buf = stdin_buf.split(b"\n", 1)
+            cmd = raw_line.decode().strip()
+            if cmd == "QUIT":
+                s.close()
+                sys.exit(0)
+            elif cmd == "ENABLE":
+                req_name(EXT)
+            elif cmd == "DISABLE":
+                rel_name(EXT)
+            elif cmd.startswith("SET "):
+                windows = cmd[4:]
+                b = bytearray(); enc_str(b, windows)
+                s.sendall(enc_msg(4, 0, alloc(), [
+                    (1, "o", PATH), (2, "s", IFACE), (3, "s", "Changed"), (8, "g", "s"),
+                ], bytes(b)))
+    if s in rlist:
+        chunk = s.recv(16384)
+        if not chunk:
+            break
+        rbuf.extend(chunk)
+        while True:
+            res = try_decode(rbuf)
+            if res is None:
+                break
+            (mtype, flags, ser, hdr, body), consumed = res
+            del rbuf[:consumed]
+            if mtype == 1 and hdr.get(1) == PATH and hdr.get(3) == "Get":
+                sender = hdr.get(7)
+                rb = bytearray(); enc_str(rb, windows)
+                s.sendall(enc_msg(2, 0, alloc(), [
+                    (5, "u", ser), (6, "s", sender), (8, "g", "s"),
+                ], bytes(rb)))
+"#
+
+priv fn gnome_test_stop_child(move child: std.sys.IoChild) needs { std.sys.Process } {
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn gnome_test_spawn_daemon(dir: str, address: str) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let conf_path = std.path.join(dir, "bus.conf")
+    let conf = "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\"\n \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\">\n<busconfig>\n  <type>session</type>\n  <listen>$address</listen>\n  <auth>EXTERNAL</auth>\n  <policy context=\"default\">\n    <allow send_destination=\"*\" eavesdrop=\"true\"/>\n    <allow eavesdrop=\"true\"/>\n    <allow own=\"*\"/>\n  </policy>\n</busconfig>\n"
+    std.sys.Fs.write(conf_path, std.bytes.of_str(conf))?
+    let cmd = std.sys.Command {
+        program: "dbus-daemon"
+        args: ["--config-file=$conf_path", "--nofork"]
+        cwd: ""
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: 0
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: true
+    }
+    std.sys.spawn_io(cmd, opts)?
+}
+
+priv fn gnome_test_spawn_mock(sock_path: str, start_enabled: bool, initial_windows: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let en_flag: str = if start_enabled { "1" } else { "0" }
+    let cmd = std.sys.Command {
+        program: "python3"
+        args: ["-u", "-c", GNOME_TEST_MOCK_PY, sock_path.clone(), move en_flag, initial_windows.clone()]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Null
+        timeout_ns: 0
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe
+        stdout: .Capture
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: true
+    }
+    std.sys.spawn_io(cmd, opts)?
+}
+
+priv fn gnome_test_wait_bus_ready(address: str) -> bool needs { AfSys, std.sys.Clock } {
+    let deadline = AfSys.monotonic_ns() + 5_000_000_000
+    while AfSys.monotonic_ns() < deadline {
+        let res = try DbusConn.connect_address(address)
+        if move res is .Ok(c) {
+            let probe = move c
+            probe.close()
+            return true
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+    false
+}
+
+priv fn gnome_test_read_line(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes) -> Option<str> needs { AfSys } {
+    let deadline = AfSys.monotonic_ns() + 3_000_000_000
+    while AfSys.monotonic_ns() < deadline {
+        let nl_idx: Option<u64> = .None
+        for i in 0..buf.len() {
+            if buf.byte(i) == '\n' {
+                nl_idx = .Some(i)
+                break
+            }
+        }
+        if nl_idx is .Some(idx) {
+            let line = buf.to_str_range(0, idx) ?? ""
+            buf.consume(idx + 1)
+            return .Some(move line)
+        }
+        let n_res = try child.read_stdout_within(mut buf, 50_000_000)
+        if n_res is .Ok(0) {
+            break
+        }
+    }
+    .None
+}
+
+priv fn gnome_test_wait_change(mut b: GnomeBackend) -> BackendChange needs { AfSys, std.sys.Stdio } {
+    let deadline = AfSys.monotonic_ns() + 3_000_000_000
+    while AfSys.monotonic_ns() < deadline {
+        let c = b.on_readable()
+        if c != .None {
+            return c
+        }
+        if b.raw_fd() is .Some(fd) {
+            let _ = AfSys.fd_poll_read(fd, 50)
+        } else {
+            break
+        }
+    }
+    .None
+}
+
+priv fn gnome_test_wait_lost(mut b: GnomeBackend) -> bool needs { AfSys, std.sys.Stdio } {
+    let deadline = AfSys.monotonic_ns() + 3_000_000_000
+    while AfSys.monotonic_ns() < deadline {
+        if b.on_readable() == .Lost {
+            return true
+        }
+        if b.raw_fd() is .Some(fd) {
+            let _ = AfSys.fd_poll_read(fd, 50)
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+test "gnome full lifecycle spoof rejection extension toggle and shell vanish" {
+    provide { AfSys, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("af-gnome-test-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let sock_path = std.path.join(td.path(), "bus")
+        let addr = "unix:path=$sock_path"
+
+        let daemon = gnome_test_spawn_daemon(td.path(), addr)?
+        defer gnome_test_stop_child(move daemon)
+        assert gnome_test_wait_bus_ready(addr)
+
+        // Without GNOME Shell on the bus, connect returns .None.
+        assert GnomeBackend.connect_on_address(td.path(), addr, .Some("wayland"))?.is_none()
+
+        let mock = gnome_test_spawn_mock(sock_path, true, r#"[[1, 100, true], [2, 200, false]]"#)?
+        defer gnome_test_stop_child(move mock)
+        let out_buf = std.bytes.Bytes.new()
+        assert gnome_test_read_line(mut mock, mut out_buf) == .Some("READY")
+
+        let .Some(g) = GnomeBackend.connect_on_address(td.path(), addr, .Some("wayland"))? else {
+            assert false
+            return
+        }
+        assert g.name() == "gnome"
+        assert g.raw_fd().is_some()
+
+        // Initial Get() already populated snapshot during connect.
+        let .Some(snap0) = g.snapshot() else {
+            g.close()
+            assert false
+            return
+        }
+        assert snap0.window_pids.len() == 2
+        assert snap0.window_pids.contains(100)
+        assert snap0.window_pids.contains(200)
+        assert snap0.visible_pids.len() == 1
+        assert snap0.visible_pids.contains(100)
+        assert snap0.visible_ids.contains("1")
+
+        // Spoofed unicast Changed signal from unauthorized peer must be ignored!
+        let .Some(target_unique) = g.unique_name() else {
+            g.close()
+            assert false
+            return
+        }
+        let attacker = DbusConn.connect_address(addr)?
+        defer attacker.close()
+        let sp_enc = DbusEncoder.new()
+        sp_enc.write_string(r#"[[2, 200, true]]"#)
+        let spoof_bytes = dbus_encode_message(
+            .Signal,
+            0,
+            50,
+            DbusHeaderFields {
+                path: .Some(GNOME_PATH)
+                interface: .Some(GNOME_INTERFACE)
+                member: .Some("Changed")
+                destination: .Some(target_unique)
+                signature: "s"
+            },
+            sp_enc.view_of(),
+        )
+        let _ = AfSys.fd_write(attacker.raw_fd(), spoof_bytes.view_of())
+        // Round-trip sync guarantees dbus-daemon has delivered the spoofed signal to g before we drain.
+        assert attacker.get_name_owner(DBUS_DEST)? == .Some(DBUS_DEST)
+        if g.raw_fd() is .Some(gfd) {
+            let _ = AfSys.fd_poll_read(gfd, 100)
+        }
+        assert g.on_readable() == .None
+        let .Some(snap_after_spoof) = g.snapshot() else {
+            g.close()
+            assert false
+            return
+        }
+        assert snap_after_spoof.visible_pids.len() == 1
+        assert snap_after_spoof.visible_pids.contains(100)
+
+        // Authentic Changed signal with same window IDs -> Refresh.
+        mock.write_all("SET [[1, 100, false], [2, 200, true]]\n")?
+        assert gnome_test_wait_change(mut g) == .Refresh
+        let .Some(snap1) = g.snapshot() else {
+            g.close()
+            assert false
+            return
+        }
+        assert snap1.visible_pids.len() == 1
+        assert snap1.visible_pids.contains(200)
+
+        // Disable extension -> snapshot cleared + Rescan.
+        mock.write_all("DISABLE\n")?
+        assert gnome_test_wait_change(mut g) == .Rescan
+        assert g.snapshot().is_none()
+
+        // Re-enable extension -> fetches via Get() + Rescan.
+        mock.write_all("ENABLE\n")?
+        assert gnome_test_wait_change(mut g) == .Rescan
+        let .Some(snap2) = g.snapshot() else {
+            g.close()
+            assert false
+            return
+        }
+        assert snap2.visible_pids.len() == 1
+        assert snap2.visible_pids.contains(200)
+
+        // GNOME Shell vanishes -> BackendChange.Lost + closed
+        // (dbus-daemon may deliver Extension vanish before Shell vanish in separate reads).
+        mock.write_all("QUIT\n")?
+        assert gnome_test_wait_lost(mut g)
+        assert g.raw_fd().is_none()
+    }
+}
+
+test "gnome extension missing x11 fallback vs wayland zero polling wait" {
+    provide { AfSys, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("af-gnome-x11-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let sock_path = std.path.join(td.path(), "bus")
+        let addr = "unix:path=$sock_path"
+
+        let daemon = gnome_test_spawn_daemon(td.path(), addr)?
+        defer gnome_test_stop_child(move daemon)
+        assert gnome_test_wait_bus_ready(addr)
+
+        let mock = gnome_test_spawn_mock(sock_path, false, r#"[[1, 100, true], [2, 200, false]]"#)?
+        defer gnome_test_stop_child(move mock)
+        let out_buf = std.bytes.Bytes.new()
+        assert gnome_test_read_line(mut mock, mut out_buf) == .Some("READY")
+
+        // Under X11 without extension, returns .None so the X11 backend can take over.
+        assert GnomeBackend.connect_on_address(td.path(), addr, .Some("x11"))?.is_none()
+
+        // Under Wayland without extension, stays connected with .None snapshot and waits.
+        let .Some(g) = GnomeBackend.connect_on_address(td.path(), addr, .Some("wayland"))? else {
+            assert false
+            return
+        }
+        assert g.snapshot().is_none()
+        assert g.on_readable() == .None
+
+        // Enabling extension later triggers Get() and populates snapshot.
+        mock.write_all("ENABLE\n")?
+        assert gnome_test_wait_change(mut g) == .Rescan
+        let .Some(snap) = g.snapshot() else {
+            g.close()
+            assert false
+            return
+        }
+        assert snap.visible_pids.len() == 1
+        assert snap.visible_pids.contains(100)
+
+        g.close()
+        assert g.raw_fd().is_none()
+    }
+}

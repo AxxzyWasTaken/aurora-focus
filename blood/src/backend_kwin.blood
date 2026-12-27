@@ -1,0 +1,632 @@
+// KWin 6 (Plasma, Wayland and X11) compositor push backend.
+//
+// Loads an embedded JavaScript snippet into KWin over the session D-Bus only while
+// the daemon is enforcing, receives `Update(s)` calls with the JSON window list,
+// and unloads/removes the script cleanly on close, error, or crash recovery.
+
+pub const KWIN_BUS_NAME: str = "org.kde.KWin"
+pub const KWIN_SCRIPTING_IFACE: str = "org.kde.kwin.Scripting"
+pub const KWIN_PATH: str = "/io/github/axxzywastaken/AuroraFocus"
+pub const KWIN_INTERFACE: str = "io.github.axxzywastaken.AuroraFocus"
+
+priv const KWIN_DIR_MODE: u32 = 448
+
+priv const KWIN_JS: str = r#"// Loaded into KWin while aurora-focus is active. Sends [[id, pid, visible], ...]
+// to the daemon whenever that list changes, and does nothing in between.
+
+let last = "";
+
+function onCurrentDesktop(window) {
+    if (window.onAllDesktops || window.desktops.length === 0) {
+        return true;
+    }
+    // KWin 6.7 and later can show another desktop on every screen.
+    const current = workspace.currentDesktopForScreen && window.output
+        ? workspace.currentDesktopForScreen(window.output)
+        : workspace.currentDesktop;
+    return window.desktops.some(desktop => desktop.id === current.id);
+}
+
+function visible(window) {
+    return !window.minimized && onCurrentDesktop(window) &&
+        (window.activities.length === 0 ||
+         window.activities.includes(workspace.currentActivity));
+}
+
+function send() {
+    const list = JSON.stringify(workspace.windowList()
+        .filter(window => window.pid > 1 && !window.deleted)
+        .map(window => [String(window.internalId), window.pid, visible(window)]));
+    if (list !== last) {
+        last = list;
+        callDBus("@ADDRESS@", "@PATH@", "@INTERFACE@", "Update", list);
+    }
+}
+
+function watch(window) {
+    for (const signal of ["minimizedChanged", "desktopsChanged",
+                          "activitiesChanged", "outputChanged"]) {
+        window[signal].connect(send);
+    }
+}
+
+workspace.windowList().forEach(watch);
+workspace.windowAdded.connect(window => { watch(window); send(); });
+for (const signal of ["windowRemoved", "currentDesktopChanged", "desktopsChanged",
+                      "currentActivityChanged", "screensChanged"]) {
+    workspace[signal].connect(send);
+}
+send();
+"#
+
+/// Error returned by `KWinBackend` setup or operations.
+@derive(Eq, Show)
+pub struct KWinError {
+    pub detail: str
+}
+
+pub fn KWinError.display(e: KWinError) -> str {
+    e.detail.clone()
+}
+
+/// Return the embedded KWin JavaScript template (exact parity with `backends/kwin.js`).
+pub fn kwin_embedded_js() -> str {
+    KWIN_JS
+}
+
+/// Compute the KWin script name from its temporary file path
+/// (e.g. `/run/user/1000/aurora-focus/focus-42.js` -> `aurora-focus-42`).
+pub fn kwin_script_name(path: str) -> str {
+    let .Some(base) = std.path.file_name_view(path) else {
+        return "aurora-"
+    }
+    let stem: str = if base.ends_with(".js") && base.len() >= 3 {
+        base[0..base.len() - 3].clone()
+    } else {
+        base.to_owned()
+    }
+    "aurora-$stem"
+}
+
+@derive(Eq, Hash)
+priv struct KWinWindowKey {
+    wid: str
+    has_pid: bool
+    pid: i64
+}
+
+priv struct KWinParsedPayload {
+    ids: Set<KWinWindowKey>
+    snap: Snapshot
+}
+
+priv fn kwin_key_sets_eq(a: Set<KWinWindowKey>, b: Set<KWinWindowKey>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for k in a.items_view() {
+        if !b.contains(k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn kwin_opt_key_sets_eq(a: Option<Set<KWinWindowKey>>, b: Option<Set<KWinWindowKey>>) -> bool {
+    match a {
+        .None => b.is_none()
+        .Some(sa) => match b {
+            .None => false
+            .Some(sb) => kwin_key_sets_eq(sa, sb)
+        }
+    }
+}
+
+priv fn kwin_parse_window_payload(payload: str) -> KWinParsedPayload fails { KWinError } {
+    let c = std.json.Cursor.new(payload)
+    let root_kind = c.kind() catch {
+        std.json.Bad { .. } => fail KWinError { detail: "invalid JSON" }
+    }
+    if root_kind != .Array {
+        fail KWinError { detail: "window payload is not a JSON array" }
+    }
+
+    let ids: Set<KWinWindowKey> = Set.new()
+    let rows: Vec<WindowEntry> = []
+
+    while true {
+        let next_opt = c.next_elem() catch {
+            std.json.Bad { .. } => fail KWinError { detail: "invalid JSON array element" }
+        }
+        let .Some(elem) = next_opt else {
+            break
+        }
+        let ekind = elem.kind() catch {
+            std.json.Bad { .. } => fail KWinError { detail: "invalid JSON window entry" }
+        }
+        if ekind != .Array {
+            fail KWinError { detail: "window entry is not a JSON array" }
+        }
+
+        let e0_opt = elem.next_elem() catch {
+            std.json.Bad { .. } => fail KWinError { detail: "invalid JSON window id" }
+        }
+        let .Some(e0) = e0_opt else {
+            fail KWinError { detail: "window entry has fewer than 3 elements" }
+        }
+        let e1_opt = elem.next_elem() catch {
+            std.json.Bad { .. } => fail KWinError { detail: "invalid JSON window pid" }
+        }
+        let .Some(e1) = e1_opt else {
+            fail KWinError { detail: "window entry has fewer than 3 elements" }
+        }
+        let e2_opt = elem.next_elem() catch {
+            std.json.Bad { .. } => fail KWinError { detail: "invalid JSON window visible flag" }
+        }
+        let .Some(e2) = e2_opt else {
+            fail KWinError { detail: "window entry has fewer than 3 elements" }
+        }
+        while true {
+            let extra = elem.next_elem() catch {
+                std.json.Bad { .. } => fail KWinError { detail: "invalid JSON trailing entry element" }
+            }
+            if extra.is_none() {
+                break
+            }
+        }
+
+        let e0_kind = e0.kind() catch {
+            std.json.Bad { .. } => fail KWinError { detail: "invalid window id" }
+        }
+        let wid: str = if e0_kind == .Str {
+            e0.as_str() catch {
+                std.json.Bad { .. } => fail KWinError { detail: "invalid window id string" }
+            }
+        } else {
+            let raw = e0.raw() catch {
+                std.json.Bad { .. } => fail KWinError { detail: "invalid window id value" }
+            }
+            std.text.from_utf8_slice(raw) catch {
+                std.Malformed { .. } => fail KWinError { detail: "non-UTF-8 window id" }
+            }
+        }
+
+        let has_pid = false
+        let pid_i64: i64 = 0
+        let pid_i32: i32 = 0
+        let pid_res = try e1.as_i64()
+        if pid_res is .Ok(v) {
+            has_pid = true
+            pid_i64 = v
+            if v >= -2_147_483_648 && v <= 2_147_483_647 {
+                pid_i32 = v.to_i32()
+            }
+        }
+
+        let visible = e2.as_bool() catch {
+            std.json.Bad { .. } => fail KWinError { detail: "window visible flag is not a boolean" }
+        }
+
+        ids.insert(KWinWindowKey { wid: wid.clone(), has_pid, pid: pid_i64 })
+        rows.push(WindowEntry { wid: move wid, pid: pid_i32, visible })
+    }
+
+    if !c.at_end() {
+        fail KWinError { detail: "invalid JSON: trailing characters" }
+    }
+
+    KWinParsedPayload {
+        ids: move ids
+        snap: make_snapshot(rows.view_of())
+    }
+}
+
+/// KWin 6 D-Bus push backend.
+pub struct KWinBackend {
+    priv bus: Option<DbusConn>
+    priv kwin_owner: str
+    priv script: Option<str>
+    priv ids: Option<Set<KWinWindowKey>>
+    priv snap: Option<Snapshot>
+}
+
+/// Connect to KWin on the session bus and load the embedded watcher script.
+///
+/// Returns `.None` if `org.kde.KWin` is not present on the session bus,
+/// or fails `KWinError` if the session bus or KWin scripting failed.
+pub fn KWinBackend.connect_new(runtime_dir: str) -> Option<KWinBackend> needs { AfSys, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { KWinError } {
+    let bus = DbusConn.connect_session() catch {
+        e => fail KWinError { detail: "no session bus (${e.display()})" }
+    }
+    kwin_connect_with_bus(runtime_dir, move bus)?
+}
+
+/// Connect using an explicit D-Bus address (primarily for tests).
+pub fn KWinBackend.connect_on_address(runtime_dir: str, bus_address: str) -> Option<KWinBackend> needs { AfSys, std.sys.Fs, std.sys.Stdio } fails { KWinError } {
+    let bus = DbusConn.connect_address(bus_address) catch {
+        e => fail KWinError { detail: "no session bus (${e.display()})" }
+    }
+    kwin_connect_with_bus(runtime_dir, move bus)?
+}
+
+priv fn kwin_connect_with_bus(runtime_dir: str, move bus_in: DbusConn) -> Option<KWinBackend> needs { AfSys, std.sys.Fs, std.sys.Stdio } fails { KWinError } {
+    let bus = move bus_in
+    // Subscribe to NameOwnerChanged BEFORE querying the current owner so a
+    // KWin restart in between cannot leave us with a stale owner name.
+    let rule = dbus_match_rule_name_owner_changed(KWIN_BUS_NAME)
+    let match_res = try bus.add_match(rule)
+    if match_res is .Err(e) {
+        bus.close()
+        fail KWinError { detail: e.display() }
+    }
+
+    let owner_res = try bus.get_name_owner(KWIN_BUS_NAME)
+    let owner_opt = match move owner_res {
+        .Ok(o) => move o
+        .Err(e) => {
+            bus.close()
+            fail KWinError { detail: e.display() }
+        }
+    }
+    let .Some(kwin_owner) = move owner_opt else {
+        bus.close()
+        return .None
+    }
+
+    let backend = KWinBackend {
+        bus: .Some(move bus)
+        kwin_owner: move kwin_owner
+        script: .None
+        ids: .None
+        snap: .None
+    }
+
+    let load_res = try kwin_load_script(mut backend, runtime_dir)
+    if load_res is .Err(e) {
+        backend.close()
+        fail e
+    }
+
+    // Process any Update or NameOwnerChanged that arrived during loadScript/start.
+    if backend.on_readable() == .Lost {
+        return .None
+    }
+
+    .Some(move backend)
+}
+
+priv fn kwin_load_script(mut b: KWinBackend, runtime_dir: str) needs { AfSys, std.sys.Fs } fails { KWinError } {
+    let unique: str = match b.bus {
+        .Some(bus) => bus.unique_name()
+        .None => fail KWinError { detail: "session bus not connected" }
+    }
+
+    let source = KWIN_JS
+        .replace("@ADDRESS@", unique)
+        .replace("@PATH@", KWIN_PATH)
+        .replace("@INTERFACE@", KWIN_INTERFACE)
+
+    let dir = std.path.join(runtime_dir, "aurora-focus")
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => fail KWinError { detail: "create $dir failed" }
+    }
+    let ch_dir = AfSys.chmod_mode(dir, KWIN_DIR_MODE)
+    if ch_dir < 0 {
+        fail KWinError { detail: "chmod 0700 $dir failed (errno ${-ch_dir})" }
+    }
+
+    let pid = AfSys.getpid()
+    let path = std.path.join(dir, "focus-$pid.js")
+    std.sys.Fs.write(path, std.bytes.of_str(source)) catch {
+        std.sys.IoError { .. } => fail KWinError { detail: "write $path failed" }
+    }
+    let ch_file = AfSys.chmod_mode(path, KWIN_DIR_MODE)
+    if ch_file < 0 {
+        let _ = AfSys.unlink(path)
+        fail KWinError { detail: "chmod 0700 $path failed (errno ${-ch_file})" }
+    }
+    b.script = .Some(path.clone())
+
+    let name = kwin_script_name(path)
+    let enc = DbusEncoder.new()
+    enc.write_string(path)
+    enc.write_string(name)
+
+    let .Some(bus) = std.mem.take(mut b.bus) else {
+        fail KWinError { detail: "session bus not connected" }
+    }
+
+    let load_reply_res = try bus.call_blocking(
+        KWIN_BUS_NAME,
+        "/Scripting",
+        KWIN_SCRIPTING_IFACE,
+        "loadScript",
+        "ss",
+        enc.view_of(),
+        DBUS_DEFAULT_TIMEOUT_MS,
+    )
+    let load_reply = match move load_reply_res {
+        .Ok(r) => move r
+        .Err(e) => {
+            b.bus = .Some(move bus)
+            fail KWinError { detail: "loadScript: ${e.display()}" }
+        }
+    }
+    let id_res = try load_reply.decode_i32()
+    let script_id = match id_res {
+        .Ok(v) => v
+        .Err(e) => {
+            b.bus = .Some(move bus)
+            fail KWinError { detail: "loadScript: ${e.display()}" }
+        }
+    }
+    if script_id < 0 {
+        b.bus = .Some(move bus)
+        fail KWinError { detail: "KWin did not load the script" }
+    }
+
+    // Start every loaded script that is not running yet (KWin reuses numeric IDs after unload).
+    let empty: [u8; 0] = []
+    let start_res = try bus.call_blocking(
+        KWIN_BUS_NAME,
+        "/Scripting",
+        KWIN_SCRIPTING_IFACE,
+        "start",
+        "",
+        empty,
+        DBUS_DEFAULT_TIMEOUT_MS,
+    )
+    b.bus = .Some(move bus)
+    if start_res is .Err(e) {
+        fail KWinError { detail: "start: ${e.display()}" }
+    }
+}
+
+priv fn kwin_received(mut b: KWinBackend, payload: Option<str>) -> BackendChange needs { std.sys.Stdio } {
+    let before = std.mem.take(mut b.ids)
+    match payload {
+        .None => {
+            b.ids = .None
+            b.snap = .None
+        }
+        .Some(text) => {
+            let parsed_res = try kwin_parse_window_payload(text)
+            match move parsed_res {
+                .Ok(parsed) => {
+                    b.ids = .Some(move parsed.ids)
+                    b.snap = .Some(move parsed.snap)
+                }
+                .Err(e) => {
+                    b.ids = move before
+                    std.sys.Stdio.eprintln("kwin: bad payload (${e.detail})")
+                    return .None
+                }
+            }
+        }
+    }
+    if !kwin_opt_key_sets_eq(b.ids, before) {
+        .Rescan
+    } else {
+        .Refresh
+    }
+}
+
+priv fn kwin_send_reply_quiet(mut b: KWinBackend, serial: u32, dest: Option<str>) needs { AfSys } {
+    if std.mem.take(mut b.bus) is .Some(bus) {
+        let empty: [u8; 0] = []
+        let _ = try bus.send_reply(serial, dest, "", empty)
+        b.bus = .Some(move bus)
+    }
+}
+
+priv fn kwin_send_error_quiet(mut b: KWinBackend, serial: u32, dest: Option<str>, err_name: str, msg: str) needs { AfSys } {
+    if std.mem.take(mut b.bus) is .Some(bus) {
+        let _ = try bus.send_error(serial, dest, err_name, msg)
+        b.bus = .Some(move bus)
+    }
+}
+
+priv fn kwin_handle_message(mut b: KWinBackend, msg: DbusMessage) -> BackendChange needs { AfSys, std.sys.Stdio } {
+    match msg.msg_type {
+        .MethodCall => {
+            let wants_reply = (msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED) == 0
+            let is_update = msg.path == .Some(KWIN_PATH)
+                && msg.member == .Some("Update")
+                && (msg.interface == .Some(KWIN_INTERFACE) || msg.interface.is_none())
+            if is_update {
+                // ALWAYS return an empty MethodReturn so even unauthorized callers never hang.
+                if wants_reply {
+                    kwin_send_reply_quiet(mut b, msg.serial, msg.sender)
+                }
+                if msg.sender == .Some(b.kwin_owner.clone()) {
+                    let dec_res = try msg.decode_string()
+                    match move dec_res {
+                        .Ok(payload) => return kwin_received(mut b, .Some(move payload))
+                        .Err(e) => std.sys.Stdio.eprintln("kwin: bad Update args (${e.display()})")
+                    }
+                }
+            } else if msg.interface == .Some("org.freedesktop.DBus.Peer") && msg.member == .Some("Ping") {
+                if wants_reply {
+                    kwin_send_reply_quiet(mut b, msg.serial, msg.sender)
+                }
+            } else if wants_reply {
+                kwin_send_error_quiet(
+                    mut b,
+                    msg.serial,
+                    msg.sender,
+                    "org.freedesktop.DBus.Error.UnknownMethod",
+                    "unknown method",
+                )
+            }
+            .None
+        }
+        .Signal => {
+            if dbus_decode_authentic_name_owner_changed(msg) is .Some(noc) {
+                if noc.name == KWIN_BUS_NAME
+                    && (noc.new_owner.is_empty()
+                        || noc.old_owner == b.kwin_owner
+                        || noc.new_owner != b.kwin_owner)
+                {
+                    b.close()
+                    return .Lost
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn kwin_unload_with_bus(mut bus: DbusConn, path: str) needs { AfSys } {
+    let enc = DbusEncoder.new()
+    enc.write_string(kwin_script_name(path))
+    let _ = try bus.call_blocking(
+        KWIN_BUS_NAME,
+        "/Scripting",
+        KWIN_SCRIPTING_IFACE,
+        "unloadScript",
+        "s",
+        enc.view_of(),
+        DBUS_DEFAULT_TIMEOUT_MS,
+    )
+    let _ = AfSys.unlink(path)
+}
+
+/// Short lowercase backend name (`"kwin"`).
+pub fn KWinBackend.name(_b: KWinBackend) -> str {
+    "kwin"
+}
+
+/// Non-blocking file descriptor to monitor in `epoll`, or `.None` if closed.
+pub fn KWinBackend.raw_fd(b: KWinBackend) -> Option<i32> {
+    match b.bus {
+        .Some(bus) => {
+            let fd = bus.raw_fd()
+            if fd >= 0 { .Some(fd) } else { .None }
+        }
+        .None => .None
+    }
+}
+
+/// Unique D-Bus name of the backend connection, or `.None` if closed.
+pub fn KWinBackend.unique_name(b: KWinBackend) -> Option<str> {
+    match b.bus {
+        .Some(bus) => .Some(bus.unique_name())
+        .None => .None
+    }
+}
+
+/// Drain all currently available D-Bus messages without blocking.
+/// Closes the backend before returning `.Lost`.
+pub fn KWinBackend.on_readable(mut b: KWinBackend) -> BackendChange needs { AfSys, std.sys.Stdio } {
+    let change: BackendChange = .None
+    while true {
+        let .Some(bus) = std.mem.take(mut b.bus) else {
+            return .Lost
+        }
+        let drain_res = try bus.drain_incoming()
+        b.bus = .Some(move bus)
+        let msgs = match move drain_res {
+            .Ok(m) => move m
+            .Err(_) => {
+                b.close()
+                return .Lost
+            }
+        }
+
+        for msg in move msgs {
+            let c = kwin_handle_message(mut b, msg)
+            change = stronger_change(change, c)
+            if change == .Lost {
+                return .Lost
+            }
+        }
+
+        match b.bus {
+            .None => return .Lost
+            .Some(cur_bus) => {
+                if cur_bus.is_eof() {
+                    b.close()
+                    return .Lost
+                }
+                if !cur_bus.has_pending() {
+                    break
+                }
+            }
+        }
+    }
+    change
+}
+
+/// Return the current window visibility snapshot, or `.None` when unknown.
+pub fn KWinBackend.snapshot(b: KWinBackend) -> Option<Snapshot> {
+    b.snap.clone()
+}
+
+/// Unload the KWin script, remove its temporary file, and close the D-Bus connection. Idempotent.
+pub fn KWinBackend.close(mut b: KWinBackend) needs { AfSys } {
+    let script_opt = std.mem.take(mut b.script)
+    let bus_opt = std.mem.take(mut b.bus)
+    match move bus_opt {
+        .Some(bus) => {
+            if move script_opt is .Some(path) {
+                kwin_unload_with_bus(mut bus, path)
+            }
+            bus.close()
+        }
+        .None => {
+            if move script_opt is .Some(path) {
+                let _ = AfSys.unlink(path)
+            }
+        }
+    }
+}
+
+/// List leftover `focus-*.js` script paths in `$runtime_dir/aurora-focus`.
+pub fn kwin_leftover_scripts(runtime_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let dir = std.path.join(runtime_dir, "aurora-focus")
+    let entries_res = try std.sys.Fs.list(dir)
+    let .Ok(entries) = move entries_res else {
+        return []
+    }
+    let paths: Vec<str> = []
+    for entry in entries {
+        if entry.name.starts_with("focus-") && entry.name.ends_with(".js") {
+            paths.push(std.path.join(dir, entry.name))
+        }
+    }
+    paths.sort()
+    paths
+}
+
+/// Remove and unload any leftover `focus-*.js` scripts from a previously killed instance.
+pub fn kwin_clean_up(runtime_dir: str) needs { AfSys, std.sys.Env, std.sys.Fs } {
+    let paths = kwin_leftover_scripts(runtime_dir)
+    if paths.is_empty() {
+        return
+    }
+    let bus_res = try DbusConn.connect_session()
+    let .Ok(bus) = move bus_res else {
+        return
+    }
+    defer bus.close()
+    for path in paths {
+        kwin_unload_with_bus(mut bus, path)
+    }
+}
+
+/// Clean up leftovers against an explicit D-Bus address (primarily for tests).
+pub fn kwin_clean_up_on_address(runtime_dir: str, bus_address: str) needs { AfSys, std.sys.Fs } {
+    let paths = kwin_leftover_scripts(runtime_dir)
+    if paths.is_empty() {
+        return
+    }
+    let bus_res = try DbusConn.connect_address(bus_address)
+    let .Ok(bus) = move bus_res else {
+        return
+    }
+    defer bus.close()
+    for path in paths {
+        kwin_unload_with_bus(mut bus, path)
+    }
+}
