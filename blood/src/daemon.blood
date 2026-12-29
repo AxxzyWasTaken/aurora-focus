@@ -320,16 +320,51 @@ pub fn daemon_open(
     }
 }
 
-/// Enable thread-level E-core / P-core affinity tracking using dynamically detected CPU masks.
-pub fn daemon_set_cpu_masks(mut d: Daemon, move masks: Option<CpuMasks>) {
+/// Enable thread-level E-core / P-core affinity and Dual-Cluster Isolation tracking.
+/// Releases any existing pins cleanly before replacing the tracker.
+pub fn daemon_set_cpu_masks(mut d: Daemon, move masks: Option<CpuMasks>) needs { AfSys, std.sys.Fs } {
+    daemon_release_threads_inner(mut d, true)
     d.thread_aff = match move masks {
-        .Some(m) => .Some(thread_aff_new(move m))
+        .Some(m) => {
+            let tr = thread_aff_new(move m)
+            let hz = AfSys.clk_tck()
+            if hz > 0 {
+                thread_aff_set_clk_tck(mut tr, hz.to_u64())
+            }
+            .Some(move tr)
+        }
         .None => .None
     }
 }
 
 priv fn daemon_needs_backend(d: Daemon) -> bool {
+    // Keep the compositor backend active in `performance` too when thread-level
+    // Dual-Cluster Isolation / worker P-core boost / BgShaderReopt confinement is enabled.
     ctrl_enforcing(d.ctl) || d.thread_aff.is_some()
+}
+
+priv fn daemon_maybe_refresh_topo(mut tr: ThreadAffTracker, cpu_root: str, proc: Proc) needs { AfSys, std.sys.Fs } {
+    if !tr.needs_topo_refresh {
+        return
+    }
+    tr.needs_topo_refresh = false
+    match topo_read_cpu_masks(cpu_root) {
+        .Some(fresh_masks) => {
+            if fresh_masks != tr.masks {
+                // Update masks FIRST so any -EINVAL fallback during release uses the fresh online all_cpus!
+                tr.masks = move fresh_masks
+                thread_aff_release_all(mut tr, proc, false)
+            }
+        }
+        .None => {
+            // Hotplug/suspend collapsed topology to symmetric (e.g. all E-cores offlined):
+            // release existing pins cleanly and clear asymmetric masks so sweeps stop hitting -EINVAL.
+            thread_aff_release_all(mut tr, proc, false)
+            tr.masks.e_cpus = []
+            tr.masks.p_cpus = []
+            tr.masks.p_clusters = []
+        }
+    }
 }
 
 priv fn daemon_sweep_threads(mut d: Daemon) needs { AfSys, std.sys.Fs, std.sys.Stdio } {
@@ -337,21 +372,29 @@ priv fn daemon_sweep_threads(mut d: Daemon) needs { AfSys, std.sys.Fs, std.sys.S
         return
     }
     let tr = move tr0
+    daemon_maybe_refresh_topo(mut tr, d.cpu_root, d.ctl.proc)
     if d.thread_snap is .Some(snap) {
-        thread_aff_sweep(mut tr, d.ctl.proc, d.ctl.cg, snap)
+        let ac_online = topo_is_ac_online(TOPO_DEFAULT_POWER_SUPPLY)
+        thread_aff_sweep(mut tr, d.ctl.proc, d.ctl.cg, snap, d.ctl.profile, ac_online)
+        // If sweep detected post-suspend ResetStale or hotplug -EINVAL, refresh immediately.
+        daemon_maybe_refresh_topo(mut tr, d.cpu_root, d.ctl.proc)
     } else {
-        thread_aff_release_all(mut tr)
+        thread_aff_release_all(mut tr, d.ctl.proc, false)
     }
     d.thread_aff = .Some(move tr)
 }
 
-priv fn daemon_release_threads(mut d: Daemon) needs { AfSys } {
+priv fn daemon_release_threads_inner(mut d: Daemon, force_drop: bool) needs { AfSys, std.sys.Fs } {
     let .Some(tr0) = std.mem.take(mut d.thread_aff) else {
         return
     }
     let tr = move tr0
-    thread_aff_release_all(mut tr)
+    thread_aff_release_all(mut tr, d.ctl.proc, force_drop)
     d.thread_aff = .Some(move tr)
+}
+
+priv fn daemon_release_threads(mut d: Daemon) needs { AfSys, std.sys.Fs } {
+    daemon_release_threads_inner(mut d, false)
 }
 
 priv fn daemon_stop(mut d: Daemon, code: u8) {
@@ -674,6 +717,9 @@ priv fn daemon_profile_changed(mut d: Daemon) needs { AfSys, std.sys.Env, std.sy
                 return
             }
         }
+        if d.thread_snap.is_some() {
+            daemon_sweep_threads(mut d)
+        }
     }
     daemon_sync(mut d)
 }
@@ -988,13 +1034,18 @@ priv fn daemon_sync(mut d: Daemon) needs { AfSys, std.sys.Env, std.sys.Fs, std.s
         return
     }
 
-    let wants_threads: bool = if d.thread_aff.is_some() {
-        match d.thread_snap {
-            .Some(s) => !s.window_pids.is_empty()
-            .None => false
+    let wants_threads: bool = match d.thread_aff {
+        .Some(tr) => {
+            if !tr.pinned.is_empty() {
+                true
+            } else {
+                match d.thread_snap {
+                    .Some(s) => !s.window_pids.is_empty()
+                    .None => false
+                }
+            }
         }
-    } else {
-        false
+        .None => false
     }
     if wants_threads {
         if !d.timers.has_timer("threads") {
@@ -1024,7 +1075,7 @@ pub fn daemon_cleanup(mut d: Daemon) needs { AfSys, std.sys.Fs, std.sys.Clock, s
     // and so daemon_stop_audio()'s ctrl_set_audio(.None) sees snap == .None.
     ctrl_release(mut d.ctl)
     d.thread_snap = .None
-    daemon_release_threads(mut d)
+    daemon_release_threads_inner(mut d, true)
     daemon_close_backend(mut d)
     daemon_stop_audio(mut d)
     daemon_stop_file_monitor(mut d)

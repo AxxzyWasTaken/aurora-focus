@@ -25,6 +25,7 @@ pub extern service AfSys {
     fn getuid() -> u32 = "af_getuid"
     fn getpid() -> i32 = "af_getpid"
     fn monotonic_ns() -> u64 = "af_monotonic_ns"
+    fn boottime_ns() -> u64 = "af_boottime_ns"
     fn stat_mtime_ns(path: [u8]) -> i64 = "af_stat_mtime_ns"
     fn chmod_mode(path: [u8], mode: u32) -> i32 = "af_chmod_mode"
     fn unlink(path: [u8]) -> i32 = "af_unlink"
@@ -38,4 +39,7 @@ pub extern service AfSys {
     fn sched_setaffinity(tid: i32, cpus: [u32]) -> i32 = "af_sched_setaffinity"
     fn sched_getaffinity(tid: i32, mut out_cpus: [u32]) -> i64 = "af_sched_getaffinity"
     fn raise_tid_nice(tid: i32, min_nice: i32) -> i32 = "af_raise_tid_nice"
+    fn clk_tck() -> i64 = "af_clk_tck"
+    fn sched_get_uclamp(tid: i32, mut out_min: u32, mut out_max: u32, mut out_flags: u64) -> i32 = "af_sched_get_uclamp"
+    fn sched_set_uclamp_min(tid: i32, util_min: u32) -> i32 = "af_sched_set_uclamp_min"
 }

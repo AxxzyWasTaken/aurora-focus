@@ -53,5 +53,107 @@ test "proc live /proc/self/stat read works on host Linux" {
         assert st.is_some()
         let cm = proc_comm(p, self_pid)
         assert cm.is_some()
+        let tst = proc_task_stat(p, self_pid, self_pid)
+        assert tst.is_some()
+        let .Some(ts) = tst else { assert false; return }
+        assert !ts.comm.is_empty()
+        assert ts.starttime > 0
+        assert ts.nice >= -20 && ts.nice <= 19
+        assert ts.policy == 0
+    }
+}
+
+test "proc parse task stat preserves leading spaces nested parens empty comm policy and rejects truncated" {
+    // Post-')' fields:
+    // 0:S 1:ppid 2..10(9 zeros) 11:utime 12:stime 13:cutime 14:cstime 15:prio 16:nice 17:nthr 18:itreal 19:start
+    let line1 = "20799 ( RBX Worker B) S 1 0 0 0 0 0 0 0 0 0 120 30 0 0 12 -8 1 0 55555 0 0\n"
+    let b1 = std.bytes.of_str(line1)
+    assert proc_parse_task_stat(b1.view_of()) == .Some(TaskStat {
+        comm: " RBX Worker B"
+        utime: 120
+        stime: 30
+        priority: 12
+        nice: -8
+        starttime: 55555
+        policy: 0
+    })
+
+    // RT SCHED_FIFO thread has priority < 0 even when nice == 0, plus nested parens in comm.
+    let line2 = "20800 (audio (rt) 0) R 1 0 0 0 0 0 0 0 0 0 40 5 0 0 -50 0 1 0 77777 0 0\n"
+    let b2 = std.bytes.of_str(line2)
+    assert proc_parse_task_stat(b2.view_of()) == .Some(TaskStat {
+        comm: "audio (rt) 0"
+        utime: 40
+        stime: 5
+        priority: -50
+        nice: 0
+        starttime: 77777
+        policy: 0
+    })
+
+    // Full 41+ field stat line with SCHED_IDLE (policy = 5 at post-')' index 38) and empty comm "()".
+    // Post-')' indices 20..37 = 18 zeros, then index 38 = 5 (SCHED_IDLE).
+    let pad18 = std.text.repeat("0 ", 18)
+    let line3 = "123 () S 1 0 0 0 0 0 0 0 0 0 50 10 0 0 20 0 1 0 9001 ${pad18}5 0 0\n"
+    let b3 = std.bytes.of_str(line3)
+    assert proc_parse_task_stat(b3.view_of()) == .Some(TaskStat {
+        comm: ""
+        utime: 50
+        stime: 10
+        priority: 20
+        nice: 0
+        starttime: 9001
+        policy: 5
+    })
+
+    // Truncated stat line (missing starttime) returns None.
+    let trunc = std.bytes.of_str("123 (foo) R 1 0 0 0\n")
+    assert proc_parse_task_stat(trunc.view_of()) == .None
+}
+
+test "proc path basename exe symlink and cmdline parsing" {
+    assert proc_path_basename("/usr/bin/firefox") == "firefox"
+    assert proc_path_basename("/usr/bin/firefox (deleted)") == "firefox"
+    assert proc_path_basename("C:\\Program Files\\Game\\HollowKnight.exe") == "HollowKnight.exe"
+    assert proc_path_basename("cordial") == "cordial"
+
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/proc/42")?
+        let raw_cmd = b"/opt/proton/wine64-preloader\x00C:\\Game\\HollowKnight.exe\x00--fullscreen\x00"
+        let cmd_vec: Vec<u8> = Vec.with_capacity(raw_cmd.len())
+        for b in raw_cmd {
+            cmd_vec.push(b)
+        }
+        std.sys.Fs.write("/proc/42/cmdline", cmd_vec)?
+        let p = proc_new("/proc")
+        let args = proc_cmdline(p, 42)
+        assert args.len() == 3
+        assert args[0] == "/opt/proton/wine64-preloader"
+        assert args[1] == "C:\\Game\\HollowKnight.exe"
+        assert args[2] == "--fullscreen"
+
+        // Long wrapper cmdline (> 16 args) preserves trailing wrapped .exe target within 4096 bytes.
+        std.sys.Fs.make_dir_all("/proc/43")?
+        let long_vec: Vec<u8> = []
+        for idx in 0u32..20u32 {
+            let arg = "--flag-$idx"
+            for b in std.bytes.of_str(arg) { long_vec.push(b) }
+            long_vec.push(0u8)
+        }
+        for b in std.bytes.of_str("C:\\Program Files\\Firefox\\firefox.exe") { long_vec.push(b) }
+        long_vec.push(0u8)
+        std.sys.Fs.write("/proc/43/cmdline", long_vec)?
+        let long_args = proc_cmdline(p, 43)
+        assert long_args.len() == 21
+        assert long_args[20] == "C:\\Program Files\\Firefox\\firefox.exe"
+    }
+
+    provide { std.sys.SystemFs, AfSys } {
+        let self_pid = AfSys.getpid()
+        let p = proc_system()
+        let exe = proc_exe_basename(p, self_pid)
+        assert exe.is_some()
+        let args = proc_cmdline(p, self_pid)
+        assert !args.is_empty()
     }
 }

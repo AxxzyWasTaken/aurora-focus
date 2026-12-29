@@ -16,6 +16,7 @@
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/timerfd.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -226,6 +227,17 @@ int32_t af_getpid(void) { return (int32_t)getpid(); }
 
 uint64_t af_monotonic_ns(void) {
     struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+uint64_t af_boottime_ns(void) {
+    struct timespec ts;
+#ifdef CLOCK_BOOTTIME
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0) {
+        return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    }
+#endif
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
@@ -451,6 +463,96 @@ int32_t af_raise_tid_nice(int32_t tid, int32_t min_nice) {
     errno = 0;
     int cur = getpriority(PRIO_PROCESS, (id_t)tid);
     if (cur == -1 && errno != 0) return -errno;
+    if (cur < 0) return -EPERM;
     if (cur >= min_nice) return 0;
     return setpriority(PRIO_PROCESS, (id_t)tid, min_nice) == 0 ? 0 : -errno;
+}
+
+int64_t af_clk_tck(void) {
+    long hz = sysconf(_SC_CLK_TCK);
+    return hz > 0 ? (int64_t)hz : 100;
+}
+
+/* Linux UAPI struct sched_attr (SCHED_ATTR_SIZE_VER1 = 56 bytes, x86_64 & aarch64). */
+struct af_sched_attr {
+    uint32_t size;
+    uint32_t sched_policy;
+    uint64_t sched_flags;
+    int32_t  sched_nice;
+    uint32_t sched_priority;
+    uint64_t sched_runtime;
+    uint64_t sched_deadline;
+    uint64_t sched_period;
+    uint32_t sched_util_min;
+    uint32_t sched_util_max;
+};
+
+#define AF_SCHED_FLAG_KEEP_POLICY    0x08ULL
+#define AF_SCHED_FLAG_KEEP_PARAMS    0x10ULL
+#define AF_SCHED_FLAG_UTIL_CLAMP_MIN 0x20ULL
+
+int32_t af_sched_get_uclamp(int32_t tid, uint32_t *out_min, uint32_t *out_max, uint64_t *out_flags) {
+    if (tid <= 0) return -EINVAL;
+#ifdef SYS_sched_getattr
+    struct af_sched_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    if (syscall(SYS_sched_getattr, (pid_t)tid, &attr, (unsigned int)sizeof(attr), 0U) != 0) {
+        return -errno;
+    }
+    if (attr.size < (uint32_t)sizeof(attr)) {
+        return -EOPNOTSUPP;
+    }
+    if (out_min) *out_min = (attr.sched_util_min <= 1024U) ? attr.sched_util_min : 0U;
+    if (out_max) *out_max = (attr.sched_util_max <= 1024U) ? attr.sched_util_max : 1024U;
+    if (out_flags) *out_flags = attr.sched_flags;
+    return 0;
+#else
+    (void)out_min;
+    (void)out_max;
+    (void)out_flags;
+    return -ENOSYS;
+#endif
+}
+
+/* Set per-thread uclamp.min (0..=1024) or reset to kernel default (UINT32_MAX / UCLAMP_NONE).
+ * Always passes KEEP_POLICY | KEEP_PARAMS | UTIL_CLAMP_MIN so the kernel atomically preserves
+ * policy, nice, RT priority, slice, and sched_reset_on_fork (zero TOCTOU policy demotion and
+ * zero permanent ROF=1 leak). Checks cur.sched_util_max first (-ERANGE if util_min > util_max)
+ * so intentionally capped threads are never fought with repeated -EINVAL. */
+int32_t af_sched_set_uclamp_min(int32_t tid, uint32_t util_min) {
+    if (tid <= 0 || (util_min > 1024U && util_min != UINT32_MAX)) return -EINVAL;
+#if defined(SYS_sched_setattr) && defined(SYS_sched_getattr)
+    struct af_sched_attr cur;
+    memset(&cur, 0, sizeof(cur));
+    if (syscall(SYS_sched_getattr, (pid_t)tid, &cur, (unsigned int)sizeof(cur), 0U) != 0) {
+        return -errno;
+    }
+    if (cur.size < (uint32_t)sizeof(cur)) {
+        return -EOPNOTSUPP;
+    }
+
+    struct af_sched_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.size = (uint32_t)sizeof(attr);
+    attr.sched_flags = AF_SCHED_FLAG_KEEP_POLICY | AF_SCHED_FLAG_KEEP_PARAMS | AF_SCHED_FLAG_UTIL_CLAMP_MIN;
+
+    if (util_min == UINT32_MAX) {
+        attr.sched_util_min = UINT32_MAX;
+        if (syscall(SYS_sched_setattr, (pid_t)tid, &attr, 0U) == 0) return 0;
+        int e = errno;
+        if (e == EINVAL) {
+            attr.sched_util_min = 0U;
+            return syscall(SYS_sched_setattr, (pid_t)tid, &attr, 0U) == 0 ? 0 : -errno;
+        }
+        return -e;
+    }
+
+    uint32_t cur_max = (cur.sched_util_max <= 1024U) ? cur.sched_util_max : 1024U;
+    if (util_min > cur_max) return -ERANGE;
+
+    attr.sched_util_min = util_min;
+    return syscall(SYS_sched_setattr, (pid_t)tid, &attr, 0U) == 0 ? 0 : -errno;
+#else
+    return -ENOSYS;
+#endif
 }

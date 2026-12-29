@@ -9,6 +9,18 @@ pub struct ProcStat {
     pub starttime: u64
 }
 
+/// Parsed per-thread fields from `/proc/<pid>/task/<tid>/stat`.
+@derive(Eq, Show)
+pub struct TaskStat {
+    pub comm: str
+    pub utime: u64
+    pub stime: u64
+    pub priority: i32
+    pub nice: i32
+    pub starttime: u64
+    pub policy: u32
+}
+
 /// Aggregated metadata for a single PID from `/proc/<pid>/{stat,comm,cgroup}`.
 @derive(Eq, Show)
 pub struct ProcInfo {
@@ -108,6 +120,149 @@ pub fn proc_parse_stat(data: [u8]) -> Option<ProcStat> {
     .Some(ProcStat { ppid: ppid, starttime: starttime })
 }
 
+/// Parse `(comm, utime, stime, priority, nice, starttime, policy)` from raw
+/// `/proc/<pid>/task/<tid>/stat` bytes. Preserves exact bytes inside `(...)`,
+/// including leading spaces like `" RBX Worker A"` or empty `""`.
+/// `policy` (field 41, post-`)` index 38) defaults to `0` (`SCHED_NORMAL`) if omitted.
+pub fn proc_parse_task_stat(data: [u8]) -> Option<TaskStat> {
+    let n = data.len()
+    let open_pos: Option<u64> = .None
+    for i in 0..n {
+        if data[i] == '(' {
+            open_pos = .Some(i)
+            break
+        }
+    }
+    let .Some(open) = open_pos else { return .None }
+
+    let close_pos: Option<u64> = .None
+    let idx: u64 = n
+    while idx > open {
+        idx -= 1
+        if data[idx] == ')' {
+            close_pos = .Some(idx)
+            break
+        }
+    }
+    let .Some(close) = close_pos else { return .None }
+    let comm = std.text.from_utf8_lossy(data[open + 1..close])
+
+    let pos: u64 = close + 1
+    let field_idx: u64 = 0
+    let utime_opt: Option<u64> = .None
+    let stime_opt: Option<u64> = .None
+    let prio_opt: Option<i32> = .None
+    let nice_opt: Option<i32> = .None
+    let start_opt: Option<u64> = .None
+    let policy: u32 = 0
+
+    while pos < n {
+        while pos < n && std.text.is_ascii_space(data[pos]) {
+            pos += 1
+        }
+        if pos >= n {
+            break
+        }
+        let tok_start = pos
+        while pos < n && !std.text.is_ascii_space(data[pos]) {
+            pos += 1
+        }
+        let tok_end = pos
+
+        // Post-`)` indices: 11 = utime, 12 = stime, 15 = priority, 16 = nice, 19 = starttime, 38 = policy.
+        if field_idx == 11 {
+            let s: str = try {
+                std.text.from_utf8_slice(data[tok_start..tok_end])?
+            } catch {
+                std.Malformed { .. } => return .None
+            }
+            let parsed: u64 = try {
+                std.num.parse_u64(s)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .None
+            }
+            utime_opt = .Some(parsed)
+        } else if field_idx == 12 {
+            let s: str = try {
+                std.text.from_utf8_slice(data[tok_start..tok_end])?
+            } catch {
+                std.Malformed { .. } => return .None
+            }
+            let parsed: u64 = try {
+                std.num.parse_u64(s)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .None
+            }
+            stime_opt = .Some(parsed)
+        } else if field_idx == 15 {
+            let s: str = try {
+                std.text.from_utf8_slice(data[tok_start..tok_end])?
+            } catch {
+                std.Malformed { .. } => return .None
+            }
+            let parsed: i32 = try {
+                std.num.parse_i32(s)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .None
+            }
+            prio_opt = .Some(parsed)
+        } else if field_idx == 16 {
+            let s: str = try {
+                std.text.from_utf8_slice(data[tok_start..tok_end])?
+            } catch {
+                std.Malformed { .. } => return .None
+            }
+            let parsed: i32 = try {
+                std.num.parse_i32(s)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .None
+            }
+            nice_opt = .Some(parsed)
+        } else if field_idx == 19 {
+            let s: str = try {
+                std.text.from_utf8_slice(data[tok_start..tok_end])?
+            } catch {
+                std.Malformed { .. } => return .None
+            }
+            let parsed: u64 = try {
+                std.num.parse_u64(s)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .None
+            }
+            start_opt = .Some(parsed)
+        } else if field_idx == 38 {
+            let s: str = try {
+                std.text.from_utf8_slice(data[tok_start..tok_end])?
+            } catch {
+                std.Malformed { .. } => return .None
+            }
+            let parsed: u32 = try {
+                std.num.parse_u32(s)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .None
+            }
+            policy = parsed
+            break
+        }
+        field_idx += 1
+    }
+
+    let .Some(utime) = utime_opt else { return .None }
+    let .Some(stime) = stime_opt else { return .None }
+    let .Some(priority) = prio_opt else { return .None }
+    let .Some(nice) = nice_opt else { return .None }
+    let .Some(starttime) = start_opt else { return .None }
+    .Some(TaskStat {
+        comm: move comm
+        utime: utime
+        stime: stime
+        priority: priority
+        nice: nice
+        starttime: starttime
+        policy: policy
+    })
+}
+
 /// Parse the cgroup v2 path (after `0::`) from raw `/proc/<pid>/cgroup` bytes.
 pub fn proc_parse_cgroup(data: [u8]) -> Option<str> {
     let n = data.len()
@@ -152,7 +307,7 @@ pub fn proc_stat(p: Proc, pid: i32) -> Option<ProcStat> needs { std.sys.Fs } {
 }
 
 /// Return the trimmed process name from `/proc/<pid>/comm`, or `.None` when unavailable.
-priv fn proc_comm(p: Proc, pid: i32) -> Option<str> needs { std.sys.Fs } {
+pub fn proc_comm(p: Proc, pid: i32) -> Option<str> needs { std.sys.Fs } {
     if pid <= 0 {
         return .None
     }
@@ -163,6 +318,80 @@ priv fn proc_comm(p: Proc, pid: i32) -> Option<str> needs { std.sys.Fs } {
         std.sys.IoError { .. } | std.Malformed { .. } => return .None
     }
     .Some(text.trim_end())
+}
+
+/// Extract the executable basename from a Linux `/proc/<pid>/exe` target path
+/// (stripping any trailing `" (deleted)"` suffix).
+pub fn proc_path_basename(raw_path: str) -> str {
+    let trimmed = raw_path.trim()
+    let clean: str = if trimmed.ends_with(" (deleted)") && trimmed.len() > 10 {
+        let s: view str = trimmed[0..trimmed.len() - 10]
+        s.to_owned()
+    } else {
+        trimmed
+    }
+    let n = clean.len()
+    let last_sep: Option<u64> = .None
+    for i in 0..n {
+        let b = clean.byte(i)
+        if b == '/' || b == '\\' {
+            last_sep = .Some(i)
+        }
+    }
+    match last_sep {
+        .Some(pos) => {
+            let tail: view str = clean[pos + 1..]
+            tail.to_owned()
+        }
+        .None => clean
+    }
+}
+
+/// Return the executable basename from `/proc/<pid>/exe` symlink (immune to 15-char `comm`
+/// truncation and `prctl(PR_SET_NAME)`), or `.None` when unreadable.
+pub fn proc_exe_basename(p: Proc, pid: i32) -> Option<str> needs { std.sys.Fs } {
+    if pid <= 0 {
+        return .None
+    }
+    let path = proc_pid_file(p, pid, "exe")
+    let target: str = try {
+        std.sys.Fs.read_link(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let base = proc_path_basename(target)
+    if base.is_empty() {
+        return .None
+    }
+    .Some(move base)
+}
+
+/// Read NUL-separated `/proc/<pid>/cmdline` arguments (up to 4096 bytes), or empty if unreadable.
+pub fn proc_cmdline(p: Proc, pid: i32) -> Vec<str> needs { std.sys.Fs } {
+    if pid <= 0 {
+        return []
+    }
+    let path = proc_pid_file(p, pid, "cmdline")
+    let data: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return []
+    }
+    let lim = if data.len() > 4096 { 4096u64 } else { data.len() }
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..lim {
+        if data[i] == 0 {
+            if i > start {
+                out.push(std.text.from_utf8_lossy(data[start..i]))
+            }
+            start = i + 1
+        }
+    }
+    if lim > start {
+        out.push(std.text.from_utf8_lossy(data[start..lim]))
+    }
+    out
 }
 
 /// Return the cgroup v2 path (after `0::`) for `pid`, or `.None`.
@@ -248,6 +477,23 @@ pub fn proc_task_comm(p: Proc, pid: i32, tid: i32) -> Option<str> needs { std.sy
     }
     let text = std.text.from_utf8_lossy(data.view_of())
     .Some(proc_strip_line_end(text))
+}
+
+/// Read `/proc/<pid>/task/<tid>/stat` for a single thread, or `.None` when gone/unreadable.
+pub fn proc_task_stat(p: Proc, pid: i32, tid: i32) -> Option<TaskStat> needs { std.sys.Fs } {
+    if pid <= 0 || tid <= 0 {
+        return .None
+    }
+    let flavor = std.path.host_flavor()
+    let task_dir = proc_pid_file(p, pid, "task")
+    let tid_dir = std.path.join_in(flavor, task_dir, "$tid")
+    let path = std.path.join_in(flavor, tid_dir, "stat")
+    let data: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    proc_parse_task_stat(data.view_of())
 }
 
 /// Return direct child PIDs listed in `/proc/<pid>/task/<tid>/children`, if readable.
