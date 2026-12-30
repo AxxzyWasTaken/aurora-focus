@@ -1,7 +1,8 @@
 #!/bin/sh
 # Install for the current user; no root needed. Run it as the desktop user.
-#   ./install.sh             install, enable and start
-#   ./install.sh --no-start  install the files only
+#   ./install.sh                     install, enable and start
+#   ./install.sh --no-start          install the files only
+#   ./install.sh --bin /path/to/bin  install using a prebuilt binary
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 lib=$HOME/.local/lib/aurora-focus
@@ -12,19 +13,63 @@ uid=$(id -u)
 app=/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service/app.slice
 
 die() { echo "install: $*" >&2; exit 1; }
+usage() {
+	cat <<'EOF'
+Usage: install.sh [OPTIONS]
+
+Options:
+  --bin PATH       Use a prebuilt aurora-focus binary instead of building from source
+  --prebuilt PATH  Alias for --bin
+  --no-start       Install files without enabling or starting the systemd user service
+  -h, --help       Show this help message
+EOF
+}
+
+no_start=0
+prebuilt_bin=
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+	--no-start)
+		no_start=1
+		;;
+	--bin|--prebuilt)
+		[ "$#" -ge 2 ] || die "$1 requires a path argument"
+		shift
+		prebuilt_bin=$1
+		;;
+	--bin=*|--prebuilt=*)
+		prebuilt_bin=${1#*=}
+		[ -n "$prebuilt_bin" ] || die "${1%%=*} requires a path argument"
+		;;
+	-h|--help)
+		usage
+		exit 0
+		;;
+	*)
+		die "unknown option: $1 (try --help)"
+		;;
+	esac
+	shift
+done
+
 [ "$uid" != 0 ] || die "run this as the desktop user, not root"
 [ -w "$app/cpu.uclamp.max" ] ||
 	die "$app/cpu.uclamp.max is missing or not writable (kernel without CONFIG_UCLAMP_TASK_GROUP?)"
 command -v pw-dump >/dev/null || die "pw-dump not found (package pipewire)"
 
-if [ -n "${AURORA_FOCUS_BIN:-}" ]; then
+if [ -n "$prebuilt_bin" ]; then
+	bin=$prebuilt_bin
+	[ -x "$bin" ] || die "prebuilt binary is not executable: $bin"
+elif [ -n "${AURORA_FOCUS_BIN:-}" ]; then
 	bin=$AURORA_FOCUS_BIN
 	[ -x "$bin" ] || die "AURORA_FOCUS_BIN is not executable: $bin"
+elif [ -f "$here/aurora-focus" ] && [ -x "$here/aurora-focus" ]; then
+	bin=$here/aurora-focus
 else
 	bin=$here/target/release/aurora-focus
 	if [ ! -x "$bin" ] || [ -n "$(find "$here/src" "$here/Cargo.toml" "$here/Cargo.lock" "$here/backends/kwin.js" -newer "$bin" 2>/dev/null)" ]; then
 		command -v cargo >/dev/null ||
-			die "cargo not found (install Rust to build from source, or set AURORA_FOCUS_BIN)"
+			die "cargo not found (install Rust to build from source, or pass --bin /path/to/aurora-focus)"
 		(cd "$here" && cargo build --release)
 	fi
 fi
@@ -47,7 +92,7 @@ if command -v gnome-shell >/dev/null; then
 	echo "GNOME: log out and in, then run: gnome-extensions enable $extension"
 fi
 systemctl --user daemon-reload
-[ "${1:-}" != --no-start ] || { echo "installed, not started"; exit 0; }
+[ "$no_start" = 0 ] || { echo "installed, not started"; exit 0; }
 systemctl --user enable aurora-focus.service
 systemctl --user restart aurora-focus.service
 sleep 1

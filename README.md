@@ -11,6 +11,39 @@ The Linux kernel scheduler (**EEVDF / BORE + Energy-Aware Scheduling**) is great
 - **Never gets in the way:** Hidden music/voice calls are untouched, heavy background compiles or exports automatically get full P-cores back after 2 seconds so they finish fast (race-to-idle), and **`performance`** mode steps completely out of the way.
 - **Zero fluff:** A single standalone Rust binary (~1.1 MiB) with zero Python, PyGObject, GLib, or libX11 runtime dependencies. Works across **Hyprland, Sway, i3, niri, KDE Plasma, GNOME, and X11** on any hybrid big.LITTLE Linux machine (built for Apple Silicon / [Aurora](https://github.com/aurora-silicon)). Keeps your in-kernel BORE + EAS scheduler, needs no `sched_ext`, no kernel patches, no root, sleeps with **0 wakeups** when idle, and restores everything cleanly on exit or crash.
 
+## Quick Install (Releases)
+
+Prebuilt Linux binaries for **aarch64** (Apple Silicon) and **x86_64** are published on the [GitHub Releases](https://github.com/AxxzyWasTaken/aurora-focus/releases) tab — no Rust or Cargo required.
+
+### One-line install (any distro, no root)
+
+Run as your desktop user:
+
+```sh
+curl -fsSL https://github.com/AxxzyWasTaken/aurora-focus/releases/latest/download/install-release.sh | bash
+```
+
+Pass `--no-start` to install without starting the service (`... | bash -s -- --no-start`), or `--version v0.2.0` to pin a release.
+
+### Debian / Ubuntu (`.deb`)
+
+Download the `.deb` for your architecture from [Releases](https://github.com/AxxzyWasTaken/aurora-focus/releases/latest) (`arm64` for Apple Silicon, `amd64` for x86_64):
+
+```sh
+sudo apt install ./aurora-focus_*_arm64.deb   # or amd64
+systemctl --user daemon-reload && systemctl --user enable --now aurora-focus.service
+```
+
+### Manual tarball install
+
+Download `aurora-focus-<tag>-linux-<arch>.tar.gz` (and optionally `SHA256SUMS.txt`) from [Releases](https://github.com/AxxzyWasTaken/aurora-focus/releases/latest):
+
+```sh
+tar -xzf aurora-focus-*-linux-$(uname -m).tar.gz
+cd aurora-focus-*-linux-$(uname -m)
+./install.sh
+```
+
 ## Supported desktops
 
 | Backend | Desktop | How it knows what is on screen | Tested with |

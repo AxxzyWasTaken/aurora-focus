@@ -1,0 +1,257 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.2.0); defaults to v<Cargo.toml version>'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  meta:
+    name: Resolve release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine tag and version
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "${{ inputs.tag }}" ]]; then
+            tag="${{ inputs.tag }}"
+          elif [[ "${{ github.ref_type }}" == "tag" ]]; then
+            tag="${{ github.ref_name }}"
+          else
+            cargo_ver="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+            tag="v${cargo_ver}"
+          fi
+          [[ "$tag" == v* ]] || tag="v${tag}"
+          version="${tag#v}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.arch }})
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+            deb_arch: arm64
+            target: aarch64-unknown-linux-gnu
+          - os: ubuntu-latest
+            arch: x86_64
+            deb_arch: amd64
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: |
+          cargo build --release --locked
+          file target/release/aurora-focus
+          ls -lh target/release/aurora-focus
+
+      - name: Package tarball and .deb
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          # 1. Tarball
+          pkg_name="aurora-focus-${TAG}-linux-${ARCH}"
+          stage="stage-tar/${pkg_name}"
+          mkdir -p "$stage"
+          install -Dm755 target/release/aurora-focus "$stage/aurora-focus"
+          install -Dm755 install.sh "$stage/install.sh"
+          install -Dm755 uninstall.sh "$stage/uninstall.sh"
+          install -Dm644 LICENSE "$stage/LICENSE"
+          install -Dm644 README.md "$stage/README.md"
+          cp -a systemd backends gnome-extension "$stage/"
+          tar -C stage-tar -czf "dist/${pkg_name}.tar.gz" "${pkg_name}"
+
+          # 2. Debian package (.deb)
+          deb_root="stage-deb/aurora-focus_${VERSION}_${DEB_ARCH}"
+          mkdir -p "$deb_root/DEBIAN"
+          install -Dm755 target/release/aurora-focus \
+            "$deb_root/usr/bin/aurora-focus"
+          sed 's|%h/.local/lib/aurora-focus/aurora-focus|/usr/bin/aurora-focus|g' \
+            systemd/aurora-focus.service \
+            > "$deb_root/aurora-focus.service.tmp"
+          install -Dm644 "$deb_root/aurora-focus.service.tmp" \
+            "$deb_root/usr/lib/systemd/user/aurora-focus.service"
+          rm -f "$deb_root/aurora-focus.service.tmp"
+          for prefix in app dbus; do
+            for kind in scope service; do
+              install -Dm644 "systemd/aurora-focus-${kind}.conf" \
+                "$deb_root/usr/lib/systemd/user/${prefix}-.${kind}.d/aurora-focus.conf"
+            done
+          done
+          install -Dm644 gnome-extension/extension.js \
+            "$deb_root/usr/share/gnome-shell/extensions/aurora-focus@axxzywastaken.github.io/extension.js"
+          install -Dm644 gnome-extension/metadata.json \
+            "$deb_root/usr/share/gnome-shell/extensions/aurora-focus@axxzywastaken.github.io/metadata.json"
+          install -Dm644 backends/kwin.js \
+            "$deb_root/usr/share/aurora-focus/backends/kwin.js"
+          install -Dm644 README.md \
+            "$deb_root/usr/share/doc/aurora-focus/README.md"
+          install -Dm644 packaging/debian/copyright \
+            "$deb_root/usr/share/doc/aurora-focus/copyright"
+          install -Dm644 LICENSE \
+            "$deb_root/usr/share/doc/aurora-focus/LICENSE"
+
+          installed_size="$(du -sk "$deb_root/usr" | cut -f1)"
+          cat > "$deb_root/DEBIAN/control" <<EOF
+          Package: aurora-focus
+          Version: ${VERSION}
+          Section: utils
+          Priority: optional
+          Architecture: ${DEB_ARCH}
+          Maintainer: AxxzyWasTaken <axxzytte@gmail.com>
+          Homepage: https://github.com/AxxzyWasTaken/aurora-focus
+          Depends: pipewire-bin, systemd
+          Recommends: power-profiles-daemon
+          Installed-Size: ${installed_size}
+          Description: Keep apps that are not on screen on the efficiency cores
+           Standalone Rust user daemon that steers hidden desktop apps onto efficiency
+           cores via cgroup v2 cpu.uclamp.max and cpu.weight without replacing the
+           in-kernel Linux scheduler.
+           .
+           Visible apps receive 8:1 CPU priority over hidden apps, hidden audio streams
+           and sustained background workloads are protected automatically, and
+           performance mode steps out of the way. Supports Hyprland, Sway, i3, niri,
+           KDE Plasma 6, GNOME 48-51, and EWMH X11 window managers.
+          EOF
+
+          cat > "$deb_root/DEBIAN/postinst" <<'EOF'
+          #!/bin/sh
+          set -e
+          if [ "$1" = "configure" ]; then
+            echo "aurora-focus installed. Enable the user service as your desktop user:"
+            echo "  systemctl --user daemon-reload && systemctl --user enable --now aurora-focus.service"
+          fi
+          EOF
+          chmod 0755 "$deb_root/DEBIAN/postinst"
+
+          dpkg-deb --root-owner-group --build "$deb_root" \
+            "dist/aurora-focus_${VERSION}_${DEB_ARCH}.deb"
+          dpkg-deb --info "dist/aurora-focus_${VERSION}_${DEB_ARCH}.deb"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.arch }}
+          path: dist/*
+
+  release:
+    name: Publish GitHub Release
+    needs: [meta, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Prepare installer and checksums
+        run: |
+          set -euo pipefail
+          install -Dm755 install-release.sh release-assets/install-release.sh
+          (
+            cd release-assets
+            LC_ALL=C sha256sum \
+              aurora-focus-*.tar.gz \
+              aurora-focus_*.deb \
+              install-release.sh \
+              > SHA256SUMS.txt
+          )
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<EOF
+          ## aurora-focus ${TAG}
+
+          Prebuilt Linux binaries for **aarch64** (Apple Silicon Linux) and **x86_64** — no Rust or Cargo required.
+
+          ### One-line install (any distro, no root)
+
+          \`\`\`sh
+          curl -fsSL https://github.com/${REPO}/releases/latest/download/install-release.sh | bash
+          \`\`\`
+
+          ### Debian / Ubuntu (\`.deb\`)
+
+          \`\`\`sh
+          # Apple Silicon (arm64)
+          curl -fsSLO https://github.com/${REPO}/releases/download/${TAG}/aurora-focus_${VERSION}_arm64.deb
+          sudo apt install ./aurora-focus_${VERSION}_arm64.deb
+
+          # x86_64 (amd64)
+          curl -fsSLO https://github.com/${REPO}/releases/download/${TAG}/aurora-focus_${VERSION}_amd64.deb
+          sudo apt install ./aurora-focus_${VERSION}_amd64.deb
+
+          # Enable as your desktop user
+          systemctl --user daemon-reload && systemctl --user enable --now aurora-focus.service
+          \`\`\`
+
+          ### Manual tarball install
+
+          \`\`\`sh
+          tar -xzf aurora-focus-${TAG}-linux-\$(uname -m).tar.gz
+          cd aurora-focus-${TAG}-linux-\$(uname -m)
+          ./install.sh
+          \`\`\`
+
+          ### Verification
+
+          \`\`\`sh
+          sha256sum -c SHA256SUMS.txt --ignore-missing
+          \`\`\`
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --clobber
+            gh release edit "${TAG}" --title "aurora-focus ${TAG}" --notes-file release-notes.md
+          else
+            gh release create "${TAG}" release-assets/* \
+              --title "aurora-focus ${TAG}" \
+              --notes-file release-notes.md
+          fi
