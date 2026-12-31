@@ -316,7 +316,7 @@ test "kwin script name strips suffix and embedded js matches backends kwin js" {
     assert kwin_script_name("focus-7") == "aurora-focus-7"
 
     provide { std.sys.Host } {
-        let disk_opt: Option<str> = try std.sys.Fs.read_text("../backends/kwin.js")
+        let disk_opt: Option<str> = try std.sys.Fs.read_text("backends/kwin.js")
         if disk_opt is .Some(disk_js) {
             assert kwin_embedded_js() == disk_js
         } else {

@@ -1,5 +1,6 @@
 Package {
     name: "aurora_focus"
+    version: "0.3.0"
     entry: "main"
     src: "src"
     ffi: Ffi {
