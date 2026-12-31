@@ -1,0 +1,49 @@
+// Unit tests for backend registry and candidate ordering.
+
+test "registry: own desktop first, x11 last" {
+    let cases: Vec<(str, str)> = [
+        ("Hyprland", "hyprland"),
+        ("sway", "sway"),
+        ("niri", "niri"),
+        ("i3", "i3"),
+        ("KDE", "kwin"),
+        ("GNOME", "gnome"),
+        ("ubuntu:GNOME", "gnome"),
+        ("XFCE", "hyprland"),
+        ("", "hyprland"),
+    ]
+    let expected_sorted = reg_backend_names()
+    expected_sorted.sort()
+
+    for c in cases {
+        let desktop = c.0
+        let first = c.1
+        let order = reg_candidates("auto", .Some(desktop.clone()))
+        assert order.len() == expected_sorted.len()
+        assert order[0] == first
+        assert order[order.len() - 1] == "x11"
+        let sorted = order.clone()
+        sorted.sort()
+        assert sorted == expected_sorted
+    }
+}
+
+test "registry: none desktop uses default order" {
+    let order = reg_candidates("auto", .None)
+    assert order == reg_backend_names()
+}
+
+test "registry: multiple desktops deduplicate in order" {
+    let order = reg_candidates("auto", .Some("KDE:ubuntu:GNOME:kde"))
+    assert order[0] == "kwin"
+    assert order[1] == "gnome"
+    assert order.len() == reg_backend_names().len()
+    assert order[order.len() - 1] == "x11"
+}
+
+test "registry: explicit choice is the only one" {
+    let want_sway: Vec<str> = ["sway"]
+    let want_x11: Vec<str> = ["x11"]
+    assert reg_candidates("sway", .Some("KDE")) == want_sway
+    assert reg_candidates("x11", .None) == want_x11
+}

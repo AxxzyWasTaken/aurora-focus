@@ -1,0 +1,87 @@
+// Unit tests for load.blood.
+
+test "load ignores non positive dt and counter rollback" {
+    let lt = load_new(0.2)
+    let tracked: [str; 1] = ["u1"]
+    load_track(mut lt, tracked, 10.0, { _ => .Some(1_000_000) })
+    assert load_len(lt) == 1
+    assert !load_is_empty(lt)
+
+    // dt <= 0 ignored
+    assert load_sample(mut lt, 10.0, { _ => .Some(5_000_000) }).is_empty()
+    assert load_sample(mut lt, 9.5, { _ => .Some(5_000_000) }).is_empty()
+
+    // Rollback resets streak
+    assert load_sample(mut lt, 11.0, { _ => .Some(2_000_000) }).is_empty()
+    assert load_sample(mut lt, 12.0, { _ => .Some(100_000) }).is_empty()
+    assert !load_is_promoted(lt, "u1")
+
+    // Two fresh 1 s hot samples promote it
+    assert load_sample(mut lt, 13.0, { _ => .Some(1_100_000) }).is_empty()
+    let flipped = load_sample(mut lt, 14.0, { _ => .Some(2_100_000) })
+    assert flipped.len() == 1
+    assert flipped[0] == "u1"
+    assert load_is_promoted(lt, "u1")
+
+    load_clear(mut lt)
+    assert load_is_empty(lt)
+    assert !load_is_promoted(lt, "u1")
+}
+
+test "load hold epsilon allows slightly short timer intervals" {
+    let lt = load_new(0.2)
+    let tracked: [str; 1] = ["u1"]
+    load_track(mut lt, tracked, 0.0, { _ => .Some(0) })
+    // Two ticks of 0.98 s = 1.96 s >= 2.0 - 0.05 = 1.95 s
+    assert load_sample(mut lt, 0.98, { _ => .Some(980_000) }).is_empty()
+    let flipped = load_sample(mut lt, 1.96, { _ => .Some(1_960_000) })
+    assert flipped.len() == 1
+    assert flipped[0] == "u1"
+    assert load_is_promoted(lt, "u1")
+}
+
+test "load cooldown requires 3s below exit_cores and caps single sample credit" {
+    let lt = load_new(0.2)
+    let tracked: [str; 1] = ["u1"]
+    load_track(mut lt, tracked, 0.0, { _ => .Some(0) })
+
+    // One long 60s sample is capped at MAX_CREDIT_S (1.5s) -> not enough for 2s enter hold.
+    assert load_sample(mut lt, 60.0, { _ => .Some(60_000_000) }).is_empty()
+    assert !load_is_promoted(lt, "u1")
+
+    // Another 1s hot sample brings credit to 2.5s >= 1.95s -> promoted.
+    let promoted = load_sample(mut lt, 61.0, { _ => .Some(61_000_000) })
+    assert promoted.len() == 1
+    assert load_is_promoted(lt, "u1")
+
+    // Two cool seconds stay promoted, third cool second demotes.
+    assert load_sample(mut lt, 62.0, { _ => .Some(61_050_000) }).is_empty()
+    assert load_sample(mut lt, 63.0, { _ => .Some(61_100_000) }).is_empty()
+    assert load_is_promoted(lt, "u1")
+    let demoted = load_sample(mut lt, 64.0, { _ => .Some(61_150_000) })
+    assert demoted.len() == 1
+    assert demoted[0] == "u1"
+    assert !load_is_promoted(lt, "u1")
+}
+
+test "load_track_cg and load_sample_cg read cpu.stat from MemFs" {
+    provide { std.sys.MemFs() } {
+        let root = "/cg"
+        let u = "app-foo-1.scope"
+        std.sys.Fs.make_dir_all("$root/$u")?
+        std.sys.write_text("$root/$u/cpu.stat", "usage_usec 0\n")?
+
+        let cg = cg_new(root, "/app.slice")
+        let lt = load_new(0.2)
+        let tracked: [str; 1] = [u.clone()]
+        load_track_cg(mut lt, tracked, 0.0, cg)
+
+        std.sys.write_text("$root/$u/cpu.stat", "usage_usec 1000000\n")?
+        assert load_sample_cg(mut lt, 1.0, cg).is_empty()
+        std.sys.write_text("$root/$u/cpu.stat", "usage_usec 2000000\n")?
+        let flipped = load_sample_cg(mut lt, 2.0, cg)
+        assert flipped.len() == 1
+        assert flipped[0] == u
+        assert load_is_promoted(lt, u)
+    }
+}

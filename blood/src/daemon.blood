@@ -1,0 +1,1368 @@
+// Single-threaded `epoll` event-loop daemon for `aurora-focus`.
+//
+// Coordinates power profile monitoring (system D-Bus `power-profiles-daemon` with
+// `inotify` `--platform-profile` fallback), compositor backend visibility events,
+// `pw-dump --monitor` audio stream tracking, and a `timerfd` deadline wheel
+// (disarmed when idle for 0 wakeups).
+
+priv const DAEMON_TOKEN_SIGNAL: u64 = 1
+priv const DAEMON_TOKEN_TIMER: u64 = 2
+priv const DAEMON_TOKEN_DBUS: u64 = 3
+priv const DAEMON_TOKEN_PROFILE: u64 = 4
+priv const DAEMON_TOKEN_BACKEND: u64 = 5
+priv const DAEMON_TOKEN_PW: u64 = 6
+
+priv const DAEMON_PPD_GET_TIMEOUT_MS: u64 = 5_000
+priv const DAEMON_THREAD_SWEEP_MS: u64 = 2_000
+priv const DAEMON_EINTR: i64 = 4
+priv const DAEMON_EAGAIN: i64 = 11
+
+/// Print a diagnostic message to stderr.
+pub fn daemon_log(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+}
+
+// --- Minimal zero-dependency glob for --platform-profile ---------------------
+
+priv fn daemon_has_glob_meta(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '*' || b == '?' || b == '[' {
+            return true
+        }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct CharClassMatch {
+    matched: bool
+    next_pi: u64
+}
+
+priv fn daemon_match_char_class(pat: [u8], start: u64, ch: u8) -> Option<CharClassMatch> {
+    let i: u64 = start + 1
+    if i >= pat.len() {
+        return .None
+    }
+    let negate = pat[i] == '!' || pat[i] == '^'
+    if negate {
+        i += 1
+    }
+    let matched = false
+    let first = i
+    while i < pat.len() {
+        if pat[i] == ']' && i > first {
+            let ok = if negate { !matched } else { matched }
+            return .Some(CharClassMatch { matched: ok, next_pi: i + 1 })
+        }
+        if i + 2 < pat.len() && pat[i + 1] == '-' && pat[i + 2] != ']' {
+            if ch >= pat[i] && ch <= pat[i + 2] {
+                matched = true
+            }
+            i += 3
+        } else {
+            if ch == pat[i] {
+                matched = true
+            }
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn daemon_glob_match_inner(pat: [u8], text: [u8]) -> bool {
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0
+
+    while ti < text.len() {
+        if pi < pat.len() && pat[pi] == '*' {
+            star_pi = .Some(pi)
+            star_ti = ti
+            pi += 1
+        } else if pi < pat.len() && pat[pi] == '?' {
+            pi += 1
+            ti += 1
+        } else if pi < pat.len() && pat[pi] == '[' {
+            if daemon_match_char_class(pat, pi, text[ti]) is .Some(cm) {
+                if cm.matched {
+                    pi = cm.next_pi
+                    ti += 1
+                    continue
+                }
+            } else if pat[pi] == text[ti] {
+                pi += 1
+                ti += 1
+                continue
+            }
+            if star_pi is .Some(sp) {
+                star_ti += 1
+                ti = star_ti
+                pi = sp + 1
+            } else {
+                return false
+            }
+        } else if pi < pat.len() && pat[pi] == text[ti] {
+            pi += 1
+            ti += 1
+        } else if star_pi is .Some(sp) {
+            star_ti += 1
+            ti = star_ti
+            pi = sp + 1
+        } else {
+            return false
+        }
+    }
+
+    while pi < pat.len() && pat[pi] == '*' {
+        pi += 1
+    }
+    pi == pat.len()
+}
+
+/// Match a single path segment against a shell glob pattern (`*`, `?`, `[...]`).
+pub fn daemon_glob_match_segment(pat: [u8], text: [u8]) -> bool {
+    if text.len() > 0 && text[0] == '.' {
+        if pat.len() == 0 || pat[0] != '.' {
+            return false
+        }
+    }
+    daemon_glob_match_inner(pat, text)
+}
+
+priv fn daemon_path_lstat_exists(path: str) -> bool needs { std.sys.Fs } {
+    let osp = std.path.OsPath.from_str(path)
+    match try std.sys.Fs.stat_os(osp) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn daemon_join_seg(base: str, seg: str) -> str {
+    if base.is_empty() {
+        return seg.clone()
+    }
+    if base == "/" {
+        return "/$seg"
+    }
+    std.path.join_in(std.path.host_flavor(), base, seg)
+}
+
+/// Expand a filesystem glob pattern (e.g. `/sys/class/platform-profile/*/profile`),
+/// returning sorted matching paths.
+pub fn daemon_glob_paths(pattern: str) -> Vec<str> needs { std.sys.Fs } {
+    if pattern.is_empty() {
+        return []
+    }
+    if !daemon_has_glob_meta(pattern) {
+        if daemon_path_lstat_exists(pattern) {
+            return [pattern.clone()]
+        }
+        return []
+    }
+
+    let is_abs = pattern.starts_with("/")
+    let raw_parts = pattern.split("/")
+    let segments: Vec<str> = []
+    for p in raw_parts {
+        if !p.is_empty() {
+            segments.push(p.clone())
+        }
+    }
+
+    let current: Vec<str> = [if is_abs { "/" } else { "" }]
+
+    for seg in segments {
+        let next: Vec<str> = []
+        if daemon_has_glob_meta(seg) {
+            for base in current {
+                let dir_to_read = if base.is_empty() { "." } else { base }
+                let entries = match try std.sys.Fs.list(dir_to_read) {
+                    .Ok(es) => move es
+                    .Err(_) => continue
+                }
+                for entry in entries {
+                    if daemon_glob_match_segment(seg, entry.name) {
+                        next.push(daemon_join_seg(base, entry.name))
+                    }
+                }
+            }
+        } else {
+            for base in current {
+                let cand = daemon_join_seg(base, seg)
+                if daemon_path_lstat_exists(cand) {
+                    next.push(move cand)
+                }
+            }
+        }
+        current = move next
+        if current.is_empty() {
+            break
+        }
+    }
+
+    current.sort()
+    current
+}
+
+// --- Single-threaded epoll daemon --------------------------------------------
+
+/// Single-threaded event-loop daemon driving `Controller`.
+pub struct Daemon {
+    pub ctl: Controller
+    priv backend_choice: str
+    priv profile_glob: str
+    priv cpu_root: str
+    priv epoll: EpollLoop
+    priv signals: SignalWatcher
+    priv timers: TimerWheel
+
+    priv bus: Option<DbusConn>
+    priv bus_fd: Option<i32>
+    pub ppd_owner: Option<str>
+    priv ppd_get_serial: Option<u32>
+    priv ppd_profile: Option<str>
+    priv bus_backoff: u64
+
+    priv file_monitor: Option<ProfileWatcher>
+    priv file_monitor_fd: Option<i32>
+
+    priv backend: Option<AnyBackend>
+    priv backend_fd: Option<i32>
+
+    priv pw_pid: Option<i32>
+    priv pw_fd: Option<i32>
+    priv graph: Option<AudioGraph>
+
+    priv pw_backoff: u64
+    priv backend_backoff: u64
+
+    priv thread_aff: Option<ThreadAffTracker>
+    priv thread_snap: Option<Snapshot>
+
+    priv running: bool
+    priv cleaned_up: bool
+    priv exit_code: u8
+}
+
+/// Construct a new `Daemon` with `epoll`, `signalfd`, and `timerfd` registered.
+pub fn daemon_open(
+    move ctl: Controller,
+    backend_choice: str,
+    profile_glob: str,
+    cpu_root: str,
+) -> Daemon needs { AfSys } fails { EpollError } {
+    let epoll = EpollLoop.open()?
+    let signals_res = try SignalWatcher.open()
+    let signals = match move signals_res {
+        .Ok(s) => move s
+        .Err(e) => {
+            epoll.close()
+            fail e
+        }
+    }
+    let timers_res = try TimerWheel.open()
+    let timers = match move timers_res {
+        .Ok(t) => move t
+        .Err(e) => {
+            signals.close()
+            epoll.close()
+            fail e
+        }
+    }
+
+    let add_sig = try epoll.add(signals.raw_fd(), DAEMON_TOKEN_SIGNAL)
+    if add_sig is .Err(e) {
+        timers.close()
+        signals.close()
+        epoll.close()
+        fail e
+    }
+
+    let add_tim = try epoll.add(timers.raw_fd(), DAEMON_TOKEN_TIMER)
+    if add_tim is .Err(e) {
+        timers.close()
+        signals.close()
+        epoll.close()
+        fail e
+    }
+
+    Daemon {
+        ctl: move ctl
+        backend_choice: backend_choice.clone()
+        profile_glob: profile_glob.clone()
+        cpu_root: cpu_root.clone()
+        epoll: move epoll
+        signals: move signals
+        timers: move timers
+        bus: .None
+        bus_fd: .None
+        ppd_owner: .None
+        ppd_get_serial: .None
+        ppd_profile: .None
+        bus_backoff: 2
+        file_monitor: .None
+        file_monitor_fd: .None
+        backend: .None
+        backend_fd: .None
+        pw_pid: .None
+        pw_fd: .None
+        graph: .None
+        pw_backoff: 2
+        backend_backoff: 1
+        thread_aff: .None
+        thread_snap: .None
+        running: true
+        cleaned_up: false
+        exit_code: 0
+    }
+}
+
+/// Enable thread-level E-core / P-core affinity and Dual-Cluster Isolation tracking.
+/// Releases any existing pins cleanly before replacing the tracker.
+pub fn daemon_set_cpu_masks(mut d: Daemon, move masks: Option<CpuMasks>) needs { AfSys, std.sys.Fs } {
+    daemon_release_threads_inner(mut d, true)
+    d.thread_aff = match move masks {
+        .Some(m) => {
+            let tr = thread_aff_new(move m)
+            let hz = AfSys.clk_tck()
+            if hz > 0 {
+                thread_aff_set_clk_tck(mut tr, hz.to_u64())
+            }
+            .Some(move tr)
+        }
+        .None => .None
+    }
+}
+
+priv fn daemon_needs_backend(d: Daemon) -> bool {
+    // Keep the compositor backend active in `performance` too when thread-level
+    // Dual-Cluster Isolation / worker P-core boost / BgShaderReopt confinement is enabled.
+    ctrl_enforcing(d.ctl) || d.thread_aff.is_some()
+}
+
+priv fn daemon_maybe_refresh_topo(mut tr: ThreadAffTracker, cpu_root: str, proc: Proc) needs { AfSys, std.sys.Fs } {
+    if !tr.needs_topo_refresh {
+        return
+    }
+    tr.needs_topo_refresh = false
+    match topo_read_cpu_masks(cpu_root) {
+        .Some(fresh_masks) => {
+            if fresh_masks != tr.masks {
+                // Update masks FIRST so any -EINVAL fallback during release uses the fresh online all_cpus!
+                tr.masks = move fresh_masks
+                thread_aff_release_all(mut tr, proc, false)
+            }
+        }
+        .None => {
+            // Hotplug/suspend collapsed topology to symmetric (e.g. all E-cores offlined):
+            // release existing pins cleanly and clear asymmetric masks so sweeps stop hitting -EINVAL.
+            thread_aff_release_all(mut tr, proc, false)
+            tr.masks.e_cpus = []
+            tr.masks.p_cpus = []
+            tr.masks.p_clusters = []
+        }
+    }
+}
+
+priv fn daemon_sweep_threads(mut d: Daemon) needs { AfSys, std.sys.Fs, std.sys.Stdio } {
+    let .Some(tr0) = std.mem.take(mut d.thread_aff) else {
+        return
+    }
+    let tr = move tr0
+    daemon_maybe_refresh_topo(mut tr, d.cpu_root, d.ctl.proc)
+    if d.thread_snap is .Some(snap) {
+        let ac_online = topo_is_ac_online(TOPO_DEFAULT_POWER_SUPPLY)
+        thread_aff_sweep(mut tr, d.ctl.proc, d.ctl.cg, snap, d.ctl.profile, ac_online)
+        // If sweep detected post-suspend ResetStale or hotplug -EINVAL, refresh immediately.
+        daemon_maybe_refresh_topo(mut tr, d.cpu_root, d.ctl.proc)
+    } else {
+        thread_aff_release_all(mut tr, d.ctl.proc, false)
+    }
+    d.thread_aff = .Some(move tr)
+}
+
+priv fn daemon_release_threads_inner(mut d: Daemon, force_drop: bool) needs { AfSys, std.sys.Fs } {
+    let .Some(tr0) = std.mem.take(mut d.thread_aff) else {
+        return
+    }
+    let tr = move tr0
+    thread_aff_release_all(mut tr, d.ctl.proc, force_drop)
+    d.thread_aff = .Some(move tr)
+}
+
+priv fn daemon_release_threads(mut d: Daemon) needs { AfSys, std.sys.Fs } {
+    daemon_release_threads_inner(mut d, false)
+}
+
+priv fn daemon_stop(mut d: Daemon, code: u8) {
+    d.exit_code = code
+    d.running = false
+}
+
+// --- Power profile (D-Bus PPD + platform-profile inotify fallback) -----------
+
+priv fn daemon_close_bus(mut d: Daemon) needs { AfSys } {
+    if std.mem.take(mut d.bus_fd) is .Some(fd) {
+        let _ = try d.epoll.del(fd)
+    }
+    if std.mem.take(mut d.bus) is .Some(bus) {
+        let b = move bus
+        b.close()
+    }
+    d.ppd_owner = .None
+    d.ppd_get_serial = .None
+    let _ = try d.timers.cancel("ppd_get")
+}
+
+priv fn daemon_retry_bus(mut d: Daemon) needs { AfSys } {
+    let _ = try d.timers.schedule_once_ms("bus", d.bus_backoff * 1000)
+    let doubled = d.bus_backoff * 2
+    d.bus_backoff = if doubled > 60 { 60 } else { doubled }
+}
+
+priv fn daemon_stop_file_monitor(mut d: Daemon) needs { AfSys } {
+    if std.mem.take(mut d.file_monitor_fd) is .Some(fd) {
+        let _ = try d.epoll.del(fd)
+    }
+    if std.mem.take(mut d.file_monitor) is .Some(w) {
+        let watcher = move w
+        watcher.close()
+    }
+}
+
+priv fn daemon_watch_profile(mut d: Daemon) needs { AfSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if d.bus.is_some() {
+        return
+    }
+    let bus_res = try DbusConn.connect_system()
+    let bus = match move bus_res {
+        .Ok(b) => move b
+        .Err(e) => {
+            if d.bus_backoff == 2 {
+                daemon_log("no system bus (${e.display()}); using the platform profile")
+            }
+            daemon_retry_bus(mut d)
+            daemon_profile_changed(mut d)
+            return
+        }
+    }
+
+    // Subscribe BEFORE querying current owner so a restart in between cannot
+    // leave us with a stale owner name.
+    if (try bus.add_match(dbus_match_rule_ppd_properties_changed())) is .Err(e) {
+        bus.close()
+        if d.bus_backoff == 2 {
+            daemon_log("no system bus (${e.display()}); using the platform profile")
+        }
+        daemon_retry_bus(mut d)
+        daemon_profile_changed(mut d)
+        return
+    }
+    if (try bus.add_match(dbus_match_rule_name_owner_changed(DBUS_PPD_DEST))) is .Err(e) {
+        bus.close()
+        if d.bus_backoff == 2 {
+            daemon_log("no system bus (${e.display()}); using the platform profile")
+        }
+        daemon_retry_bus(mut d)
+        daemon_profile_changed(mut d)
+        return
+    }
+
+    let owner_res = try bus.get_name_owner(DBUS_PPD_DEST)
+    let owner = match move owner_res {
+        .Ok(o) => move o
+        .Err(e) => {
+            bus.close()
+            daemon_log("power-profiles-daemon: ${e.display()}")
+            daemon_retry_bus(mut d)
+            daemon_set_ppd(mut d, .None)
+            return
+        }
+    }
+
+    let fd = bus.raw_fd()
+    if (try d.epoll.add(fd, DAEMON_TOKEN_DBUS)) is .Err(e) {
+        bus.close()
+        daemon_log("no system bus (${e.display()}); using the platform profile")
+        daemon_retry_bus(mut d)
+        daemon_profile_changed(mut d)
+        return
+    }
+
+    d.bus_backoff = 2
+    let _ = try d.timers.cancel("bus")
+    d.bus_fd = .Some(fd)
+    d.bus = .Some(move bus)
+    d.ppd_owner = move owner
+
+    if d.ppd_owner.is_some() {
+        daemon_fetch_ppd(mut d)
+    } else {
+        daemon_set_ppd(mut d, .None)
+    }
+}
+
+priv fn daemon_fetch_ppd(mut d: Daemon) needs { AfSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let .Some(bus) = std.mem.take(mut d.bus) else {
+        return
+    }
+    let res = try bus.send_get_ppd_active_profile_async()
+    d.bus = .Some(move bus)
+
+    match res {
+        .Ok(serial) => {
+            d.ppd_get_serial = .Some(serial)
+            let _ = try d.timers.cancel("ppd_get")
+            let _ = try d.timers.schedule_once_ms("ppd_get", DAEMON_PPD_GET_TIMEOUT_MS)
+        }
+        .Err(e) => {
+            daemon_log("power-profiles-daemon: ${e.display()}")
+            daemon_set_ppd(mut d, .None)
+        }
+    }
+}
+
+priv fn daemon_bus_has_pending_or_eof(d: Daemon) -> bool {
+    match d.bus {
+        .Some(b) => b.has_pending() || b.is_eof()
+        .None => false
+    }
+}
+
+priv fn daemon_on_dbus_readable(mut d: Daemon) needs { AfSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    while d.running {
+        let .Some(bus) = std.mem.take(mut d.bus) else {
+            return
+        }
+        let res = try bus.drain_incoming()
+        d.bus = .Some(move bus)
+
+        let msgs = match move res {
+            .Ok(m) => move m
+            .Err(e) => {
+                daemon_log("system bus lost (${e.display()}); using the platform profile")
+                daemon_close_bus(mut d)
+                daemon_retry_bus(mut d)
+                daemon_set_ppd(mut d, .None)
+                return
+            }
+        }
+
+        if msgs.is_empty() {
+            break
+        }
+
+        for msg in move msgs {
+            if !d.running {
+                return
+            }
+            daemon_handle_dbus_message(mut d, move msg)
+        }
+
+        if !daemon_bus_has_pending_or_eof(d) {
+            break
+        }
+    }
+}
+
+/// Process a single incoming system D-Bus message (public for unit tests).
+pub fn daemon_handle_dbus_message(
+    mut d: Daemon,
+    move msg: DbusMessage,
+) needs { AfSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    match msg.msg_type {
+        .MethodReturn => {
+            if d.ppd_get_serial.is_some() && msg.reply_serial == d.ppd_get_serial {
+                d.ppd_get_serial = .None
+                let _ = try d.timers.cancel("ppd_get")
+                match try msg.decode_variant_string() {
+                    .Ok(profile) => daemon_set_ppd(mut d, .Some(move profile))
+                    .Err(e) => {
+                        daemon_log("power-profiles-daemon: ${e.display()}")
+                        daemon_set_ppd(mut d, .None)
+                    }
+                }
+            }
+        }
+        .Error => {
+            if d.ppd_get_serial.is_some() && msg.reply_serial == d.ppd_get_serial {
+                d.ppd_get_serial = .None
+                let _ = try d.timers.cancel("ppd_get")
+                let detail = msg.decode_error_message()
+                let label = if !detail.is_empty() {
+                    detail
+                } else {
+                    match msg.error_name {
+                        .Some(en) => en.clone()
+                        .None => "D-Bus error"
+                    }
+                }
+                daemon_log("power-profiles-daemon: $label")
+                daemon_set_ppd(mut d, .None)
+            }
+        }
+        .Signal => {
+            if dbus_decode_authentic_name_owner_changed(msg) is .Some(noc) {
+                if noc.name == DBUS_PPD_DEST {
+                    if noc.new_owner.is_empty() {
+                        d.ppd_owner = .None
+                        d.ppd_get_serial = .None
+                        let _ = try d.timers.cancel("ppd_get")
+                        daemon_set_ppd(mut d, .None)
+                    } else {
+                        d.ppd_owner = .Some(move noc.new_owner)
+                        daemon_fetch_ppd(mut d)
+                    }
+                    return
+                }
+            }
+
+            // Authenticate sender against the verified PPD unique bus name so
+            // unprivileged local peers cannot spoof unicast PropertiesChanged signals.
+            if (try dbus_decode_authentic_ppd_active_profile(msg, d.ppd_owner)) is .Ok(.Some(value)) {
+                d.ppd_get_serial = .None
+                let _ = try d.timers.cancel("ppd_get")
+                daemon_set_ppd(mut d, .Some(move value))
+            }
+        }
+        .MethodCall => {}
+    }
+}
+
+/// Update the D-Bus `power-profiles-daemon` profile and reconcile (public for unit tests).
+pub fn daemon_set_ppd(
+    mut d: Daemon,
+    profile: Option<str>,
+) needs { AfSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    d.ppd_profile = profile.clone()
+    daemon_profile_changed(mut d)
+}
+
+priv fn daemon_platform_profile(mut d: Daemon) -> Option<str> needs { AfSys, std.sys.Fs } {
+    let paths = daemon_glob_paths(d.profile_glob)
+    let .Some(first_view) = paths.get_view(0) else {
+        return .None
+    }
+    let first = first_view.to_owned()
+
+    let mismatch = match d.file_monitor {
+        .Some(w) => w.path() != first
+        .None => false
+    }
+    if mismatch {
+        daemon_stop_file_monitor(mut d)
+    }
+
+    if d.file_monitor.is_none() {
+        if (try ProfileWatcher.open(first)) is .Ok(watcher) {
+            let fd = watcher.raw_fd()
+            if (try d.epoll.add(fd, DAEMON_TOKEN_PROFILE)) is .Ok(_) {
+                d.file_monitor_fd = .Some(fd)
+                d.file_monitor = .Some(move watcher)
+            } else {
+                let w = move watcher
+                w.close()
+            }
+        }
+    }
+
+    try {
+        .Some(std.sys.Fs.read_text(first)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+}
+
+priv fn daemon_on_profile_readable(mut d: Daemon) needs { AfSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let .Some(watcher) = std.mem.take(mut d.file_monitor) else {
+        return
+    }
+    let drain_res = try watcher.drain()
+    d.file_monitor = .Some(move watcher)
+
+    let changed = match drain_res {
+        .Ok(c) => c
+        .Err(_) => {
+            daemon_stop_file_monitor(mut d)
+            true
+        }
+    }
+    if changed {
+        daemon_profile_changed(mut d)
+    }
+}
+
+priv fn daemon_profile_changed(mut d: Daemon) needs { AfSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let name: Option<str> = match d.ppd_profile {
+        .Some(ppd) => {
+            daemon_stop_file_monitor(mut d)
+            .Some(ppd.clone())
+        }
+        .None => daemon_platform_profile(mut d)
+    }
+
+    if ctrl_set_profile(mut d.ctl, name) {
+        daemon_log("profile ${d.ctl.profile}")
+        if ctrl_enforcing(d.ctl) {
+            let bad = topo_eas_blockers(d.cpu_root)
+            if !bad.is_empty() {
+                let joined = std.text.join(bad, ", ")
+                daemon_log("governor $joined keeps energy-aware scheduling off: caps are set but will not move work to the E cores")
+            }
+            if d.backend.is_some() && d.ctl.snap.is_none() {
+                daemon_refresh(mut d, true)
+                return
+            }
+        }
+        if d.thread_snap.is_some() {
+            daemon_sweep_threads(mut d)
+        }
+    }
+    daemon_sync(mut d)
+}
+
+// --- Compositor windows ------------------------------------------------------
+
+priv fn daemon_open_backend(mut d: Daemon) needs { AfSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if d.backend.is_some() || !daemon_needs_backend(d) {
+        return
+    }
+    let conn = backend_connect(d.backend_choice, d.ctl.runtime_dir)
+    let .Some(b) = move conn.backend else {
+        if d.backend_backoff == 1 {
+            let msg: str = "no supported compositor found; nothing is touched"
+            for r in conn.reasons {
+                msg.push("\n  ")
+                msg.push(r)
+            }
+            daemon_log(msg)
+        }
+        daemon_retry_backend(mut d)
+        return
+    }
+
+    let name = backend_name(b)
+    let fd_opt = backend_raw_fd(b)
+    if fd_opt is .Some(fd) {
+        if (try d.epoll.add(fd, DAEMON_TOKEN_BACKEND)) is .Err(e) {
+            daemon_log("$name: epoll add failed: ${e.display()}")
+            backend_close(mut b)
+            daemon_retry_backend(mut d)
+            return
+        }
+    }
+    d.backend_fd = fd_opt
+    daemon_log("backend $name")
+    ctrl_set_backend(mut d.ctl, .Some(move name))
+    d.backend = .Some(move b)
+    daemon_refresh(mut d, true)
+}
+
+priv fn daemon_retry_backend(mut d: Daemon) needs { AfSys } {
+    let _ = try d.timers.schedule_once_ms("backend", d.backend_backoff * 1000)
+    let doubled = d.backend_backoff * 2
+    d.backend_backoff = if doubled > 30 { 30 } else { doubled }
+}
+
+priv fn daemon_close_backend(mut d: Daemon) needs { AfSys } {
+    let old_fd = std.mem.take(mut d.backend_fd)
+    if std.mem.take(mut d.backend) is .Some(b0) {
+        let b = move b0
+        if old_fd is .Some(fd) && backend_raw_fd(b) == .Some(fd) {
+            let _ = try d.epoll.del(fd)
+        }
+        backend_close(mut b)
+        ctrl_set_backend(mut d.ctl, .None)
+    }
+}
+
+priv fn daemon_on_backend_lost(mut d: Daemon) needs { AfSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if d.backend is .Some(b) {
+        daemon_log("${backend_name(b)} went away")
+    }
+    daemon_close_backend(mut d)
+    d.thread_snap = .None
+    daemon_release_threads(mut d)
+    ctrl_release(mut d.ctl)
+    daemon_retry_backend(mut d)
+    daemon_sync(mut d)
+}
+
+priv fn daemon_on_backend_readable(mut d: Daemon) needs { AfSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let .Some(b) = std.mem.take(mut d.backend) else {
+        return
+    }
+    let change = backend_on_readable(mut b)
+    d.backend = .Some(move b)
+
+    match change {
+        .Lost => daemon_on_backend_lost(mut d)
+        .Rescan => daemon_refresh(mut d, true)
+        .Refresh => daemon_refresh(mut d, false)
+        .None => {}
+    }
+}
+
+priv fn daemon_refresh(mut d: Daemon, rescan: bool) needs { AfSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if d.backend.is_none() || !daemon_needs_backend(d) {
+        return
+    }
+    let .Some(b) = std.mem.take(mut d.backend) else {
+        return
+    }
+    let name = backend_name(b)
+    let snap_res = backend_snapshot(mut b)
+    d.backend = .Some(move b)
+
+    let snap: Option<Snapshot> = match move snap_res {
+        .Ok(s) => move s
+        .Err(e) => {
+            if e.starts_with("fatal: ") {
+                daemon_log("$name internal error: $e")
+                daemon_stop(mut d, 1)
+                return
+            }
+            daemon_log("$name query failed: $e")
+            let _ = try d.timers.schedule_once_ms("query", 1_000)
+            .None
+        }
+    }
+
+    match move snap {
+        .Some(s) => {
+            d.backend_backoff = 1
+            d.thread_snap = .Some(s.clone())
+            if ctrl_enforcing(d.ctl) {
+                ctrl_set_snapshot(mut d.ctl, move s, rescan)
+            }
+            daemon_sweep_threads(mut d)
+        }
+        .None => {
+            // Not knowing what is on screen means nothing may stay capped or pinned.
+            d.thread_snap = .None
+            daemon_release_threads(mut d)
+            if ctrl_enforcing(d.ctl) {
+                ctrl_release(mut d.ctl)
+            }
+        }
+    }
+    daemon_sync(mut d)
+}
+
+// --- Audio (pw-dump --monitor --no-colors) -----------------------------------
+
+priv fn daemon_start_audio(mut d: Daemon) needs { AfSys, std.sys.Stdio } {
+    if d.pw_pid.is_some() || d.timers.has_timer("pw") || !ctrl_wants_audio(d.ctl) {
+        return
+    }
+    d.graph = .Some(audio_graph_new())
+    let pid: i32 = 0
+    let fd: i32 = -1
+    let rc = AfSys.spawn_pw_dump(1, mut pid, mut fd)
+    if rc < 0 {
+        daemon_log("pw-dump: errno ${-rc}; hidden apps stay uncapped")
+        d.graph = .None
+        daemon_audio_retry(mut d)
+        return
+    }
+
+    if (try d.epoll.add(fd, DAEMON_TOKEN_PW)) is .Err(e) {
+        daemon_log("pw-dump: ${e.display()}; hidden apps stay uncapped")
+        let _ = AfSys.fd_close(fd)
+        let _ = AfSys.child_kill_wait(pid)
+        d.graph = .None
+        daemon_audio_retry(mut d)
+        return
+    }
+
+    d.pw_pid = .Some(pid)
+    d.pw_fd = .Some(fd)
+}
+
+priv fn daemon_stop_audio(mut d: Daemon) needs { AfSys, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if std.mem.take(mut d.pw_fd) is .Some(fd) {
+        let _ = try d.epoll.del(fd)
+        let _ = AfSys.fd_close(fd)
+    }
+    if std.mem.take(mut d.pw_pid) is .Some(pid) {
+        let _ = AfSys.child_kill_wait(pid)
+    }
+    d.graph = .None
+    ctrl_set_audio(mut d.ctl, .None)
+}
+
+priv fn daemon_audio_retry(mut d: Daemon) needs { AfSys } {
+    let _ = try d.timers.schedule_once_ms("pw", d.pw_backoff * 1000)
+    let doubled = d.pw_backoff * 2
+    d.pw_backoff = if doubled > 60 { 60 } else { doubled }
+}
+
+priv fn daemon_on_audio_readable(mut d: Daemon) needs { AfSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let .Some(fd) = d.pw_fd else {
+        return
+    }
+    let .Some(graph) = std.mem.take(mut d.graph) else {
+        return
+    }
+
+    let updated = false
+    let err_msg: Option<str> = .None
+    let chunk: [u8; 65536] = [0; 65536]
+
+    while true {
+        let n = AfSys.fd_read(fd, mut chunk)
+        if n == 0 {
+            err_msg = .Some("pw-dump exited")
+            break
+        }
+        if n > 0 {
+            match try audio_graph_feed(mut graph, chunk[0..n.to_u64()]) {
+                .Ok(u) => if u { updated = true }
+                .Err(e) => {
+                    err_msg = .Some(e.format())
+                    break
+                }
+            }
+            continue
+        }
+        if n == -DAEMON_EINTR {
+            continue
+        }
+        if n == -DAEMON_EAGAIN {
+            break
+        }
+        err_msg = .Some("read error (errno ${-n})")
+        break
+    }
+
+    let active_opt: Option<Set<AudioClient>> = if updated && err_msg.is_none() {
+        .Some(audio_graph_active(graph))
+    } else {
+        .None
+    }
+    d.graph = .Some(move graph)
+
+    if err_msg is .Some(reason) {
+        daemon_log("audio state lost ($reason); hidden apps stay uncapped until it is back")
+        daemon_stop_audio(mut d)
+        daemon_audio_retry(mut d)
+        daemon_sync(mut d)
+        return
+    }
+
+    if active_opt is .Some(active) {
+        d.pw_backoff = 2
+        ctrl_set_audio(mut d.ctl, .Some(move active))
+        daemon_sync(mut d)
+    }
+}
+
+// --- Timers & sync -----------------------------------------------------------
+
+priv fn daemon_fire_due_timers(mut d: Daemon) needs { AfSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let fired = match try d.timers.on_readable() {
+        .Ok(f) => move f
+        .Err(e) => {
+            daemon_log("timerfd failed: ${e.display()}")
+            daemon_stop(mut d, 1)
+            return
+        }
+    }
+
+    if fired.tick && d.running {
+        ctrl_tick(mut d.ctl)
+        daemon_sync(mut d)
+    }
+
+    for name in fired.oneshots {
+        if !d.running {
+            break
+        }
+        if name == "backend" {
+            daemon_open_backend(mut d)
+        } else if name == "pw" {
+            daemon_start_audio(mut d)
+        } else if name == "query" {
+            daemon_refresh(mut d, true)
+        } else if name == "bus" {
+            daemon_watch_profile(mut d)
+        } else if name == "ppd_get" {
+            if std.mem.take(mut d.ppd_get_serial).is_some() {
+                daemon_log("power-profiles-daemon: timed out")
+                daemon_set_ppd(mut d, .None)
+            }
+        } else if name == "threads" {
+            daemon_sweep_threads(mut d)
+            daemon_sync(mut d)
+        }
+    }
+}
+
+priv fn daemon_sync(mut d: Daemon) needs { AfSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if enf_sink_take_fatal_error(mut d.ctl.enforcer).is_some() {
+        daemon_stop(mut d, 1)
+        return
+    }
+    if !d.running {
+        return
+    }
+    if !daemon_needs_backend(d) {
+        daemon_close_backend(mut d)
+        d.thread_snap = .None
+        daemon_release_threads(mut d)
+        let _ = try d.timers.cancel("backend")
+        let _ = try d.timers.cancel("query")
+        let _ = try d.timers.cancel("threads")
+        d.backend_backoff = 1
+    } else if d.backend.is_none() && !d.timers.has_timer("backend") {
+        daemon_open_backend(mut d)
+    }
+
+    if !ctrl_enforcing(d.ctl) {
+        daemon_stop_audio(mut d)
+        let _ = try d.timers.cancel("pw")
+        d.pw_backoff = 2
+    } else {
+        daemon_start_audio(mut d)
+    }
+
+    if enf_sink_take_fatal_error(mut d.ctl.enforcer).is_some() {
+        daemon_stop(mut d, 1)
+        return
+    }
+
+    let wants_threads: bool = match d.thread_aff {
+        .Some(tr) => {
+            if !tr.pinned.is_empty() {
+                true
+            } else {
+                match d.thread_snap {
+                    .Some(s) => !s.window_pids.is_empty()
+                    .None => false
+                }
+            }
+        }
+        .None => false
+    }
+    if wants_threads {
+        if !d.timers.has_timer("threads") {
+            let _ = try d.timers.schedule_once_ms("threads", DAEMON_THREAD_SWEEP_MS)
+        }
+    } else {
+        let _ = try d.timers.cancel("threads")
+    }
+
+    let desired_tick: Option<u64> = if ctrl_wants_tick(d.ctl) {
+        .Some(TOPO_TICK_S * 1000)
+    } else {
+        .None
+    }
+    let _ = try d.timers.set_tick_ms(desired_tick)
+}
+
+// --- Cleanup & main loop -----------------------------------------------------
+
+/// Release all cgroup caps and close every fd/child. Idempotent.
+pub fn daemon_cleanup(mut d: Daemon) needs { AfSys, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if d.cleaned_up {
+        return
+    }
+    d.cleaned_up = true
+    // Release caps and thread pins FIRST so nothing stays capped even if teardown blocks,
+    // and so daemon_stop_audio()'s ctrl_set_audio(.None) sees snap == .None.
+    ctrl_release(mut d.ctl)
+    d.thread_snap = .None
+    daemon_release_threads_inner(mut d, true)
+    daemon_close_backend(mut d)
+    daemon_stop_audio(mut d)
+    daemon_stop_file_monitor(mut d)
+    daemon_close_bus(mut d)
+    d.timers.close()
+    d.signals.close()
+    d.epoll.close()
+}
+
+/// Run the daemon until a termination signal or fatal error, then clean up and return exit code.
+pub fn daemon_run(mut d: Daemon) -> u8 needs { AfSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let _ = try epoll_set_timerslack_ns(EPOLL_DEFAULT_TIMERSLACK_NS)
+
+    daemon_watch_profile(mut d)
+
+    while d.running {
+        // Drain any D-Bus messages buffered during blocking calls before sleeping.
+        while d.running && daemon_bus_has_pending_or_eof(d) {
+            daemon_on_dbus_readable(mut d)
+        }
+        if !d.running {
+            break
+        }
+
+        let ev_res = try d.epoll.wait_one(.None)
+        let ev_opt = match ev_res {
+            .Ok(opt) => opt
+            .Err(e) => {
+                daemon_log("epoll_wait failed: ${e.display()}")
+                daemon_stop(mut d, 1)
+                break
+            }
+        }
+
+        let .Some(ev) = ev_opt else {
+            continue
+        }
+
+        if ev.token == DAEMON_TOKEN_SIGNAL {
+            if (try d.signals.drain()) is .Ok(sigs) && !sigs.is_empty() {
+                daemon_stop(mut d, 0)
+                break
+            }
+        } else if ev.token == DAEMON_TOKEN_TIMER {
+            daemon_fire_due_timers(mut d)
+        } else if ev.token == DAEMON_TOKEN_DBUS {
+            daemon_on_dbus_readable(mut d)
+        } else if ev.token == DAEMON_TOKEN_PROFILE {
+            daemon_on_profile_readable(mut d)
+        } else if ev.token == DAEMON_TOKEN_BACKEND {
+            daemon_on_backend_readable(mut d)
+        } else if ev.token == DAEMON_TOKEN_PW {
+            daemon_on_audio_readable(mut d)
+        }
+    }
+
+    // Termination signals stay blocked in sigprocmask through cleanup and exit.
+    daemon_cleanup(mut d)
+    d.exit_code
+}
+
+// --- One-shot helpers for `plan` ---------------------------------------------
+
+/// Result of `daemon_look_once`.
+pub struct LookOnceResult {
+    pub backend_name: Option<str>
+    pub snap: Option<Snapshot>
+}
+
+/// Connect to a compositor, obtain a single snapshot (waiting up to 3 s for push backends),
+/// and close the backend cleanly even on Ctrl-C.
+pub fn daemon_look_once(
+    choice: str,
+    runtime_dir: str,
+) -> LookOnceResult needs { AfSys, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    // Mask termination signals during connect + wait so Ctrl-C always runs backend_close
+    // (unloading any KWin script cleanly).
+    let sigfd_opt: Option<SignalWatcher> = match try SignalWatcher.open() {
+        .Ok(s) => .Some(move s)
+        .Err(_) => .None
+    }
+
+    let conn = backend_connect(choice, runtime_dir)
+    let .Some(b) = move conn.backend else {
+        let msg: str = "no supported compositor found"
+        for r in conn.reasons {
+            msg.push("\n  ")
+            msg.push(r)
+        }
+        daemon_log(msg)
+        if std.mem.take(mut sigfd_opt) is .Some(s) {
+            let sw = move s
+            sw.close()
+        }
+        return LookOnceResult { backend_name: .None, snap: .None }
+    }
+
+    let name = backend_name(b)
+    let snap: Option<Snapshot> = match backend_snapshot(mut b) {
+        .Ok(s) => move s
+        .Err(e) => {
+            daemon_log("$name: $e")
+            backend_close(mut b)
+            if std.mem.take(mut sigfd_opt) is .Some(s) {
+                let sw = move s
+                sw.close()
+            }
+            return LookOnceResult { backend_name: .Some(move name), snap: .None }
+        }
+    }
+
+    if snap.is_none() {
+        let fd_opt = backend_raw_fd(b)
+        if fd_opt is .Some(fd) {
+            if (try EpollLoop.open()) is .Ok(ep) {
+                if (try ep.add(fd, 1)) is .Ok(_) {
+                    if sigfd_opt is .Some(sfd) {
+                        let _ = try ep.add(sfd.raw_fd(), 2)
+                    }
+                    let deadline_ns = AfSys.monotonic_ns() + 3_000_000_000
+                    while true {
+                        let now_ns = AfSys.monotonic_ns()
+                        if now_ns >= deadline_ns {
+                            break
+                        }
+                        let rem_ms = (deadline_ns - now_ns + 999_999) / 1_000_000
+                        match try ep.wait_one(.Some(rem_ms)) {
+                            .Ok(.None) => break
+                            .Ok(.Some(ev)) => {
+                                if ev.token == 2 {
+                                    break
+                                }
+                                let change = backend_on_readable(mut b)
+                                if change == .Lost {
+                                    break
+                                }
+                                if change == .Refresh || change == .Rescan {
+                                    match backend_snapshot(mut b) {
+                                        .Ok(.Some(s)) => {
+                                            snap = .Some(move s)
+                                            break
+                                        }
+                                        .Ok(.None) => {}
+                                        .Err(e) => {
+                                            daemon_log("$name: $e")
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                            .Err(_) => break
+                        }
+                    }
+                    if backend_raw_fd(b) == .Some(fd) {
+                        let _ = try ep.del(fd)
+                    }
+                    if snap.is_none() {
+                        if backend_snapshot(mut b) is .Ok(.Some(s)) {
+                            snap = .Some(move s)
+                        }
+                    }
+                }
+                ep.close()
+            }
+        }
+    }
+
+    if snap.is_none() {
+        daemon_log("$name does not say which windows are on screen")
+    }
+    backend_close(mut b)
+    if std.mem.take(mut sigfd_opt) is .Some(s) {
+        let sw = move s
+        sw.close()
+    }
+    LookOnceResult { backend_name: .Some(move name), snap: move snap }
+}
+
+/// Run `pw-dump --no-colors` once with a millisecond timeout via non-blocking pipe + `epoll`.
+pub fn daemon_run_pw_dump_once(timeout_ms: u64) -> Result<Vec<u8>, str> needs { AfSys } {
+    let pid: i32 = 0
+    let fd: i32 = -1
+    let rc = AfSys.spawn_pw_dump(0, mut pid, mut fd)
+    if rc < 0 {
+        return .Err("pw-dump: errno ${-rc}")
+    }
+
+    let ep = match try EpollLoop.open() {
+        .Ok(e) => move e
+        .Err(e) => {
+            let _ = AfSys.fd_close(fd)
+            let _ = AfSys.child_kill_wait(pid)
+            return .Err("epoll: ${e.display()}")
+        }
+    }
+
+    if (try ep.add(fd, 1)) is .Err(e) {
+        ep.close()
+        let _ = AfSys.fd_close(fd)
+        let _ = AfSys.child_kill_wait(pid)
+        return .Err("epoll: ${e.display()}")
+    }
+
+    let deadline_ns = AfSys.monotonic_ns() + timeout_ms * 1_000_000
+    let out = std.bytes.Bytes.with_capacity(65_536)
+    let chunk: [u8; 65536] = [0; 65536]
+    let timed_out = false
+    let read_err: Option<str> = .None
+    let eof = false
+
+    while !eof && !timed_out && read_err.is_none() {
+        while true {
+            let n = AfSys.fd_read(fd, mut chunk)
+            if n == 0 {
+                eof = true
+                break
+            }
+            if n > 0 {
+                out.push_bytes(chunk[0..n.to_u64()])
+                continue
+            }
+            if n == -DAEMON_EINTR {
+                continue
+            }
+            if n == -DAEMON_EAGAIN {
+                break
+            }
+            read_err = .Some("pw-dump read: errno ${-n}")
+            break
+        }
+        if eof || read_err.is_some() {
+            break
+        }
+        let now_ns = AfSys.monotonic_ns()
+        if now_ns >= deadline_ns {
+            timed_out = true
+            break
+        }
+        let rem_ms = (deadline_ns - now_ns + 999_999) / 1_000_000
+        match try ep.wait_one(.Some(rem_ms)) {
+            .Ok(.None) => {
+                timed_out = true
+                break
+            }
+            .Ok(.Some(_)) => {}
+            .Err(e) => {
+                read_err = .Some("pw-dump wait: ${e.display()}")
+                break
+            }
+        }
+    }
+
+    let _ = try ep.del(fd)
+    ep.close()
+    let _ = AfSys.fd_close(fd)
+
+    if read_err is .Some(err) {
+        let _ = AfSys.child_kill_wait(pid)
+        return .Err(move err)
+    }
+
+    if timed_out {
+        let _ = AfSys.child_kill_wait(pid)
+        return .Err("pw-dump timed out")
+    }
+
+    // Bound process exit wait to the remaining overall deadline too.
+    let status: i32 = 0
+    while true {
+        let w = AfSys.child_try_wait(pid, mut status)
+        if w == 1 {
+            break
+        }
+        if w == 0 {
+            if AfSys.monotonic_ns() >= deadline_ns {
+                let _ = AfSys.child_kill_wait(pid)
+                return .Err("pw-dump timed out")
+            }
+            let _ = AfSys.sleep_ms(5)
+            continue
+        }
+        return .Err("pw-dump wait: errno ${-w}")
+    }
+
+    if status != 0 {
+        return .Err("pw-dump exited with status $status")
+    }
+
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}

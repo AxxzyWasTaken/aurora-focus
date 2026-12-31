@@ -1,0 +1,296 @@
+// Unit tests for topology.blood.
+
+test "topo cap fits the e core on any chip" {
+    for ecap in 100u32..1000u32 {
+        let cap_str = topo_format_cap(ecap)
+        // Mirror Linux kernel's capacity_from_percent().
+        let digits = cap_str.replace(".", "")
+        let pct = std.num.parse_u64(digits)?
+        let kernel = (pct * 1024 + 5000) / 10000
+        assert kernel <= ecap.to_u64()
+        assert kernel.to_f64() > ecap.to_f64() * 0.9
+    }
+}
+
+test "topo cap matches python exact decimals" {
+    assert topo_format_cap(383) == "35.06"
+    // util = 205 * 15 / 16 = 192 -> 192 * 100 / 1024 = 18.75
+    assert topo_format_cap(205) == "18.75"
+    // Round-half-to-even check: util = 32 -> 3.125 -> "3.12"; util = 96 -> 9.375 -> "9.38"
+    assert std.text.fmt_f64_fixed_ties_even(32.0 * 100.0 / 1024.0, 2) == "3.12"
+    assert std.text.fmt_f64_fixed_ties_even(96.0 * 100.0 / 1024.0, 2) == "9.38"
+}
+
+test "topo normalize profile aliases and unknowns" {
+    assert topo_normalize_profile(.Some("balanced")) == TOPO_BALANCED
+    assert topo_normalize_profile(.Some(" balanced\n")) == TOPO_BALANCED
+    assert topo_normalize_profile(.Some("power-saver")) == TOPO_POWER_SAVER
+    assert topo_normalize_profile(.Some("low-power\n")) == TOPO_POWER_SAVER
+    assert topo_normalize_profile(.Some("performance")) == TOPO_PERFORMANCE
+    assert topo_normalize_profile(.Some("unknown-profile")) == TOPO_PERFORMANCE
+    assert topo_normalize_profile(.Some("")) == TOPO_PERFORMANCE
+    assert topo_normalize_profile(.None) == TOPO_PERFORMANCE
+}
+
+test "topo read asymmetric and symmetric cpu trees in MemFs" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/sys/cpu/cpu0/cpufreq")?
+        std.sys.Fs.make_dir_all("/sys/cpu/cpu1")?
+        std.sys.Fs.make_dir_all("/sys/cpu/cpufreq/policy0")?
+        std.sys.Fs.make_dir_all("/sys/cpu/cpufreq/policy9")?
+        std.sys.write_text("/sys/cpu/cpu0/cpu_capacity", "383\n")?
+        std.sys.write_text("/sys/cpu/cpu0/cpufreq/scaling_max_freq", "2592000\n")?
+        std.sys.write_text("/sys/cpu/cpu1/cpu_capacity", "1024\n")?
+        std.sys.write_text("/sys/cpu/cpufreq/policy0/scaling_governor", "schedutil\n")?
+
+        let t = topo_read("/sys/cpu")
+        assert t == .Some(Topology { e_capacity: 383, p_capacity: 1024, cap: "35.06" })
+        let .Some(topo) = t else { assert false; return }
+        assert !topo_is_p_core(topo, 383)
+        assert topo_is_p_core(topo, 1024)
+        assert topo_scaling_max_freq("/sys/cpu", "cpu0") == .Some(2592000)
+        assert topo_scaling_max_freq("/sys/cpu", "cpu1") == .None
+        assert topo_eas_blockers("/sys/cpu").is_empty()
+
+        std.sys.write_text("/sys/cpu/cpufreq/policy9/scaling_governor", "performance\n")?
+        let blockers = topo_eas_blockers("/sys/cpu")
+        assert blockers.len() == 1
+        assert blockers[0] == "performance"
+
+        // Symmetric chip returns None.
+        std.sys.Fs.make_dir_all("/sys/sym/cpu0")?
+        std.sys.Fs.make_dir_all("/sys/sym/cpu1")?
+        std.sys.write_text("/sys/sym/cpu0/cpu_capacity", "1024\n")?
+        std.sys.write_text("/sys/sym/cpu1/cpu_capacity", "1024\n")?
+        assert topo_read("/sys/sym") == .None
+
+        // Platform profile reading & normalization.
+        std.sys.Fs.make_dir_all("/sys/pp")?
+        std.sys.write_text("/sys/pp/profile", "low-power\n")?
+        assert topo_read_platform_profile("/sys/pp/profile") == .Some("low-power")
+        assert topo_read_platform_profile_normalized("/sys/pp/profile") == TOPO_POWER_SAVER
+        assert topo_read_platform_profile_normalized("/sys/pp/missing") == TOPO_PERFORMANCE
+    }
+}
+
+test "topo parse cpu list handles ranges spaces dedup and malformed input" {
+    let exp_p0: Vec<u32> = [0, 5, 6, 7, 8]
+    let exp_p1: Vec<u32> = [9, 10, 11, 12, 13]
+    assert topo_parse_cpu_list("0,5-8\n") == exp_p0
+    assert topo_parse_cpu_list("9-13") == exp_p1
+    assert topo_parse_cpu_list("0 5 6 7 8\n") == exp_p0
+    assert topo_parse_cpu_list("8, 5-7, 0, 5") == exp_p0
+    assert topo_parse_cpu_list("").is_empty()
+    assert topo_parse_cpu_list("8-5").is_empty()
+    assert topo_parse_cpu_list("0-99999").is_empty()
+    assert topo_parse_cpu_list("abc").is_empty()
+}
+
+test "topo multi p-cluster discovery covers l2 cpufreq cluster_id and single-cluster fallback" {
+    provide { std.sys.MemFs() } {
+        // 1. M4 Max J616C layout via cache/index2/shared_cpu_list
+        for c in 0u32..14u32 {
+            std.sys.Fs.make_dir_all("/sys/m4max/cpu$c/cache/index2")?
+            let cap = if c >= 1 && c <= 4 { "383\n" } else { "1024\n" }
+            let l2 = if c >= 1 && c <= 4 {
+                "1-4\n"
+            } else if c == 0 || (c >= 5 && c <= 8) {
+                "0,5-8\n"
+            } else {
+                "9-13\n"
+            }
+            std.sys.write_text("/sys/m4max/cpu$c/cpu_capacity", cap)?
+            std.sys.write_text("/sys/m4max/cpu$c/cache/index2/shared_cpu_list", l2)?
+        }
+
+        let .Some(m4) = topo_read_cpu_masks("/sys/m4max") else {
+            assert false
+            return
+        }
+        let exp_p0: Vec<u32> = [0, 5, 6, 7, 8]
+        let exp_p1: Vec<u32> = [9, 10, 11, 12, 13]
+        assert m4.p_clusters.len() == 2
+        assert m4.p_clusters[0] == exp_p0
+        assert m4.p_clusters[1] == exp_p1
+        assert topo_has_multi_p_clusters(m4)
+        assert topo_p_primary_cpus(m4) == exp_p0
+        assert topo_p_worker_cpus(m4) == exp_p1
+        assert m4.e_capacity == 383
+        assert topo_worker_uclamp_min(m4) == 447
+
+        // Offline P-core cpu8 is excluded cleanly from P0 cluster.
+        std.sys.write_text("/sys/m4max/cpu8/online", "0\n")?
+        let .Some(m4_off) = topo_read_cpu_masks("/sys/m4max") else {
+            assert false
+            return
+        }
+        let exp_p0_off: Vec<u32> = [0, 5, 6, 7]
+        assert m4_off.p_clusters.len() == 2
+        assert m4_off.p_clusters[0] == exp_p0_off
+        assert m4_off.p_clusters[1] == exp_p1
+
+        // 2. Private-L2 (singletons in index2) falls through to cpufreq/policy*/affected_cpus
+        for c in 0u32..14u32 {
+            std.sys.Fs.make_dir_all("/sys/pol/cpu$c/cache/index2")?
+            let cap = if c >= 1 && c <= 4 { "383\n" } else { "1024\n" }
+            std.sys.write_text("/sys/pol/cpu$c/cpu_capacity", cap)?
+            std.sys.write_text("/sys/pol/cpu$c/cache/index2/shared_cpu_list", "$c\n")?
+        }
+        std.sys.Fs.make_dir_all("/sys/pol/cpufreq/policy0")?
+        std.sys.Fs.make_dir_all("/sys/pol/cpufreq/policy1")?
+        std.sys.Fs.make_dir_all("/sys/pol/cpufreq/policy9")?
+        std.sys.write_text("/sys/pol/cpufreq/policy0/affected_cpus", "0 5 6 7 8\n")?
+        std.sys.write_text("/sys/pol/cpufreq/policy1/affected_cpus", "1 2 3 4\n")?
+        std.sys.write_text("/sys/pol/cpufreq/policy9/affected_cpus", "9 10 11 12 13\n")?
+        let .Some(mpol) = topo_read_cpu_masks("/sys/pol") else {
+            assert false
+            return
+        }
+        assert mpol.p_clusters.len() == 2
+        assert mpol.p_clusters[0] == exp_p0
+        assert mpol.p_clusters[1] == exp_p1
+
+        // 3. Fallback to topology/cluster_id when index2 & cpufreq absent
+        for c in 0u32..14u32 {
+            std.sys.Fs.make_dir_all("/sys/cid/cpu$c/topology")?
+            let cap = if c >= 1 && c <= 4 { "383\n" } else { "1024\n" }
+            let cid = if c >= 1 && c <= 4 { "0\n" } else if c <= 8 { "1\n" } else { "2\n" }
+            std.sys.write_text("/sys/cid/cpu$c/cpu_capacity", cap)?
+            std.sys.write_text("/sys/cid/cpu$c/topology/cluster_id", cid)?
+        }
+        let .Some(mcid) = topo_read_cpu_masks("/sys/cid") else {
+            assert false
+            return
+        }
+        assert mcid.p_clusters.len() == 2
+        assert mcid.p_clusters[0] == exp_p0
+        assert mcid.p_clusters[1] == exp_p1
+
+        // 4. Single-P-cluster chip (e.g. M4 base: E=0..5, P=6..9) gracefully no-ops to flat p_cpus
+        for c in 0u32..10u32 {
+            std.sys.Fs.make_dir_all("/sys/single/cpu$c/cache/index2")?
+            let cap = if c < 6 { "383\n" } else { "1024\n" }
+            let l2 = if c < 6 { "0-5\n" } else { "6-9\n" }
+            std.sys.write_text("/sys/single/cpu$c/cpu_capacity", cap)?
+            std.sys.write_text("/sys/single/cpu$c/cache/index2/shared_cpu_list", l2)?
+        }
+        let .Some(msingle) = topo_read_cpu_masks("/sys/single") else {
+            assert false
+            return
+        }
+        let exp_sp: Vec<u32> = [6, 7, 8, 9]
+        assert msingle.p_clusters.len() == 1
+        assert msingle.p_clusters[0] == exp_sp
+        assert !topo_has_multi_p_clusters(msingle)
+        assert topo_p_primary_cpus(msingle) == exp_sp
+        assert topo_p_worker_cpus(msingle) == exp_sp
+    }
+}
+
+test "topo smt sibling pairs rejected and 3-tier big-middle-little sorted fastest first" {
+    provide { std.sys.MemFs() } {
+        // 1. Intel-like hybrid with 2-way HT P-cores (private L2 per SMT pair: 0-1, 2-3, 4-5)
+        //    and E-cores (6-9): MUST NOT mistake SMT pairs for multi-P clusters!
+        for c in 0u32..10u32 {
+            std.sys.Fs.make_dir_all("/sys/ht/cpu$c/cache/index2")?
+            std.sys.Fs.make_dir_all("/sys/ht/cpu$c/topology")?
+            if c < 6 {
+                std.sys.write_text("/sys/ht/cpu$c/cpu_capacity", "1024\n")?
+                let base = (c / 2) * 2
+                let pair = "$base-${base + 1}\n"
+                std.sys.write_text("/sys/ht/cpu$c/cache/index2/shared_cpu_list", pair)?
+                std.sys.write_text("/sys/ht/cpu$c/topology/thread_siblings_list", pair)?
+            } else {
+                std.sys.write_text("/sys/ht/cpu$c/cpu_capacity", "512\n")?
+                std.sys.write_text("/sys/ht/cpu$c/cache/index2/shared_cpu_list", "6-9\n")?
+                std.sys.write_text("/sys/ht/cpu$c/topology/thread_siblings_list", "$c\n")?
+            }
+        }
+        let .Some(mht) = topo_read_cpu_masks("/sys/ht") else {
+            assert false
+            return
+        }
+        let exp_ht_p: Vec<u32> = [0, 1, 2, 3, 4, 5]
+        assert mht.p_clusters.len() == 1
+        assert mht.p_clusters[0] == exp_ht_p
+        assert !topo_has_multi_p_clusters(mht)
+
+        // 2. 3-tier ARM big.MIDDLE.LITTLE: E=0..3 (200), MIDDLE=4..7 (700), BIG=8..11 (1024).
+        //    p_clusters[0] MUST be the fastest BIG cluster [8,9,10,11], NOT lower-ID MIDDLE [4,5,6,7]!
+        for c in 0u32..12u32 {
+            std.sys.Fs.make_dir_all("/sys/bml/cpu$c/cache/index2")?
+            std.sys.Fs.make_dir_all("/sys/bml/cpu$c/topology")?
+            std.sys.write_text("/sys/bml/cpu$c/topology/thread_siblings_list", "$c\n")?
+            if c < 4 {
+                std.sys.write_text("/sys/bml/cpu$c/cpu_capacity", "200\n")?
+                std.sys.write_text("/sys/bml/cpu$c/cache/index2/shared_cpu_list", "0-3\n")?
+            } else if c < 8 {
+                std.sys.write_text("/sys/bml/cpu$c/cpu_capacity", "700\n")?
+                std.sys.write_text("/sys/bml/cpu$c/cache/index2/shared_cpu_list", "4-7\n")?
+            } else {
+                std.sys.write_text("/sys/bml/cpu$c/cpu_capacity", "1024\n")?
+                std.sys.write_text("/sys/bml/cpu$c/cache/index2/shared_cpu_list", "8-11\n")?
+            }
+        }
+        let .Some(mbml) = topo_read_cpu_masks("/sys/bml") else {
+            assert false
+            return
+        }
+        let exp_big: Vec<u32> = [8, 9, 10, 11]
+        let exp_mid: Vec<u32> = [4, 5, 6, 7]
+        assert mbml.p_clusters.len() == 2
+        assert mbml.p_clusters[0] == exp_big
+        assert mbml.p_clusters[1] == exp_mid
+        assert topo_p_primary_cpus(mbml) == exp_big
+        assert topo_p_worker_cpus(mbml) == exp_mid
+    }
+}
+
+test "topo is ac online detects mains usb-pd battery status multiple mains and desktop default" {
+    provide { std.sys.MemFs() } {
+        // Missing / empty power_supply (desktop) defaults to AC online.
+        assert topo_is_ac_online("/sys/missing_ps")
+
+        // Mains + Battery (Apple M4 Max style)
+        std.sys.Fs.make_dir_all("/sys/ps_ac/macsmc-ac")?
+        std.sys.Fs.make_dir_all("/sys/ps_ac/macsmc-battery")?
+        std.sys.Fs.make_dir_all("/sys/ps_ac/usb-port")?
+        std.sys.write_text("/sys/ps_ac/macsmc-ac/type", "Mains\n")?
+        std.sys.write_text("/sys/ps_ac/macsmc-ac/online", "1\n")?
+        std.sys.write_text("/sys/ps_ac/macsmc-battery/type", "Battery\n")?
+        std.sys.write_text("/sys/ps_ac/macsmc-battery/status", "Charging\n")?
+        std.sys.write_text("/sys/ps_ac/usb-port/type", "USB\n")?
+        std.sys.write_text("/sys/ps_ac/usb-port/online", "0\n")?
+        assert topo_is_ac_online("/sys/ps_ac")
+
+        // When Mains exists and is offline, Mains is authoritative (on battery).
+        std.sys.write_text("/sys/ps_ac/macsmc-ac/online", "0\n")?
+        assert !topo_is_ac_online("/sys/ps_ac")
+
+        // Multiple Mains entries: one offline + one online -> true.
+        std.sys.Fs.make_dir_all("/sys/ps_ac/ac2")?
+        std.sys.write_text("/sys/ps_ac/ac2/type", "Mains\n")?
+        std.sys.write_text("/sys/ps_ac/ac2/online", "1\n")?
+        assert topo_is_ac_online("/sys/ps_ac")
+
+        // USB-C PD-only laptop (no Mains, USB + Battery): online=0 -> battery (false); online=1 -> AC (true).
+        std.sys.Fs.make_dir_all("/sys/ps_usb/ucsi-source")?
+        std.sys.Fs.make_dir_all("/sys/ps_usb/BAT0")?
+        std.sys.write_text("/sys/ps_usb/ucsi-source/type", "USB_PD\n")?
+        std.sys.write_text("/sys/ps_usb/ucsi-source/online", "0\n")?
+        std.sys.write_text("/sys/ps_usb/BAT0/type", "Battery\n")?
+        std.sys.write_text("/sys/ps_usb/BAT0/status", "Discharging\n")?
+        assert !topo_is_ac_online("/sys/ps_usb")
+
+        std.sys.write_text("/sys/ps_usb/ucsi-source/online", "1\n")?
+        assert topo_is_ac_online("/sys/ps_usb")
+
+        // Battery-only sysfs (no Mains, no USB): falls back to Battery/status.
+        std.sys.Fs.make_dir_all("/sys/ps_bat/BAT0")?
+        std.sys.write_text("/sys/ps_bat/BAT0/type", "Battery\n")?
+        std.sys.write_text("/sys/ps_bat/BAT0/status", "Discharging\n")?
+        assert !topo_is_ac_online("/sys/ps_bat")
+        std.sys.write_text("/sys/ps_bat/BAT0/status", "Charging\n")?
+        assert topo_is_ac_online("/sys/ps_bat")
+    }
+}

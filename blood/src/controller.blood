@@ -1,0 +1,607 @@
+// Pure policy state machine: combines profile, visibility, audio, and sustained load,
+// plus byte-for-byte `status` and `plan` formatting.
+
+/// All scheduling policy decisions, decoupled from any event loop.
+///
+/// The caller feeds in profile, window visibility, audio, and 1 s ticks, and queries
+/// `ctrl_enforcing`, `ctrl_wants_audio`, and `ctrl_wants_tick` to know what watchers
+/// to keep running.
+pub struct Controller {
+    pub cg: Cgroups
+    pub enforcer: EnfSink
+    pub apps: Apps
+    pub proc: Proc
+    pub topology: Option<Topology>
+    pub runtime_dir: str
+    priv epoch_ns: u64
+    pub profile: str
+    pub backend: Option<str>
+    pub snap: Option<Snapshot>
+    pub audio: Option<Set<AudioClient>>
+    pub classes: Map<str, str>
+    pub load: LoadTracker
+}
+
+priv fn ctrl_exit_cores(topology: Option<Topology>) -> f64 {
+    match topology {
+        .Some(t) => TOPO_ENTER_CORES * TOPO_EXIT_MARGIN * t.e_capacity.to_f64() / t.p_capacity.to_f64()
+        .None => 0.0
+    }
+}
+
+/// Create a controller with a caller-supplied `EnfSink`, anchored to `std.sys.Clock.now()`.
+pub fn ctrl_new_with_sink(
+    cg: Cgroups,
+    proc: Proc,
+    move enforcer: EnfSink,
+    topology: Option<Topology>,
+    runtime_dir: str,
+) -> Controller needs { std.sys.Clock } {
+    let exit_cores = ctrl_exit_cores(topology)
+    let apps = apps_new(cg, proc)
+    Controller {
+        cg: cg.clone()
+        enforcer: move enforcer
+        apps: move apps
+        proc: proc.clone()
+        topology: topology.clone()
+        runtime_dir: runtime_dir.clone()
+        epoch_ns: std.sys.Clock.now()
+        profile: TOPO_PERFORMANCE
+        backend: .None
+        snap: .None
+        audio: .None
+        classes: Map.new()
+        load: load_new(exit_cores)
+    }
+}
+
+/// Create a live controller backed by `Enforcer`.
+pub fn ctrl_new(
+    cg: Cgroups,
+    proc: Proc,
+    move enforcer: Enforcer,
+    topology: Option<Topology>,
+    runtime_dir: str,
+) -> Controller needs { std.sys.Clock } {
+    ctrl_new_with_sink(cg, proc, move EnfSink.Live(move enforcer), topology, runtime_dir)
+}
+
+/// Create a read-only controller backed by `ReadOnlyEnforcer` (for `aurora-focus plan`).
+pub fn ctrl_new_readonly(
+    cg: Cgroups,
+    proc: Proc,
+    topology: Option<Topology>,
+    runtime_dir: str,
+) -> Controller needs { std.sys.Clock } {
+    ctrl_new_with_sink(cg, proc, move EnfSink.ReadOnly(enf_readonly_new()), topology, runtime_dir)
+}
+
+priv fn ctrl_now_s(ctl: Controller) -> f64 needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    if now_ns >= ctl.epoch_ns {
+        (now_ns - ctl.epoch_ns).to_f64() / 1_000_000_000.0
+    } else {
+        0.0
+    }
+}
+
+/// Update the reported compositor backend name stored in `state.json`.
+pub fn ctrl_set_backend(mut ctl: Controller, name: Option<str>) {
+    ctl.backend = name.clone()
+}
+
+/// Return `true` when topology is asymmetric and the active profile is not `performance`.
+pub fn ctrl_enforcing(ctl: Controller) -> bool {
+    ctl.topology.is_some() && ctl.profile != TOPO_PERFORMANCE
+}
+
+/// Return `true` when PipeWire audio monitoring should be active.
+pub fn ctrl_wants_audio(ctl: Controller) -> bool {
+    if !ctrl_enforcing(ctl) {
+        return false
+    }
+    for cls in ctl.classes.values_view() {
+        if cls != TOPO_VISIBLE {
+            return true
+        }
+    }
+    false
+}
+
+/// Return `true` when the 1 s load-promotion timer should be active.
+pub fn ctrl_wants_tick(ctl: Controller) -> bool {
+    if ctl.profile != TOPO_BALANCED {
+        return false
+    }
+    for cls in ctl.classes.values_view() {
+        if cls == TOPO_CAPPED || cls == TOPO_PROMOTED {
+            return true
+        }
+    }
+    false
+}
+
+/// How many window processes live outside `app.slice` where nothing can be set.
+pub fn ctrl_unmanaged(ctl: Controller) -> u64 {
+    let .Some(snap) = ctl.snap else { return 0 }
+    let count: u64 = 0
+    for pid in ctl.apps.apps.keys_view() {
+        if snap.window_pids.contains(pid) {
+            if ctl.apps.apps.get_view(pid) is .Some(app) {
+                if app.home.is_none() {
+                    count += 1
+                }
+            }
+        }
+    }
+    count
+}
+
+priv fn ctrl_info(ctl: Controller) -> StateInfo {
+    let cap: Option<str> = match ctl.topology {
+        .Some(t) => .Some(t.cap.clone())
+        .None => .None
+    }
+    StateInfo {
+        backend: ctl.backend.clone()
+        cap: move cap
+        classes: ctl.classes.clone()
+        profile: ctl.profile.clone()
+        unmanaged: ctrl_unmanaged(ctl)
+    }
+}
+
+priv fn ctrl_audio_eq(a: Option<Set<AudioClient>>, b: Option<Set<AudioClient>>) -> bool {
+    match a {
+        .None => b.is_none()
+        .Some(sa) => match b {
+            .None => false
+            .Some(sb) => {
+                if sa.len() != sb.len() {
+                    return false
+                }
+                for item in sa.items_view() {
+                    if !sb.contains(item) {
+                        return false
+                    }
+                }
+                true
+            }
+        }
+    }
+}
+
+priv fn ctrl_flatpak_pid(ctl: Controller, instance: Option<str>) -> Option<i32> needs { std.sys.Fs } {
+    let .Some(raw_inst) = instance else { return .None }
+    let inst: i64 = try {
+        std.num.parse_i64(raw_inst.trim())?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    let flavor = std.path.host_flavor()
+    let fp_dir = std.path.join_in(flavor, ctl.runtime_dir, ".flatpak")
+    let inst_dir = std.path.join_in(flavor, fp_dir, "$inst")
+    let pid_path = std.path.join_in(flavor, inst_dir, "pid")
+    let text: str = try {
+        std.sys.Fs.read_text(pid_path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None
+    }
+    let pid: i32 = try {
+        std.num.parse_i32(text.trim())?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    .Some(pid)
+}
+
+/// Units that hold a playing audio client, plus every unit of its app.
+priv fn ctrl_audio_units(ctl: Controller, clients: Set<AudioClient>) -> Set<str> needs { std.sys.Fs } {
+    let units: Set<str> = Set.new()
+    for client in clients.items_view() {
+        let pid_opt: Option<i32> = client.pid
+        if client.flatpak_app is .Some(app_id) && !app_id.is_empty() {
+            pid_opt = ctrl_flatpak_pid(ctl, client.flatpak_instance)
+            if pid_opt.is_none() {
+                let tag = "-$app_id-"
+                for app in ctl.apps.apps.values_view() {
+                    for u in app.units.keys_view() {
+                        if cg_unescape_unit(u).contains(tag) {
+                            units.insert(u.clone())
+                        }
+                    }
+                }
+            }
+        }
+        let .Some(pid) = pid_opt else { continue }
+        if proc_pid_unit(ctl.proc, pid, ctl.cg) is .Some(unit) {
+            units.insert(move unit)
+        }
+        if apps_owner_of_app(ctl.apps, pid) is .Some(owner) {
+            if ctl.apps.apps.get_view(owner) is .Some(app) {
+                for u in app.units.keys_view() {
+                    units.insert(u.clone())
+                }
+            }
+        }
+    }
+    units
+}
+
+/// Classify every tracked app unit as `visible`, `audio`, `promoted`, or `capped` at timestamp `now`.
+pub fn ctrl_classify_at(mut ctl: Controller, now: f64) -> Map<str, str> needs { std.sys.Fs } {
+    let visible: Set<str> = Set.new()
+    let hidden: Set<str> = Set.new()
+
+    if ctl.snap is .Some(snap) {
+        for pid in ctl.apps.apps.keys_view() {
+            if ctl.apps.apps.get_view(pid) is .Some(app) {
+                let is_vis = snap.visible_pids.contains(pid)
+                for u in app.units.keys_view() {
+                    if is_vis {
+                        visible.insert(u.clone())
+                    } else {
+                        hidden.insert(u.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    for u in visible.items_view() {
+        let _ = hidden.remove(u)
+    }
+
+    let audio: Set<str> = match ctl.audio {
+        .None => hidden.clone() // do not cap before we know who is playing
+        .Some(clients) => {
+            let playing = ctrl_audio_units(ctl, clients)
+            let exempted: Set<str> = Set.new()
+            for app in ctl.apps.apps.values_view() {
+                let has_playing: bool = for u in app.units.keys_view() {
+                    if playing.contains(u) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if has_playing {
+                    for u in app.units.keys_view() {
+                        if hidden.contains(u) {
+                            exempted.insert(u.clone())
+                        }
+                    }
+                }
+            }
+            exempted
+        }
+    }
+
+    let quiet: Vec<str> = []
+    for u in hidden.items_view() {
+        if !audio.contains(u) {
+            quiet.push(u.clone())
+        }
+    }
+
+    // Only balanced follows the load; power-saver never lifts a cap.
+    if ctl.profile == TOPO_BALANCED {
+        load_track_cg(mut ctl.load, quiet.view_of(), now, ctl.cg)
+    } else {
+        let empty: Vec<str> = []
+        load_track_cg(mut ctl.load, empty.view_of(), now, ctl.cg)
+    }
+
+    let classes: Map<str, str> = Map.new()
+    for u in visible.items_view() {
+        classes.insert(u.clone(), TOPO_VISIBLE.clone())
+    }
+    for u in audio.items_view() {
+        classes.insert(u.clone(), TOPO_AUDIO.clone())
+    }
+    for u in quiet {
+        let cls = if load_is_promoted(ctl.load, u) {
+            TOPO_PROMOTED.clone()
+        } else {
+            TOPO_CAPPED.clone()
+        }
+        classes.insert(u.clone(), move cls)
+    }
+    classes
+}
+
+/// Classify every tracked app unit using `std.sys.Clock.now()`.
+pub fn ctrl_classify(mut ctl: Controller) -> Map<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let now = ctrl_now_s(ctl)
+    ctrl_classify_at(mut ctl, now)
+}
+
+/// Compute desired cgroup knob settings for a classification map.
+pub fn ctrl_desired(ctl: Controller, classes: Map<str, str>) -> Map<str, DesiredKnobs> {
+    let cap: str = match ctl.topology {
+        .Some(t) => t.cap.clone()
+        .None => TOPO_NO_CAP
+    }
+    let out: Map<str, DesiredKnobs> = Map.new()
+    for unit in classes.keys_view() {
+        let .Some(cls_v) = classes.get_view(unit) else { continue }
+        let cls = cls_v.to_owned()
+        if cls == TOPO_AUDIO {
+            continue // leave at original values
+        }
+        let weight = if cls == TOPO_VISIBLE { TOPO_WEIGHT_VISIBLE } else { TOPO_WEIGHT_HIDDEN }
+        let knobs = if cls == TOPO_CAPPED {
+            enf_knobs_both(cap, weight)
+        } else {
+            enf_knobs_both(TOPO_NO_CAP, weight)
+        }
+        out.insert(unit.clone(), move knobs)
+        // Weights only compare siblings: a visible app inside a sub-slice
+        // competes with the rest of app.slice through the slice's weight.
+        if cls == TOPO_VISIBLE {
+            let slash_res: Result<u64, NotFound> = try unit.find("/")
+            if slash_res is .Ok(pos) {
+                let slice: view str = unit[0..pos]
+                out.insert(slice.to_owned(), enf_knobs_weight_only(TOPO_WEIGHT_VISIBLE))
+            }
+        }
+    }
+    out
+}
+
+/// Reclassify and enforce knobs at timestamp `now`.
+pub fn ctrl_reconcile_at(
+    mut ctl: Controller,
+    now: f64,
+) needs { std.sys.Fs, std.sys.Stdio, AfSys } {
+    ctl.classes = ctrl_classify_at(mut ctl, now)
+    let desired = ctrl_desired(ctl, ctl.classes)
+    let info = ctrl_info(ctl)
+    enf_sink_apply(mut ctl.enforcer, desired, .Some(move info))
+}
+
+/// Reclassify and enforce knobs using `std.sys.Clock.now()`.
+pub fn ctrl_reconcile(mut ctl: Controller) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, AfSys } {
+    let now = ctrl_now_s(ctl)
+    ctrl_reconcile_at(mut ctl, now)
+}
+
+/// Restore everything until the next snapshot.
+pub fn ctrl_release(mut ctl: Controller) needs { std.sys.Fs, std.sys.Stdio, AfSys } {
+    ctl.snap = .None
+    ctl.classes = Map.new()
+    load_clear(mut ctl.load)
+    let info = ctrl_info(ctl)
+    enf_sink_release(mut ctl.enforcer, .Some(move info))
+}
+
+/// Update the active power profile. Returns `true` when the normalized profile changed.
+pub fn ctrl_set_profile(
+    mut ctl: Controller,
+    name: Option<str>,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, AfSys } {
+    let profile = topo_normalize_profile(name)
+    if profile == ctl.profile {
+        return false
+    }
+    ctl.profile = move profile
+    if !ctrl_enforcing(ctl) {
+        ctrl_release(mut ctl)
+    } else if ctl.snap.is_some() {
+        ctrl_reconcile(mut ctl)
+    }
+    true
+}
+
+/// Update the set of clients with running audio streams (`.None` = audio state unknown).
+pub fn ctrl_set_audio(
+    mut ctl: Controller,
+    clients: Option<Set<AudioClient>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, AfSys } {
+    if !ctrl_audio_eq(clients, ctl.audio) {
+        ctl.audio = clients.clone()
+        if ctrl_enforcing(ctl) && ctl.snap.is_some() {
+            ctrl_reconcile(mut ctl)
+        }
+    }
+}
+
+/// Apply a new window visibility snapshot from the active compositor backend.
+pub fn ctrl_set_snapshot(
+    mut ctl: Controller,
+    move snap: Snapshot,
+    rescan: bool,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, AfSys } {
+    if rescan || apps_is_stale(ctl.apps, snap.window_pids) {
+        apps_rescan(mut ctl.apps, snap.window_pids)
+    }
+    ctl.snap = .Some(move snap)
+    ctrl_reconcile(mut ctl)
+}
+
+/// Sample sustained CPU usage at timestamp `now` and reconcile on state flips.
+pub fn ctrl_tick_at(
+    mut ctl: Controller,
+    now: f64,
+) needs { std.sys.Fs, std.sys.Stdio, AfSys } {
+    let changed = load_sample_cg(mut ctl.load, now, ctl.cg)
+    if !changed.is_empty() {
+        for unit in changed {
+            let msg = if load_is_promoted(ctl.load, unit) {
+                "sustained load, cap lifted"
+            } else {
+                "cooled down, capped again"
+            }
+            std.sys.Stdio.eprintln("$unit: $msg")
+        }
+        ctrl_reconcile_at(mut ctl, now)
+    }
+}
+
+/// Sample sustained CPU usage using `std.sys.Clock.now()` and reconcile on state flips.
+pub fn ctrl_tick(mut ctl: Controller) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, AfSys } {
+    let now = ctrl_now_s(ctl)
+    ctrl_tick_at(mut ctl, now)
+}
+
+// --- Byte-for-byte `status` and `plan` formatting (matching Rust `src/main.rs`) ---
+
+priv fn ctrl_pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    let len = out.len()
+    if len < width {
+        for _ in len..width {
+            out.push(" ")
+        }
+    }
+    out
+}
+
+priv fn ctrl_sorted_map_keys<V>(m: Map<str, V>) -> Vec<str> {
+    let keys: Vec<str> = Vec.with_capacity(m.len())
+    for k in m.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    keys
+}
+
+/// Format trailing unmanaged-process and missing-uclamp warnings (identical to Rust `print_unmanaged`).
+pub fn ctrl_format_unmanaged(
+    cg: Cgroups,
+    count: u64,
+    classes: Map<str, str>,
+) -> str needs { std.sys.Fs } {
+    let out: str = ""
+    if count > 0 {
+        out.push("$count processes with windows are outside app.slice: left alone\n")
+    }
+    let bare: u64 = 0
+    for u in classes.keys_view() {
+        if cg_read(cg, u, ENF_KNOB_UCLAMP_MAX).is_none() {
+            bare += 1
+        }
+    }
+    if bare > 0 {
+        out.push("$bare units have no cpu.uclamp.max yet: left alone until restarted\n")
+    }
+    out
+}
+
+priv struct StatusRow {
+    unit: str
+    cls: str
+}
+
+/// Format `aurora-focus status` output matching Rust `cmd_status` byte-for-byte.
+pub fn ctrl_format_status(
+    state: StateFile,
+    cg: Cgroups,
+    cpu_root: str,
+) -> str needs { std.sys.Fs } {
+    let out: str = ""
+    let backend_str = match state.backend {
+        .Some(b) => b.clone()
+        .None => "None"
+    }
+    let cap_str = match state.cap {
+        .Some(c) => c.clone()
+        .None => "None"
+    }
+    out.push("profile ${state.profile}, backend $backend_str, E-core cap $cap_str %\n")
+
+    let bad = topo_eas_blockers(cpu_root)
+    if !bad.is_empty() {
+        let joined = std.text.join(bad, ", ")
+        out.push("governor $joined: energy-aware scheduling is off\n")
+    }
+
+    let rows: Vec<StatusRow> = Vec.with_capacity(state.classes.len())
+    for unit in state.classes.keys_view() {
+        if state.classes.get_view(unit) is .Some(cls) {
+            rows.push(StatusRow { unit: unit.clone(), cls: cls.to_owned() })
+        }
+    }
+    rows.sort_by { a, b =>
+        let c = a.cls.cmp(b.cls)
+        if c is .Equal { a.unit.cmp(b.unit) } else { c }
+    }
+
+    for row in rows {
+        let uclamp_str = match cg_read(cg, row.unit, ENF_KNOB_UCLAMP_MAX) {
+            .Some(v) => v
+            .None => "None"
+        }
+        let weight_str = match cg_read(cg, row.unit, ENF_KNOB_WEIGHT) {
+            .Some(v) => v
+            .None => "None"
+        }
+        let padded = ctrl_pad_right(row.cls, 9)
+        let unescaped = cg_unescape_unit(row.unit)
+        out.push("$padded uclamp.max=$uclamp_str weight=$weight_str  $unescaped\n")
+    }
+
+    out.push(ctrl_format_unmanaged(cg, state.unmanaged, state.classes))
+    out
+}
+
+/// Format `aurora-focus plan` output matching Rust `cmd_plan` byte-for-byte.
+pub fn ctrl_format_plan_with_desired(
+    ctl: Controller,
+    backend_name: str,
+    snap: Snapshot,
+    desired: Map<str, DesiredKnobs>,
+) -> str needs { std.sys.Fs } {
+    let out: str = ""
+    let cap_str = match ctl.topology {
+        .Some(t) => t.cap.clone()
+        .None => "None"
+    }
+    let exit_str = std.text.fmt_f64_fixed_ties_even(ctl.load.exit_cores, 2)
+    let timer_str = if ctrl_wants_tick(ctl) { "on" } else { "off" }
+
+    out.push("backend $backend_name: ${snap.window_pids.len()} processes with windows, ${snap.visible_pids.len()} of them on screen\n")
+    out.push("profile ${ctl.profile}, E-core cap $cap_str %, exit threshold $exit_str cores, timer $timer_str\n")
+
+    let dkeys = ctrl_sorted_map_keys(desired)
+    for unit in dkeys {
+        if desired.get_view(unit) is .Some(knobs) {
+            let cls = match ctl.classes.get_view(unit) {
+                .Some(c) => c.to_owned()
+                .None => "slice"
+            }
+            let padded = ctrl_pad_right(cls, 9)
+            let kstr = enf_knobs_format(knobs.to_owned())
+            let unescaped = cg_unescape_unit(unit)
+            out.push("$padded $kstr  $unescaped\n")
+        }
+    }
+
+    let ckeys = ctrl_sorted_map_keys(ctl.classes)
+    for unit in ckeys {
+        if ctl.classes.get_view(unit) is .Some(cls) {
+            if cls == TOPO_AUDIO {
+                let padded = ctrl_pad_right(TOPO_AUDIO, 9)
+                let unescaped = cg_unescape_unit(unit)
+                out.push("$padded left alone  $unescaped\n")
+            }
+        }
+    }
+
+    out.push(ctrl_format_unmanaged(ctl.cg, ctrl_unmanaged(ctl), ctl.classes))
+    out
+}
+
+/// Format `aurora-focus plan` output directly from `ctl` (uses `ReadOnlyEnforcer.desired` when read-only).
+pub fn ctrl_format_plan(
+    ctl: Controller,
+    backend_name: str,
+    snap: Snapshot,
+) -> str needs { std.sys.Fs } {
+    let desired: Map<str, DesiredKnobs> = match ctl.enforcer {
+        .ReadOnly(ro) => ro.desired.clone()
+        .Live(_) => if ctrl_enforcing(ctl) { ctrl_desired(ctl, ctl.classes) } else { Map.new() }
+    }
+    ctrl_format_plan_with_desired(ctl, backend_name, snap, desired)
+}

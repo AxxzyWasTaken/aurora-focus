@@ -1,0 +1,579 @@
+// Single-threaded Linux `epoll`, `signalfd`, `inotify`, and `timerfd` primitives.
+//
+// Designed for zero polling and zero idle wakeups: when no timers are armed and no
+// fds are active, `EpollLoop.wait_one(.None)` sleeps indefinitely in the kernel.
+
+pub const EPOLL_IN: u32 = 1
+pub const EPOLL_OUT: u32 = 4
+pub const EPOLL_ERR: u32 = 8
+pub const EPOLL_HUP: u32 = 16
+pub const EPOLL_RDHUP: u32 = 8192
+
+/// Default daemon timer slack (100 ms), allowing the kernel to coalesce 1 s ticks.
+pub const EPOLL_DEFAULT_TIMERSLACK_NS: u64 = 100_000_000
+
+/// Linux termination signal numbers masked by `SignalWatcher`.
+pub const EPOLL_SIGHUP: i32 = 1
+pub const EPOLL_SIGINT: i32 = 2
+pub const EPOLL_SIGTERM: i32 = 15
+
+priv const EPOLL_EINTR: i64 = 4
+priv const EPOLL_EAGAIN: i64 = 11
+priv const EPOLL_ENOENT: i32 = 2
+priv const EPOLL_EINVAL: i32 = 22
+priv const EPOLL_MAX_TIMEOUT_MS: u64 = 2_147_483_647
+
+priv const EPOLL_IN_MODIFY: u32 = 0x0000_0002
+priv const EPOLL_IN_CLOSE_WRITE: u32 = 0x0000_0008
+priv const EPOLL_IN_MOVED_TO: u32 = 0x0000_0080
+priv const EPOLL_IN_CREATE: u32 = 0x0000_0100
+priv const EPOLL_IN_DELETE_SELF: u32 = 0x0000_0400
+priv const EPOLL_IN_MOVE_SELF: u32 = 0x0000_0800
+priv const EPOLL_IN_IGNORED: u32 = 0x0000_8000
+
+priv const EPOLL_FILE_WATCH_MASK: u32 = EPOLL_IN_MODIFY | EPOLL_IN_CLOSE_WRITE | EPOLL_IN_DELETE_SELF | EPOLL_IN_MOVE_SELF
+priv const EPOLL_DIR_WATCH_MASK: u32 = EPOLL_IN_MODIFY | EPOLL_IN_CLOSE_WRITE | EPOLL_IN_MOVED_TO | EPOLL_IN_CREATE
+
+/// Error returned by `epoll_loop` OS primitives.
+@derive(Eq, Show)
+pub struct EpollError {
+    pub code: i32
+    pub detail: str
+}
+
+pub fn EpollError.display(e: EpollError) -> str {
+    if e.detail.is_empty() {
+        "epoll error (errno ${e.code})"
+    } else if e.code == 0 {
+        e.detail.clone()
+    } else {
+        "${e.detail} (errno ${e.code})"
+    }
+}
+
+/// Event returned by `EpollLoop.wait_one`.
+@derive(Copy, Eq, Show)
+pub struct EpollEvent {
+    pub token: u64
+    pub events: u32
+}
+
+/// Safe wrapper around a Linux `epoll` instance (`EPOLL_CLOEXEC`).
+pub struct EpollLoop {
+    priv fd: i32
+}
+
+pub fn EpollLoop.open() -> EpollLoop needs { AfSys } fails { EpollError } {
+    let fd = AfSys.epoll_create()
+    if fd < 0 {
+        fail EpollError { code: -fd, detail: "epoll_create1 failed" }
+    }
+    EpollLoop { fd }
+}
+
+priv fn epoll_loop_raw_fd(ep: EpollLoop) -> i32 {
+    ep.fd
+}
+
+/// Register `fd` in the epoll instance for `EPOLLIN | EPOLLHUP | EPOLLERR` with `token`.
+pub fn EpollLoop.add(ep: EpollLoop, fd: i32, token: u64) needs { AfSys } fails { EpollError } {
+    let rc = AfSys.epoll_add(ep.fd, fd, token)
+    if rc < 0 {
+        fail EpollError { code: -rc, detail: "epoll_ctl ADD failed" }
+    }
+}
+
+/// Remove `fd` from the epoll instance.
+pub fn EpollLoop.del(ep: EpollLoop, fd: i32) needs { AfSys } fails { EpollError } {
+    let rc = AfSys.epoll_del(ep.fd, fd)
+    if rc < 0 {
+        fail EpollError { code: -rc, detail: "epoll_ctl DEL failed" }
+    }
+}
+
+/// Wait for one readiness event, retrying transparently on `EINTR`.
+///
+/// Pass `.None` to sleep indefinitely with zero spurious wakeups, or `.Some(ms)`
+/// for a bounded wait in milliseconds (`.Some(0)` polls without blocking).
+pub fn EpollLoop.wait_one(ep: EpollLoop, timeout_ms: Option<u64>) -> Option<EpollEvent> needs { AfSys } fails { EpollError } {
+    let raw_ms: i32 = match timeout_ms {
+        .None => -1
+        .Some(ms) => if ms > EPOLL_MAX_TIMEOUT_MS { EPOLL_MAX_TIMEOUT_MS.to_i32() } else { ms.to_i32() }
+    }
+    let tok: u64 = 0
+    let evs: u32 = 0
+    let rc = AfSys.epoll_wait_one(ep.fd, raw_ms, mut tok, mut evs)
+    if rc > 0 {
+        return .Some(EpollEvent { token: tok, events: evs })
+    }
+    if rc == 0 {
+        return .None
+    }
+    fail EpollError { code: -rc, detail: "epoll_wait failed" }
+}
+
+/// Close the epoll file descriptor. Idempotent.
+pub fn EpollLoop.close(mut ep: EpollLoop) needs { AfSys } {
+    if ep.fd >= 0 {
+        let _ = AfSys.fd_close(ep.fd)
+        ep.fd = -1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SignalWatcher (signalfd for SIGTERM / SIGINT / SIGHUP)
+// ---------------------------------------------------------------------------
+
+/// Non-blocking `signalfd(2)` watcher for `SIGTERM`, `SIGINT`, and `SIGHUP`.
+pub struct SignalWatcher {
+    priv fd: i32
+}
+
+pub fn SignalWatcher.open() -> SignalWatcher needs { AfSys } fails { EpollError } {
+    let fd = AfSys.signalfd_create()
+    if fd < 0 {
+        fail EpollError { code: -fd, detail: "signalfd creation failed" }
+    }
+    SignalWatcher { fd }
+}
+
+pub fn SignalWatcher.raw_fd(sw: SignalWatcher) -> i32 {
+    sw.fd
+}
+
+/// Drain all pending signals without blocking.
+pub fn SignalWatcher.drain(sw: SignalWatcher) -> Vec<i32> needs { AfSys } fails { EpollError } {
+    let out: Vec<i32> = []
+    if sw.fd < 0 {
+        return out
+    }
+    while true {
+        let rc = AfSys.signalfd_read(sw.fd)
+        if rc > 0 {
+            out.push(rc)
+            continue
+        }
+        if rc == 0 || rc.to_i64() == -EPOLL_EAGAIN {
+            break
+        }
+        if rc.to_i64() == -EPOLL_EINTR {
+            continue
+        }
+        fail EpollError { code: -rc, detail: "signalfd read failed" }
+    }
+    out
+}
+
+/// Close the signalfd file descriptor. Idempotent.
+pub fn SignalWatcher.close(mut sw: SignalWatcher) needs { AfSys } {
+    if sw.fd >= 0 {
+        let _ = AfSys.fd_close(sw.fd)
+        sw.fd = -1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ProfileWatcher (inotify for --platform-profile)
+// ---------------------------------------------------------------------------
+
+priv fn epoll_read_u32_le(buf: [u8], at: u64) -> u32 {
+    let b0 = buf[at].to_u32()
+    let b1 = buf[at + 1].to_u32()
+    let b2 = buf[at + 2].to_u32()
+    let b3 = buf[at + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn epoll_extract_name_bytes(buf: [u8], start: u64, end: u64) -> [u8] {
+    let cur = start
+    while cur < end && buf[cur] != 0 {
+        cur += 1
+    }
+    buf[start..cur]
+}
+
+/// Non-blocking `inotify` watcher for a `--platform-profile` file.
+///
+/// Watches both the target file (for direct/sysfs writes) and its parent directory
+/// (for atomic renames or creation), filtering out unrelated files in the parent
+/// directory and re-attaching the file watch when the inode is replaced.
+pub struct ProfileWatcher {
+    priv fd: i32
+    priv path: str
+    priv file_name: Vec<u8>
+    priv file_wd: Option<i32>
+    priv dir_wd: Option<i32>
+}
+
+pub fn ProfileWatcher.open(path: str) -> ProfileWatcher needs { AfSys } fails { EpollError } {
+    let fname = std.path.file_name(path) catch {
+        NotFound { .. } => fail EpollError { code: EPOLL_EINVAL, detail: "platform profile path has no filename" }
+    }
+    if fname.is_empty() || fname == "." || fname == ".." {
+        fail EpollError { code: EPOLL_EINVAL, detail: "platform profile path has no filename" }
+    }
+    let dir_path = std.path.parent(path) catch {
+        NotFound { .. } => "."
+    }
+    let watch_dir: str = if dir_path.is_empty() { "." } else { move dir_path }
+
+    let fd = AfSys.inotify_create()
+    if fd < 0 {
+        fail EpollError { code: -fd, detail: "inotify_init1 failed" }
+    }
+
+    let dir_wd: Option<i32> = .None
+    let dwd = AfSys.inotify_add_watch(fd, watch_dir, EPOLL_DIR_WATCH_MASK)
+    if dwd >= 0 {
+        dir_wd = .Some(dwd)
+    }
+
+    let file_wd: Option<i32> = .None
+    let fwd = AfSys.inotify_add_watch(fd, path, EPOLL_FILE_WATCH_MASK)
+    if fwd >= 0 {
+        file_wd = .Some(fwd)
+    }
+
+    if file_wd.is_none() && dir_wd.is_none() {
+        let _ = AfSys.fd_close(fd)
+        fail EpollError { code: EPOLL_ENOENT, detail: "cannot watch $path" }
+    }
+
+    ProfileWatcher {
+        fd
+        path: path.clone()
+        file_name: std.bytes.of_str(fname)
+        file_wd
+        dir_wd
+    }
+}
+
+pub fn ProfileWatcher.raw_fd(pw: ProfileWatcher) -> i32 {
+    pw.fd
+}
+
+pub fn ProfileWatcher.path(pw: ProfileWatcher) -> str {
+    pw.path.clone()
+}
+
+/// Drain all pending `inotify` events without blocking.
+///
+/// Returns `true` if the watched profile file was modified, created, deleted, or moved into place.
+pub fn ProfileWatcher.drain(mut pw: ProfileWatcher) -> bool needs { AfSys } fails { EpollError } {
+    if pw.fd < 0 {
+        return false
+    }
+    let buf: [u8; 4096] = [0; 4096]
+    let changed = false
+    let reattach_file = false
+    let hdr_size: u64 = 16
+
+    while true {
+        let n = AfSys.fd_read(pw.fd, mut buf)
+        if n == 0 || n == -EPOLL_EAGAIN {
+            break
+        }
+        if n == -EPOLL_EINTR {
+            continue
+        }
+        if n < 0 {
+            fail EpollError { code: (-n).to_i32(), detail: "inotify read failed" }
+        }
+        let total = n.to_u64()
+        let offset: u64 = 0
+        while offset + hdr_size <= total {
+            let wd = epoll_read_u32_le(buf, offset).to_i32()
+            let mask = epoll_read_u32_le(buf, offset + 4)
+            let name_len = epoll_read_u32_le(buf, offset + 12).to_u64()
+            if name_len > total - (offset + hdr_size) {
+                break
+            }
+            let step = hdr_size + name_len
+
+            if pw.file_wd == .Some(wd) {
+                if (mask & EPOLL_IN_IGNORED) != 0 {
+                    pw.file_wd = .None
+                }
+                if (mask & (EPOLL_IN_DELETE_SELF | EPOLL_IN_MOVE_SELF)) != 0 {
+                    reattach_file = true
+                    changed = true
+                }
+                if (mask & (EPOLL_IN_MODIFY | EPOLL_IN_CLOSE_WRITE)) != 0 {
+                    changed = true
+                }
+            } else if pw.dir_wd == .Some(wd) {
+                if (mask & EPOLL_IN_IGNORED) != 0 {
+                    pw.dir_wd = .None
+                    fail EpollError { code: EPOLL_ENOENT, detail: "watched directory removed" }
+                }
+                if name_len > 0 {
+                    let actual_name = epoll_extract_name_bytes(buf, offset + hdr_size, offset + step)
+                    if actual_name.eq(pw.file_name.view_of()) {
+                        changed = true
+                        if (mask & (EPOLL_IN_CREATE | EPOLL_IN_MOVED_TO)) != 0 {
+                            reattach_file = true
+                        }
+                    }
+                }
+            }
+
+            offset += step
+        }
+    }
+
+    if reattach_file {
+        if pw.file_wd is .Some(old_wd) {
+            let _ = AfSys.inotify_rm_watch(pw.fd, old_wd)
+            pw.file_wd = .None
+        }
+        let new_wd = AfSys.inotify_add_watch(pw.fd, pw.path, EPOLL_FILE_WATCH_MASK)
+        if new_wd >= 0 {
+            pw.file_wd = .Some(new_wd)
+        }
+    }
+
+    changed
+}
+
+/// Close the inotify file descriptor. Idempotent.
+pub fn ProfileWatcher.close(mut pw: ProfileWatcher) needs { AfSys } {
+    if pw.fd >= 0 {
+        let _ = AfSys.fd_close(pw.fd)
+        pw.fd = -1
+    }
+    pw.file_wd = .None
+    pw.dir_wd = .None
+}
+
+// ---------------------------------------------------------------------------
+// TimerWheel (single timerfd for periodic TICK_S + named one-shot timers)
+// ---------------------------------------------------------------------------
+
+/// Timers that fired during a single `TimerWheel.on_readable` call.
+@derive(Eq, Show)
+pub struct EpollFiredTimers {
+    pub tick: bool
+    pub oneshots: Vec<str>
+}
+
+/// Single-`timerfd` deadline wheel supporting a periodic tick and named one-shot retry timers.
+///
+/// When both the periodic tick is disabled and no one-shot timers are pending, the
+/// underlying `timerfd` is completely disarmed (`delay_ns = 0`, 0 kernel wakeups).
+pub struct TimerWheel {
+    priv fd: i32
+    priv tick_interval_ns: Option<u64>
+    priv next_tick_ns: Option<u64>
+    priv oneshots: Map<str, u64>
+}
+
+priv fn epoll_sat_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+priv fn epoll_ms_to_ns(ms: u64) -> u64 {
+    if ms > std.u64.MAX / 1_000_000 { std.u64.MAX } else { ms * 1_000_000 }
+}
+
+priv fn epoll_tw_earliest_ns(tw: TimerWheel) -> Option<u64> {
+    let best: Option<u64> = tw.next_tick_ns
+    tw.oneshots.for_each { _, dl =>
+        if best is .Some(cur) {
+            if dl < cur {
+                best = .Some(dl)
+            }
+        } else {
+            best = .Some(dl)
+        }
+    }
+    best
+}
+
+priv fn epoll_tw_rearm(tw: TimerWheel) needs { AfSys } fails { EpollError } {
+    if tw.fd < 0 {
+        fail EpollError { code: EPOLL_EINVAL, detail: "timerfd is closed" }
+    }
+    let delay_ns: u64 = match epoll_tw_earliest_ns(tw) {
+        .None => 0
+        .Some(dl) => {
+            let now = AfSys.monotonic_ns()
+            if dl <= now {
+                // 1 ns arms an immediate expiration without disarming (0 disarms timerfd).
+                1
+            } else {
+                dl - now
+            }
+        }
+    }
+    let rc = AfSys.timerfd_arm_ns(tw.fd, delay_ns)
+    if rc < 0 {
+        fail EpollError { code: -rc, detail: "timerfd_settime failed" }
+    }
+}
+
+pub fn TimerWheel.open() -> TimerWheel needs { AfSys } fails { EpollError } {
+    let fd = AfSys.timerfd_create()
+    if fd < 0 {
+        fail EpollError { code: -fd, detail: "timerfd_create failed" }
+    }
+    TimerWheel {
+        fd
+        tick_interval_ns: .None
+        next_tick_ns: .None
+        oneshots: Map.new()
+    }
+}
+
+pub fn TimerWheel.raw_fd(tw: TimerWheel) -> i32 {
+    tw.fd
+}
+
+/// Enable or disable the periodic tick timer (in milliseconds).
+///
+/// Calling `set_tick_ms(.Some(ms))` when already enabled with the same interval
+/// preserves the current tick deadline.
+pub fn TimerWheel.set_tick_ms(mut tw: TimerWheel, interval_ms: Option<u64>) needs { AfSys } fails { EpollError } {
+    let normalized: Option<u64> = match interval_ms {
+        .None => .None
+        .Some(ms) => {
+            let clamped: u64 = if ms < 1 { 1 } else { ms }
+            .Some(epoll_ms_to_ns(clamped))
+        }
+    }
+    if tw.tick_interval_ns == normalized {
+        return
+    }
+    tw.tick_interval_ns = normalized
+    tw.next_tick_ns = match normalized {
+        .None => .None
+        .Some(ns) => .Some(epoll_sat_add_u64(AfSys.monotonic_ns(), ns))
+    }
+    epoll_tw_rearm(tw)?
+}
+
+/// True if the periodic tick timer is currently enabled.
+priv fn epoll_tw_tick_active(tw: TimerWheel) -> bool {
+    tw.tick_interval_ns.is_some()
+}
+
+/// Schedule a named one-shot timer (e.g. `"backend"`, `"pw"`, `"query"`).
+///
+/// No-op returning `false` if a timer with the same `name` is already pending.
+pub fn TimerWheel.schedule_once_ms(mut tw: TimerWheel, name: str, delay_ms: u64) -> bool needs { AfSys } fails { EpollError } {
+    if tw.oneshots.contains(name) {
+        return false
+    }
+    let dl = epoll_sat_add_u64(AfSys.monotonic_ns(), epoll_ms_to_ns(delay_ms))
+    tw.oneshots.insert(name.clone(), dl)
+    epoll_tw_rearm(tw)?
+    true
+}
+
+/// True if a named one-shot timer is currently pending.
+pub fn TimerWheel.has_timer(tw: TimerWheel, name: str) -> bool {
+    tw.oneshots.contains(name)
+}
+
+/// Cancel a single named one-shot timer. Returns `true` if it was pending.
+pub fn TimerWheel.cancel(mut tw: TimerWheel, name: str) -> bool needs { AfSys } fails { EpollError } {
+    let removed = tw.oneshots.remove(name).is_some()
+    if removed {
+        epoll_tw_rearm(tw)?
+    }
+    removed
+}
+
+/// Cancel all pending one-shot retry timers (e.g. when leaving enforcing mode).
+priv fn epoll_tw_cancel_all_oneshot(mut tw: TimerWheel) needs { AfSys } fails { EpollError } {
+    if !tw.oneshots.is_empty() {
+        tw.oneshots = Map.new()
+        epoll_tw_rearm(tw)?
+    }
+}
+
+/// True if neither the periodic tick nor any one-shot timer is armed.
+priv fn epoll_tw_is_idle(tw: TimerWheel) -> bool {
+    tw.next_tick_ns.is_none() && tw.oneshots.is_empty()
+}
+
+/// Remaining milliseconds until the next armed deadline, or `.None` when idle.
+priv fn epoll_tw_next_timeout_ms(tw: TimerWheel) -> Option<u64> needs { AfSys } {
+    let .Some(dl) = epoll_tw_earliest_ns(tw) else {
+        return .None
+    }
+    let now = AfSys.monotonic_ns()
+    if dl <= now {
+        return .Some(0)
+    }
+    let rem_ns = dl - now
+    .Some((rem_ns + 999_999) / 1_000_000)
+}
+
+/// Drain the `timerfd`, collect all due timers, and re-arm for the next earliest deadline
+/// (or completely disarm when idle).
+pub fn TimerWheel.on_readable(mut tw: TimerWheel) -> EpollFiredTimers needs { AfSys } fails { EpollError } {
+    let _ = AfSys.timerfd_drain(tw.fd)
+
+    let now = AfSys.monotonic_ns()
+    let fired_tick = false
+
+    if tw.tick_interval_ns is .Some(interval) && tw.next_tick_ns is .Some(deadline) {
+        if deadline <= now {
+            fired_tick = true
+            tw.next_tick_ns = .Some(epoll_sat_add_u64(now, interval))
+        }
+    }
+
+    let due: Vec<str> = []
+    tw.oneshots.for_each { name, deadline =>
+        if deadline <= now {
+            due.push(name.clone())
+        }
+    }
+    for name in due {
+        let _ = tw.oneshots.remove(name)
+    }
+    due.sort()
+
+    epoll_tw_rearm(tw)?
+    EpollFiredTimers {
+        tick: fired_tick
+        oneshots: move due
+    }
+}
+
+/// Close the timerfd file descriptor. Idempotent.
+pub fn TimerWheel.close(mut tw: TimerWheel) needs { AfSys } {
+    if tw.fd >= 0 {
+        let _ = AfSys.fd_close(tw.fd)
+        tw.fd = -1
+    }
+    tw.tick_interval_ns = .None
+    tw.next_tick_ns = .None
+    tw.oneshots = Map.new()
+}
+
+// ---------------------------------------------------------------------------
+// Timer slack helper
+// ---------------------------------------------------------------------------
+
+priv fn epoll_write_timerslack_file(path: str, ns: u64) needs { std.sys.Fs } fails { EpollError } {
+    let fd = std.sys.Fs.open(path, .WriteOnly) catch {
+        std.sys.IoError { .. } => fail EpollError { code: EPOLL_ENOENT, detail: "failed to open $path" }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let text = "$ns"
+    std.sys.Fs.write_all(fd, text) catch {
+        std.sys.IoError { .. } => fail EpollError { code: EPOLL_EINVAL, detail: "failed to write $path" }
+    }
+}
+
+/// Set the current thread's timer slack in nanoseconds (default `100_000_000` = 100 ms)
+/// via `AfSys.set_timerslack_ns`, falling back to writing `/proc/self/timerslack_ns`.
+pub fn epoll_set_timerslack_ns(ns: u64) needs { AfSys, std.sys.Fs } fails { EpollError } {
+    let rc = AfSys.set_timerslack_ns(ns)
+    if rc == 0 {
+        return
+    }
+    epoll_write_timerslack_file("/proc/self/timerslack_ns", ns)?
+}

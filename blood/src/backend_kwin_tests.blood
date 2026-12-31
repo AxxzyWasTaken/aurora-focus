@@ -1,0 +1,513 @@
+// Unit and real dbus-daemon lifecycle tests for KWin 6 push backend.
+
+priv const KWIN_TEST_MOCK_PY: str = r#"import os, select, socket, struct, sys
+
+sock_path = sys.argv[1]
+mode = sys.argv[2]
+current_windows = sys.argv[3] if len(sys.argv) > 3 else "[]"
+
+def pad(buf, align):
+    r = len(buf) % align
+    if r:
+        buf.extend(b"\x00" * (align - r))
+
+def enc_u32(buf, v):
+    pad(buf, 4); buf.extend(struct.pack("<I", v))
+
+def enc_i32(buf, v):
+    pad(buf, 4); buf.extend(struct.pack("<i", v))
+
+def enc_str(buf, s):
+    b = s.encode()
+    enc_u32(buf, len(b)); buf.extend(b); buf.append(0)
+
+def enc_sig(buf, s):
+    b = s.encode()
+    buf.append(len(b)); buf.extend(b); buf.append(0)
+
+def enc_msg(mtype, flags, serial, fields, body=b""):
+    h = bytearray([ord("l"), mtype, flags, 1])
+    enc_u32(h, len(body))
+    enc_u32(h, serial)
+    fbuf = bytearray()
+    for code, sig, val in fields:
+        pad(fbuf, 8)
+        fbuf.append(code)
+        enc_sig(fbuf, sig)
+        if sig in ("o", "s"):
+            enc_str(fbuf, val)
+        elif sig == "u":
+            enc_u32(fbuf, val)
+        elif sig == "g":
+            enc_sig(fbuf, val)
+    enc_u32(h, len(fbuf))
+    pad(h, 8)
+    h.extend(fbuf)
+    pad(h, 8)
+    h.extend(body)
+    return bytes(h)
+
+def align_up(pos, a):
+    return (pos + a - 1) & ~(a - 1)
+
+def dec_str(buf, pos):
+    pos = align_up(pos, 4)
+    n = struct.unpack_from("<I", buf, pos)[0]; pos += 4
+    s = buf[pos:pos + n].decode()
+    return s, pos + n + 1
+
+def dec_sig(buf, pos):
+    n = buf[pos]; pos += 1
+    s = buf[pos:pos + n].decode()
+    return s, pos + n + 1
+
+def try_decode(buf):
+    if len(buf) < 16:
+        return None
+    mtype, flags = buf[1], buf[2]
+    body_len, serial, flen = struct.unpack_from("<III", buf, 4)
+    hdr_end = align_up(16 + flen, 8)
+    total = hdr_end + body_len
+    if len(buf) < total:
+        return None
+    pos, fend = 16, 16 + flen
+    hdr = {}
+    while pos < fend:
+        pos = align_up(pos, 8)
+        code = buf[pos]; pos += 1
+        sig, pos = dec_sig(buf, pos)
+        if sig in ("o", "s"):
+            val, pos = dec_str(buf, pos)
+        elif sig == "u":
+            pos = align_up(pos, 4)
+            val = struct.unpack_from("<I", buf, pos)[0]; pos += 4
+        elif sig == "g":
+            val, pos = dec_sig(buf, pos)
+        else:
+            break
+        hdr[code] = val
+    return (mtype, flags, serial, hdr, bytes(buf[hdr_end:total])), total
+
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sock_path)
+uid_hex = str(os.getuid()).encode().hex()
+s.sendall(b"\x00AUTH EXTERNAL " + uid_hex.encode() + b"\r\n")
+line = b""
+while not line.endswith(b"\r\n"):
+    line += s.recv(1)
+assert line.startswith(b"OK")
+s.sendall(b"BEGIN\r\n")
+
+next_ser = [1]
+def alloc():
+    v = next_ser[0]; next_ser[0] += 1; return v
+
+# Hello + RequestName(org.kde.KWin, 0)
+s.sendall(enc_msg(1, 0, alloc(), [
+    (1, "o", "/org/freedesktop/DBus"), (2, "s", "org.freedesktop.DBus"),
+    (3, "s", "Hello"), (6, "s", "org.freedesktop.DBus"),
+]))
+rn_body = bytearray()
+enc_str(rn_body, "org.kde.KWin")
+enc_u32(rn_body, 0)
+rn_ser = alloc()
+s.sendall(enc_msg(1, 0, rn_ser, [
+    (1, "o", "/org/freedesktop/DBus"), (2, "s", "org.freedesktop.DBus"),
+    (3, "s", "RequestName"), (6, "s", "org.freedesktop.DBus"), (8, "g", "su"),
+], bytes(rn_body)))
+
+rbuf = bytearray()
+ready = False
+while not ready:
+    chunk = s.recv(4096)
+    if not chunk:
+        sys.exit(1)
+    rbuf.extend(chunk)
+    while True:
+        res = try_decode(rbuf)
+        if res is None:
+            break
+        msg, consumed = res
+        del rbuf[:consumed]
+        if msg[0] == 2 and msg[3].get(5) == rn_ser:
+            ready = True
+            break
+
+sys.stdout.write("READY\n")
+sys.stdout.flush()
+
+loaded = None
+running = False
+stdin_buf = b""
+
+def send_update(payload):
+    if not loaded:
+        return
+    _, dest, path, iface = loaded
+    b = bytearray(); enc_str(b, payload)
+    s.sendall(enc_msg(1, 0, alloc(), [
+        (1, "o", path), (2, "s", iface), (3, "s", "Update"), (6, "s", dest), (8, "g", "s"),
+    ], bytes(b)))
+
+while True:
+    rlist, _, _ = select.select([s, sys.stdin.fileno()], [], [], 0.05)
+    if sys.stdin.fileno() in rlist:
+        data = os.read(sys.stdin.fileno(), 4096)
+        if not data:
+            break
+        stdin_buf += data
+        while b"\n" in stdin_buf:
+            raw_line, stdin_buf = stdin_buf.split(b"\n", 1)
+            cmd = raw_line.decode().strip()
+            if cmd == "QUIT":
+                s.close()
+                sys.exit(0)
+            elif cmd.startswith("PUSH "):
+                current_windows = cmd[5:]
+                if running:
+                    send_update(current_windows)
+    if s in rlist:
+        chunk = s.recv(16384)
+        if not chunk:
+            break
+        rbuf.extend(chunk)
+        while True:
+            res = try_decode(rbuf)
+            if res is None:
+                break
+            (mtype, flags, ser, hdr, body), consumed = res
+            del rbuf[:consumed]
+            if mtype != 1:
+                continue
+            member = hdr.get(3)
+            sender = hdr.get(7)
+            if member == "loadScript":
+                spath, p2 = dec_str(body, 0)
+                sname, _ = dec_str(body, p2)
+                if mode == "reject":
+                    rb = bytearray(); enc_i32(rb, -1)
+                    s.sendall(enc_msg(2, 0, alloc(), [(5, "u", ser), (6, "s", sender), (8, "g", "i")], bytes(rb)))
+                else:
+                    js = open(spath).read()
+                    parts = js.split('callDBus("', 1)[1].split('"')
+                    loaded = (sname, parts[0], parts[2], parts[4])
+                    sys.stdout.write(f"loadScript {sname}\n")
+                    sys.stdout.flush()
+                    rb = bytearray(); enc_i32(rb, 0)
+                    s.sendall(enc_msg(2, 0, alloc(), [(5, "u", ser), (6, "s", sender), (8, "g", "i")], bytes(rb)))
+            elif member == "start":
+                running = True
+                sys.stdout.write("start\n")
+                sys.stdout.flush()
+                s.sendall(enc_msg(2, 0, alloc(), [(5, "u", ser), (6, "s", sender)]))
+                send_update(current_windows)
+            elif member == "unloadScript":
+                sname, _ = dec_str(body, 0)
+                existed = loaded is not None and loaded[0] == sname
+                if existed:
+                    loaded = None
+                    running = False
+                sys.stdout.write(f"unloadScript {sname}\n")
+                sys.stdout.flush()
+                rb = bytearray(); enc_u32(rb, 1 if existed else 0)
+                s.sendall(enc_msg(2, 0, alloc(), [(5, "u", ser), (6, "s", sender), (8, "g", "b")], bytes(rb)))
+"#
+
+priv fn kwin_test_stop_child(move child: std.sys.IoChild) needs { std.sys.Process } {
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn kwin_test_spawn_daemon(dir: str, address: str) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let conf_path = std.path.join(dir, "bus.conf")
+    let conf = "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\"\n \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\">\n<busconfig>\n  <type>session</type>\n  <listen>$address</listen>\n  <auth>EXTERNAL</auth>\n  <policy context=\"default\">\n    <allow send_destination=\"*\" eavesdrop=\"true\"/>\n    <allow eavesdrop=\"true\"/>\n    <allow own=\"*\"/>\n  </policy>\n</busconfig>\n"
+    std.sys.Fs.write(conf_path, std.bytes.of_str(conf))?
+    let cmd = std.sys.Command {
+        program: "dbus-daemon"
+        args: ["--config-file=$conf_path", "--nofork"]
+        cwd: ""
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: 0
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: true
+    }
+    std.sys.spawn_io(cmd, opts)?
+}
+
+priv fn kwin_test_spawn_mock(sock_path: str, mode: str, initial_windows: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.Command {
+        program: "python3"
+        args: ["-u", "-c", KWIN_TEST_MOCK_PY, sock_path.clone(), mode.clone(), initial_windows.clone()]
+        cwd: ""
+        stdout: .Capture
+        stderr: .Null
+        timeout_ns: 0
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe
+        stdout: .Capture
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: true
+    }
+    std.sys.spawn_io(cmd, opts)?
+}
+
+priv fn kwin_test_wait_bus_ready(address: str) -> bool needs { AfSys, std.sys.Clock } {
+    let deadline = AfSys.monotonic_ns() + 5_000_000_000
+    while AfSys.monotonic_ns() < deadline {
+        let res = try DbusConn.connect_address(address)
+        if move res is .Ok(c) {
+            let probe = move c
+            probe.close()
+            return true
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+    false
+}
+
+priv fn kwin_test_read_line(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes) -> Option<str> needs { AfSys } {
+    let deadline = AfSys.monotonic_ns() + 3_000_000_000
+    while AfSys.monotonic_ns() < deadline {
+        let nl_idx: Option<u64> = .None
+        for i in 0..buf.len() {
+            if buf.byte(i) == '\n' {
+                nl_idx = .Some(i)
+                break
+            }
+        }
+        if nl_idx is .Some(idx) {
+            let line = buf.to_str_range(0, idx) ?? ""
+            buf.consume(idx + 1)
+            return .Some(move line)
+        }
+        let n_res = try child.read_stdout_within(mut buf, 50_000_000)
+        if n_res is .Ok(0) {
+            break
+        }
+    }
+    .None
+}
+
+priv fn kwin_test_wait_change(mut b: KWinBackend) -> BackendChange needs { AfSys, std.sys.Stdio } {
+    let deadline = AfSys.monotonic_ns() + 3_000_000_000
+    while AfSys.monotonic_ns() < deadline {
+        let c = b.on_readable()
+        if c != .None {
+            return c
+        }
+        if b.raw_fd() is .Some(fd) {
+            let _ = AfSys.fd_poll_read(fd, 50)
+        } else {
+            break
+        }
+    }
+    .None
+}
+
+test "kwin script name strips suffix and embedded js matches backends kwin js" {
+    assert kwin_script_name("/run/user/1000/aurora-focus/focus-42.js") == "aurora-focus-42"
+    assert kwin_script_name("focus-7") == "aurora-focus-7"
+
+    provide { std.sys.Host } {
+        let disk_opt: Option<str> = try std.sys.Fs.read_text("../backends/kwin.js")
+        if disk_opt is .Some(disk_js) {
+            assert kwin_embedded_js() == disk_js
+        } else {
+            assert kwin_embedded_js().contains("callDBus(\"@ADDRESS@\", \"@PATH@\", \"@INTERFACE@\", \"Update\", list)")
+        }
+    }
+}
+
+test "kwin parse window payload valid and invalid inputs" {
+    let parsed = kwin_parse_window_payload(r#"[["w1", 100, true], [2, 200, false], ["init", 1, true], ["nopid", null, true]]"#)?
+    assert parsed.snap.window_pids.len() == 2
+    assert parsed.snap.window_pids.contains(100)
+    assert parsed.snap.window_pids.contains(200)
+    assert parsed.snap.visible_pids.len() == 1
+    assert parsed.snap.visible_pids.contains(100)
+    assert parsed.snap.visible_ids.contains("w1")
+    assert parsed.ids.len() == 4
+
+    assert (try kwin_parse_window_payload("not json")).is_err()
+    assert (try kwin_parse_window_payload("{}")).is_err()
+    assert (try kwin_parse_window_payload(r#"[["a", 100]]"#)).is_err()
+    assert (try kwin_parse_window_payload(r#"[["a", 100, "yes"]]"#)).is_err()
+    assert (try kwin_parse_window_payload(r#"[["a", 100, true]] trailing"#)).is_err()
+}
+
+test "kwin full lifecycle spoof rejection vanish and crash cleanup" {
+    provide { AfSys, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("af-kwin-test-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let sock_path = std.path.join(td.path(), "bus")
+        let addr = "unix:path=$sock_path"
+        let runtime = std.path.join(td.path(), "runtime")
+        std.sys.Fs.make_dir_all(runtime)?
+
+        let daemon = kwin_test_spawn_daemon(td.path(), addr)?
+        defer kwin_test_stop_child(move daemon)
+        assert kwin_test_wait_bus_ready(addr)
+
+        // Without KWin on the bus, connect returns .None.
+        assert kwin_connect_on_address(runtime, addr)?.is_none()
+
+        let mock = kwin_test_spawn_mock(sock_path, "normal", r#"[["a", 100, true], ["b", 200, false]]"#)?
+        defer kwin_test_stop_child(move mock)
+        let out_buf = std.bytes.Bytes.new()
+        assert kwin_test_read_line(mut mock, mut out_buf) == .Some("READY")
+
+        let .Some(kw) = kwin_connect_on_address(runtime, addr)? else {
+            assert false
+            return
+        }
+        assert kw.name() == "kwin"
+        assert kw.raw_fd().is_some()
+
+        // Wait for initial snapshot.
+        if kw.snapshot().is_none() {
+            assert kwin_test_wait_change(mut kw) == .Rescan
+        }
+        let .Some(snap0) = kw.snapshot() else {
+            kw.close()
+            assert false
+            return
+        }
+        assert snap0.window_pids.len() == 2
+        assert snap0.window_pids.contains(100)
+        assert snap0.window_pids.contains(200)
+        assert snap0.visible_pids.len() == 1
+        assert snap0.visible_pids.contains(100)
+        assert snap0.visible_ids.contains("a")
+
+        // Spoofed sender calls Update: must receive empty MethodReturn AND be ignored!
+        let .Some(target_unique) = kwin_unique_name(kw) else {
+            kw.close()
+            assert false
+            return
+        }
+        let attacker = DbusConn.connect_address(addr)?
+        defer attacker.close()
+        let sp_enc = DbusEncoder.new()
+        sp_enc.write_string(r#"[["b", 200, true]]"#)
+        let sp_serial = attacker.send_call_async(
+            target_unique,
+            KWIN_PATH,
+            KWIN_INTERFACE,
+            "Update",
+            "s",
+            sp_enc.view_of(),
+        )?
+
+        let sp_deadline = AfSys.monotonic_ns() + 2_000_000_000
+        let got_empty_reply = false
+        while AfSys.monotonic_ns() < sp_deadline && !got_empty_reply {
+            assert kw.on_readable() == .None
+            for m in attacker.drain_incoming()? {
+                if m.msg_type == .MethodReturn && m.reply_serial == .Some(sp_serial) && m.signature.is_empty() {
+                    got_empty_reply = true
+                }
+            }
+            if !got_empty_reply {
+                if kw.raw_fd() is .Some(kfd) {
+                    let _ = AfSys.fd_poll_read(kfd, 25)
+                }
+                let _ = AfSys.fd_poll_read(attacker.raw_fd(), 25)
+            }
+        }
+        assert got_empty_reply
+
+        // Snapshot must be completely unchanged after spoofed Update.
+        let .Some(snap_after_spoof) = kw.snapshot() else {
+            kw.close()
+            assert false
+            return
+        }
+        assert snap_after_spoof.visible_pids.len() == 1
+        assert snap_after_spoof.visible_pids.contains(100)
+
+        // Real KWin updates visibility with same window IDs -> Refresh (not Rescan).
+        mock.write_all("PUSH [[\"a\", 100, false], [\"b\", 200, true]]\n")?
+        assert kwin_test_wait_change(mut kw) == .Refresh
+        let .Some(snap1) = kw.snapshot() else {
+            kw.close()
+            assert false
+            return
+        }
+        assert snap1.visible_pids.len() == 1
+        assert snap1.visible_pids.contains(200)
+
+        // Real KWin adds a new window -> Rescan.
+        mock.write_all("PUSH [[\"a\", 100, false], [\"b\", 200, true], [\"c\", 300, true]]\n")?
+        assert kwin_test_wait_change(mut kw) == .Rescan
+        let .Some(snap2) = kw.snapshot() else {
+            kw.close()
+            assert false
+            return
+        }
+        assert snap2.window_pids.len() == 3
+        assert snap2.window_pids.contains(300)
+
+        // Close unloads script and removes temp file.
+        kw.close()
+        assert kw.raw_fd().is_none()
+        assert kwin_leftover_scripts(runtime).is_empty()
+
+        let ev1 = kwin_test_read_line(mut mock, mut out_buf)
+        let ev2 = kwin_test_read_line(mut mock, mut out_buf)
+        let ev3 = kwin_test_read_line(mut mock, mut out_buf)
+        assert ev1 is .Some(s1) && s1.starts_with("loadScript aurora-focus-")
+        assert ev2 == .Some("start")
+        assert ev3 is .Some(s3) && s3.starts_with("unloadScript aurora-focus-")
+
+        // Crash recovery: leftover focus-99999.js is unloaded and deleted.
+        let af_dir = std.path.join(runtime, "aurora-focus")
+        let leaked = std.path.join(af_dir, "focus-99999.js")
+        std.sys.Fs.write(leaked, std.bytes.of_str("// leaked"))?
+        assert std.sys.Fs.exists(leaked)?
+        kwin_clean_up_on_address(runtime, addr)
+        assert !std.sys.Fs.exists(leaked)?
+        assert kwin_test_read_line(mut mock, mut out_buf) == .Some("unloadScript aurora-focus-99999")
+
+        // Reconnect and kill KWin -> NameOwnerChanged vanish -> BackendChange.Lost.
+        let .Some(kw2) = kwin_connect_on_address(runtime, addr)? else {
+            assert false
+            return
+        }
+        mock.write_all("QUIT\n")?
+        assert kwin_test_wait_change(mut kw2) == .Lost
+        assert kw2.raw_fd().is_none()
+    }
+}
+
+test "kwin loadScript returning negative cleans up temp file" {
+    provide { AfSys, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("af-kwin-fail-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let sock_path = std.path.join(td.path(), "bus")
+        let addr = "unix:path=$sock_path"
+        let runtime = std.path.join(td.path(), "runtime")
+        std.sys.Fs.make_dir_all(runtime)?
+
+        let daemon = kwin_test_spawn_daemon(td.path(), addr)?
+        defer kwin_test_stop_child(move daemon)
+        assert kwin_test_wait_bus_ready(addr)
+
+        let mock = kwin_test_spawn_mock(sock_path, "reject", "[]")?
+        defer kwin_test_stop_child(move mock)
+        let out_buf = std.bytes.Bytes.new()
+        assert kwin_test_read_line(mut mock, mut out_buf) == .Some("READY")
+
+        let res = try kwin_connect_on_address(runtime, addr)
+        assert res is .Err(e) && e.detail.contains("did not load the script")
+        assert kwin_leftover_scripts(runtime).is_empty()
+    }
+}

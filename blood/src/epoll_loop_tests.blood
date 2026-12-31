@@ -1,0 +1,190 @@
+// Unit and OS integration tests for epoll, signalfd, inotify, TimerWheel, and timerslack.
+
+priv fn epoll_test_write_direct(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+test "epoll signalfd delivers SIGHUP through epoll with zero spurious wakeups" {
+    provide { AfSys, std.sys.ProcSys } {
+        let sw = SignalWatcher.open()?
+        defer sw.close()
+        let ep = EpollLoop.open()?
+        defer ep.close()
+
+        assert sw.raw_fd() >= 0
+        assert epoll_loop_raw_fd(ep) >= 0
+        ep.add(sw.raw_fd(), 1)?
+
+        // No signal yet -> zero spurious wakeups and empty non-blocking drain.
+        assert ep.wait_one(.Some(20))?.is_none()
+        assert sw.drain()?.is_empty()
+
+        // Deliver SIGHUP to self (already blocked by SignalWatcher.open()).
+        let rc = std.sys.ProcSys.kill(AfSys.getpid(), EPOLL_SIGHUP)
+        assert rc == 0
+
+        let ev = ep.wait_one(.Some(1000))?
+        assert ev is .Some(e) && e.token == 1
+
+        let sigs = sw.drain()?
+        assert sigs.len() == 1
+        assert sigs[0] == EPOLL_SIGHUP
+
+        // Second drain is empty and non-blocking.
+        assert sw.drain()?.is_empty()
+    }
+}
+
+test "epoll profile watcher direct write atomic rename inode reattach and ignores siblings" {
+    provide { AfSys, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("af-epoll-inotify-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let profile = std.path.join(td.path(), "profile")
+        let sibling = std.path.join(td.path(), "unrelated")
+        epoll_test_write_direct(profile, "performance\n")?
+
+        let watcher = ProfileWatcher.open(profile)?
+        defer watcher.close()
+        assert watcher.raw_fd() >= 0
+        assert watcher.path() == profile
+
+        let ep = EpollLoop.open()?
+        defer ep.close()
+        ep.add(watcher.raw_fd(), 2)?
+
+        // Writing an unrelated sibling file must NOT report a profile change.
+        epoll_test_write_direct(sibling, "noise\n")?
+        let _ = ep.wait_one(.Some(50))?
+        assert !watcher.drain()?
+
+        // Direct in-place write to profile file triggers change.
+        epoll_test_write_direct(profile, "low-power\n")?
+        let ev1 = ep.wait_one(.Some(1000))?
+        assert ev1 is .Some(e) && e.token == 2
+        assert watcher.drain()?
+
+        // Atomic rename replacement triggers change AND re-attaches file watch to new inode.
+        let tmp = std.path.join(td.path(), "profile.tmp")
+        epoll_test_write_direct(tmp, "balanced\n")?
+        let rrc = AfSys.rename(tmp, profile)
+        assert rrc == 0
+        let ev2 = ep.wait_one(.Some(1000))?
+        assert ev2 is .Some(e) && e.token == 2
+        assert watcher.drain()?
+
+        // Subsequent direct write on the NEW inode must still trigger change.
+        epoll_test_write_direct(profile, "performance\n")?
+        let ev3 = ep.wait_one(.Some(1000))?
+        assert ev3 is .Some(e) && e.token == 2
+        assert watcher.drain()?
+
+        // Invalid / missing paths fail cleanly.
+        assert (try ProfileWatcher.open("/")).is_err()
+        assert (try ProfileWatcher.open("/nonexistent-af-dir-xyz/profile")).is_err()
+    }
+}
+
+test "epoll timer wheel oneshots periodic tick and zero spurious wakeups" {
+    provide { AfSys } {
+        let tw = TimerWheel.open()?
+        defer tw.close()
+        let ep = EpollLoop.open()?
+        defer ep.close()
+        ep.add(tw.raw_fd(), 3)?
+
+        // Idle wheel -> completely disarmed -> 0 spurious wakeups.
+        assert epoll_tw_is_idle(tw)
+        assert epoll_tw_next_timeout_ms(tw).is_none()
+        assert ep.wait_one(.Some(40))?.is_none()
+
+        // Duplicate schedule_once_ms returns false and preserves original deadline.
+        assert tw.schedule_once_ms("backend", 30)?
+        assert !tw.schedule_once_ms("backend", 500)?
+        assert tw.schedule_once_ms("pw", 120)?
+        assert tw.has_timer("backend")
+        assert tw.has_timer("pw")
+        assert !epoll_tw_is_idle(tw)
+        assert epoll_tw_next_timeout_ms(tw).is_some()
+
+        // First wakeup fires "backend" while keeping "pw" armed.
+        let ev1 = ep.wait_one(.Some(1000))?
+        assert ev1 is .Some(e) && e.token == 3
+        let fired1 = tw.on_readable()?
+        assert !fired1.tick
+        assert fired1.oneshots.len() == 1
+        assert fired1.oneshots[0] == "backend"
+        assert !tw.has_timer("backend")
+        assert tw.has_timer("pw")
+
+        // Cancel "pw" before it fires -> wheel becomes idle -> 0 spurious wakeups.
+        assert tw.cancel("pw")?
+        assert !tw.cancel("pw")?
+        assert epoll_tw_is_idle(tw)
+        assert ep.wait_one(.Some(140))?.is_none()
+
+        // Enable periodic tick (40 ms), observe two ticks, then disable -> 0 wakeups.
+        tw.set_tick_ms(.Some(40))?
+        tw.set_tick_ms(.Some(40))?
+        assert epoll_tw_tick_active(tw)
+        for _ in 0..2 {
+            let ev = ep.wait_one(.Some(1000))?
+            assert ev is .Some(e) && e.token == 3
+            let fired = tw.on_readable()?
+            assert fired.tick
+            assert fired.oneshots.is_empty()
+        }
+        tw.set_tick_ms(.None)?
+        assert !epoll_tw_tick_active(tw)
+        assert epoll_tw_is_idle(tw)
+        assert ep.wait_one(.Some(80))?.is_none()
+    }
+}
+
+test "epoll cancel all oneshot sorted due names and epoll del" {
+    provide { AfSys } {
+        let tw = TimerWheel.open()?
+        defer tw.close()
+        let ep = EpollLoop.open()?
+        defer ep.close()
+        ep.add(tw.raw_fd(), 10)?
+
+        assert tw.schedule_once_ms("backend", 25)?
+        assert tw.schedule_once_ms("query", 30)?
+        epoll_tw_cancel_all_oneshot(mut tw)?
+        assert epoll_tw_is_idle(tw)
+        assert ep.wait_one(.Some(50))?.is_none()
+
+        // Schedule two immediate one-shots in reverse alphabetical order -> returned sorted in one wakeup.
+        assert tw.schedule_once_ms("zeta", 0)?
+        assert tw.schedule_once_ms("alpha", 0)?
+        let ev = ep.wait_one(.Some(1000))?
+        assert ev is .Some(e) && e.token == 10
+        let fired = tw.on_readable()?
+        assert !fired.tick
+        assert fired.oneshots.len() == 2
+        assert fired.oneshots[0] == "alpha"
+        assert fired.oneshots[1] == "zeta"
+        assert epoll_tw_is_idle(tw)
+
+        ep.del(tw.raw_fd())?
+    }
+}
+
+test "epoll set timerslack ns via prctl and file fallback helper" {
+    provide { AfSys, std.sys.Host } {
+        epoll_set_timerslack_ns(EPOLL_DEFAULT_TIMERSLACK_NS)?
+        let actual = std.sys.Fs.read_text("/proc/self/timerslack_ns")?.trim()
+        assert actual == "100000000"
+
+        // Exercise fallback file-writer helper directly against a regular file.
+        let td = std.r#test.TempDir.with_prefix("af-timerslack-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let f = std.path.join(td.path(), "timerslack_ns")
+        epoll_test_write_direct(f, "")?
+        epoll_write_timerslack_file(f, 50_000_000)?
+        assert std.sys.Fs.read_text(f)? == "50000000"
+    }
+}

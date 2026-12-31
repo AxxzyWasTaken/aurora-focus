@@ -1,0 +1,362 @@
+// Streaming `pw-dump --monitor --no-colors` decoder tracking active audio clients.
+
+/// Identity of a PipeWire client owning a running audio stream.
+@derive(Eq, Hash, Ord, Show)
+pub struct AudioClient {
+    pub pid: Option<i32>
+    pub flatpak_instance: Option<str>
+    pub flatpak_app: Option<str>
+}
+
+/// Error returned when running `pw-dump` fails or times out.
+@derive(Eq, Show)
+pub struct AudioError {
+    pub message: str
+}
+
+/// Construct an `AudioClient` with explicit PID and optional Flatpak portal identity.
+pub fn audio_client_new(
+    pid: Option<i32>,
+    flatpak_instance: Option<str>,
+    flatpak_app: Option<str>,
+) -> AudioClient {
+    AudioClient {
+        pid: pid
+        flatpak_instance: flatpak_instance.clone()
+        flatpak_app: flatpak_app.clone()
+    }
+}
+
+/// Construct an `AudioClient` identified solely by host PID.
+pub fn audio_client_from_pid(pid: Option<i32>) -> AudioClient {
+    AudioClient {
+        pid: pid
+        flatpak_instance: .None
+        flatpak_app: .None
+    }
+}
+
+@derive(Copy, Eq)
+priv struct AudioStream {
+    client_id: Option<i64>
+    running: bool
+}
+
+priv struct AudioProps {
+    media_class: Option<str>
+    client_id: Option<i64>
+    client_api: Option<str>
+    sec_pid: Option<i32>
+    app_pid: Option<i32>
+    portal_app_id: Option<str>
+    portal_instance_id: Option<str>
+}
+
+priv fn audio_props_empty() -> AudioProps {
+    AudioProps {
+        media_class: .None
+        client_id: .None
+        client_api: .None
+        sec_pid: .None
+        app_pid: .None
+        portal_app_id: .None
+        portal_instance_id: .None
+    }
+}
+
+/// Follows `pw-dump --monitor` output and reports clients with a running audio stream.
+pub struct AudioGraph {
+    priv buf: std.bytes.Bytes
+    priv streams: Map<i64, AudioStream>
+    priv clients: Map<i64, AudioClient>
+}
+
+/// Create a new empty `AudioGraph`.
+pub fn audio_graph_new() -> AudioGraph {
+    AudioGraph {
+        buf: std.bytes.Bytes.new()
+        streams: Map.new()
+        clients: Map.new()
+    }
+}
+
+/// Pending unparsed bytes buffered across chunk boundaries.
+priv fn audio_graph_buffered_len(g: AudioGraph) -> u64 {
+    g.buf.len()
+}
+
+priv fn audio_find_end_marker(haystack: [u8], from: u64) -> Option<u64> {
+    let n = haystack.len()
+    if n < 3 || from + 3 > n {
+        return .None
+    }
+    let limit = n - 2
+    for i in from..limit {
+        if haystack[i] == '\n' && haystack[i + 1] == ']' && haystack[i + 2] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn audio_cursor_to_i64(c: std.json.Cursor) -> Option<i64> fails { std.json.Bad } {
+    match c.kind()? {
+        .Number => {
+            try {
+                .Some(c.as_i64()?)
+            } catch {
+                std.json.Bad { .. } => .None
+            }
+        }
+        .Str => {
+            let s = c.as_str()?
+            try {
+                .Some(std.num.parse_i64(s.trim())?)
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn audio_cursor_to_i32(c: std.json.Cursor) -> Option<i32> fails { std.json.Bad } {
+    let .Some(v) = audio_cursor_to_i64(c)? else { return .None }
+    if v < std.i32.MIN.to_i64() || v > std.i32.MAX.to_i64() {
+        return .None
+    }
+    .Some(v.to_i32())
+}
+
+priv fn audio_cursor_to_opt_str(c: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    match c.kind()? {
+        .Str => .Some(c.as_str()?)
+        .Number => {
+            let raw = c.raw()?
+            try {
+                .Some(std.text.from_utf8_slice(raw)?)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn audio_parse_props(mut c: std.json.Cursor) -> AudioProps fails { std.json.Bad } {
+    let props = audio_props_empty()
+    if c.kind()? is .Null {
+        return props
+    }
+    while c.next_field()? is .Some(f) {
+        if f.key_eq("media.class") {
+            if f.value.kind()? is .Str {
+                props.media_class = .Some(f.value.as_str()?)
+            }
+        } else if f.key_eq("client.id") {
+            props.client_id = audio_cursor_to_i64(f.value)?
+        } else if f.key_eq("client.api") {
+            if f.value.kind()? is .Str {
+                props.client_api = .Some(f.value.as_str()?)
+            }
+        } else if f.key_eq("pipewire.sec.pid") {
+            props.sec_pid = audio_cursor_to_i32(f.value)?
+        } else if f.key_eq("application.process.id") {
+            props.app_pid = audio_cursor_to_i32(f.value)?
+        } else if f.key_eq("pipewire.access.portal.app_id") {
+            if f.value.kind()? is .Str {
+                props.portal_app_id = .Some(f.value.as_str()?)
+            }
+        } else if f.key_eq("pipewire.access.portal.instance_id") {
+            props.portal_instance_id = audio_cursor_to_opt_str(f.value)?
+        }
+    }
+    props
+}
+
+priv fn audio_decode_client(props: AudioProps) -> AudioClient {
+    let is_pulse = match props.client_api {
+        .Some(api) => api == "pipewire-pulse"
+        .None => false
+    }
+    if !is_pulse {
+        return audio_client_from_pid(props.sec_pid)
+    }
+    // For PulseAudio clients sec.pid is pipewire-pulse itself, and the pid a
+    // Flatpak reports is from its own pid namespace.
+    if props.portal_app_id is .Some(app) && !app.is_empty() {
+        return audio_client_new(.None, props.portal_instance_id, .Some(app.clone()))
+    }
+    audio_client_from_pid(props.app_pid)
+}
+
+priv fn audio_apply_object(mut g: AudioGraph, mut obj: std.json.Cursor) fails { std.json.Bad } {
+    let oid_opt: Option<i64> = .None
+    let kind_opt: Option<str> = .None
+    let has_info: bool = false
+    let state_opt: Option<str> = .None
+    let props = audio_props_empty()
+
+    while obj.next_field()? is .Some(f) {
+        if f.key_eq("id") {
+            if !(f.value.kind()? is .Null) {
+                oid_opt = .Some(f.value.as_i64()?)
+            }
+        } else if f.key_eq("type") {
+            if !(f.value.kind()? is .Null) {
+                kind_opt = .Some(f.value.as_str()?)
+            }
+        } else if f.key_eq("info") {
+            if !(f.value.kind()? is .Null) {
+                has_info = true
+                let info_cur = f.value
+                while info_cur.next_field()? is .Some(inf) {
+                    if inf.key_eq("state") {
+                        if inf.value.kind()? is .Str {
+                            state_opt = .Some(inf.value.as_str()?)
+                        }
+                    } else if inf.key_eq("props") {
+                        let pv = inf.value
+                        props = audio_parse_props(mut pv)?
+                    }
+                }
+            }
+        }
+    }
+
+    let .Some(oid) = oid_opt else { return }
+    if !has_info {
+        let _ = g.streams.remove(oid)
+        let _ = g.clients.remove(oid)
+        return
+    }
+    let .Some(kind) = kind_opt else { return }
+    if kind == "PipeWire:Interface:Node" {
+        let is_audio = match props.media_class {
+            .Some(mc) => mc.starts_with("Stream/Output/Audio") || mc.starts_with("Stream/Input/Audio")
+            .None => false
+        }
+        if is_audio {
+            let running = match state_opt {
+                .Some(st) => st == "running"
+                .None => false
+            }
+            g.streams.insert(oid, AudioStream { client_id: props.client_id, running: running })
+        }
+    } else if kind == "PipeWire:Interface:Client" {
+        g.clients.insert(oid, audio_decode_client(props))
+    }
+}
+
+/// Consume bytes from `pw-dump`; returns `true` when at least one update array completed.
+pub fn audio_graph_feed(mut g: AudioGraph, data: [u8]) -> bool fails { std.json.Bad } {
+    let done: bool = false
+    let prev_len = g.buf.len()
+    let start: u64 = if prev_len >= 2 { prev_len - 2 } else { 0 }
+    g.buf.push_bytes(data)
+
+    // Top-level arrays are the only thing pw-dump closes in column 0.
+    loop {
+        let end_opt = audio_find_end_marker(g.buf.view_of(), start)
+        let .Some(end) = end_opt else { break }
+        let decoded = std.text.from_utf8_lossy(g.buf.view_range(0, end + 2))
+        g.buf.consume(end + 3)
+        let text = decoded.trim()
+        if !text.is_empty() {
+            let cur = std.json.Cursor.new(text)
+            while cur.next_doc()? is .Some(doc_cur) {
+                let arr = doc_cur
+                if !(arr.kind()? is .Array) {
+                    let _ = arr.next_elem()?
+                }
+                while arr.next_elem()? is .Some(obj_cur) {
+                    let obj = obj_cur
+                    audio_apply_object(mut g, mut obj)?
+                }
+            }
+        }
+        start = 0
+        done = true
+    }
+    done
+}
+
+/// Return the set of clients that currently own at least one running audio stream.
+pub fn audio_graph_active(g: AudioGraph) -> Set<AudioClient> {
+    let out: Set<AudioClient> = Set.new()
+    for stream in g.streams.values_view() {
+        if stream.running {
+            if stream.client_id is .Some(cid) {
+                if g.clients.get_view(cid) is .Some(client) {
+                    out.insert(client.to_owned())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Extract the set of non-null host PIDs from a set of active `AudioClient`s.
+priv fn audio_active_pids(clients: Set<AudioClient>) -> Set<i32> {
+    let out: Set<i32> = Set.new()
+    for client in clients.items_view() {
+        if client.pid is .Some(pid) {
+            out.insert(pid)
+        }
+    }
+    out
+}
+
+/// Run `pw-dump --no-colors` once with a millisecond timeout and return raw stdout bytes.
+priv fn audio_run_pw_dump_once(timeout_ms: u64) -> Vec<u8> needs { std.sys.Process } fails { AudioError } {
+    let cmd = std.sys.command("pw-dump")
+    std.sys.arg(mut cmd, "--no-colors")
+    cmd.stderr = std.sys.Stream.Null
+    std.sys.timeout(mut cmd, timeout_ms * 1_000_000)
+
+    if std.sys.allows_native_spawn() {
+        let out: std.sys.BytesOutput = try {
+            std.sys.run_bytes(cmd, 0)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if kind is .TimedOut {
+                    fail AudioError { message: "pw-dump timed out" }
+                }
+                fail AudioError { message: "pw-dump: ${kind.message()} ($path)" }
+            }
+        }
+        if out.timed_out {
+            fail AudioError { message: "pw-dump timed out" }
+        }
+        match out.status {
+            .Code { code } => if code != 0 {
+                fail AudioError { message: "pw-dump exited with status $code" }
+            }
+            .Signal { number } => fail AudioError { message: "pw-dump killed by signal $number" }
+            .Unknown => fail AudioError { message: "pw-dump exited with unknown status" }
+        }
+        return out.stdout
+    }
+
+    let out: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .TimedOut {
+                fail AudioError { message: "pw-dump timed out" }
+            }
+            fail AudioError { message: "pw-dump: ${kind.message()} ($path)" }
+        }
+    }
+    if out.timed_out {
+        fail AudioError { message: "pw-dump timed out" }
+    }
+    match out.status {
+        .Code { code } => if code != 0 {
+            fail AudioError { message: "pw-dump exited with status $code" }
+        }
+        .Signal { number } => fail AudioError { message: "pw-dump killed by signal $number" }
+        .Unknown => fail AudioError { message: "pw-dump exited with unknown status" }
+    }
+    std.bytes.of_str(out.stdout)
+}

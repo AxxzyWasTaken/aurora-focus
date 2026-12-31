@@ -1,0 +1,1412 @@
+// Unit tests for threads.blood, dynamic CpuMasks discovery, /proc task scanning,
+// Dual-Cluster Isolation state machine, contrasting-workload gates, and live AfSys uclamp.
+
+test "thread classify comm covers Mesa reopt recover and 15-char edge cases" {
+    assert thread_classify_comm("wine:hk:reopt0") == .BgShaderReopt
+    assert thread_classify_comm("wine:hk:reopt1") == .BgShaderReopt
+    assert thread_classify_comm("wine:hk:reopt2") == .BgShaderReopt
+    assert thread_classify_comm("wine:hk:reopt12") == .BgShaderReopt
+    assert thread_classify_comm("spot:hk:reopt0") == .BgShaderReopt
+    assert thread_classify_comm("stea:hk:reopt0") == .BgShaderReopt
+    assert thread_classify_comm("Subn:hk:reopt0") == .BgShaderReopt
+    assert thread_classify_comm("hk:reopt0") == .BgShaderReopt
+
+    assert thread_classify_comm("wi:hk:recover0") == .BgShaderReopt
+    assert thread_classify_comm("wi:hk:recover1") == .BgShaderReopt
+    assert thread_classify_comm("sp:hk:recover0") == .BgShaderReopt
+    assert thread_classify_comm("st:hk:recover0") == .BgShaderReopt
+    assert thread_classify_comm("Su:hk:recover0") == .BgShaderReopt
+    assert thread_classify_comm("hk:recover0") == .BgShaderReopt
+}
+
+test "thread classify comm covers UE5 frame-critical game threads and 15-char truncations" {
+    assert thread_classify_comm("RenderThread") == .GameCritical
+    assert thread_classify_comm("RenderThread 0") == .GameCritical
+    assert thread_classify_comm("RenderThread 1") == .GameCritical
+    assert thread_classify_comm("RenderThread 12") == .GameCritical
+    assert thread_classify_comm("RHIThread") == .GameCritical
+    assert thread_classify_comm("RHIThread 0") == .GameCritical
+    assert thread_classify_comm("RHIInterruptThr") == .GameCritical
+    assert thread_classify_comm("RHIInterrupt") == .GameCritical
+    assert thread_classify_comm("GameThread") == .GameCritical
+    assert thread_classify_comm("GameThread 0") == .GameCritical
+}
+
+test "thread classify comm leaves foreground compiles and non-game threads untouched" {
+    assert thread_classify_comm("QSGRenderThread") == .Untouched
+    assert thread_classify_comm("wine:hk:rt0") == .Untouched
+    assert thread_classify_comm("st:hk_fs_mono0") == .Untouched
+    assert thread_classify_comm("wine:hk:twin0") == .Untouched
+    assert thread_classify_comm("dxvk-shader") == .Untouched
+    assert thread_classify_comm("vkd3d_shader") == .Untouched
+    assert thread_classify_comm("shader_compile") == .Untouched
+    assert thread_classify_comm("steam:disk$0") == .Untouched
+    assert thread_classify_comm("Chrome_IOThread") == .Untouched
+    assert thread_classify_comm("ThreadPoolForeg") == .Untouched
+    assert thread_classify_comm("FEXInterpreter") == .Untouched
+    assert thread_classify_comm("wineserver") == .Untouched
+    assert thread_classify_comm("") == .Untouched
+}
+
+test "topo read cpu masks detects J616C layout skips offline cpus and falls back to freq" {
+    provide { std.sys.MemFs() } {
+        for c in 0u32..14u32 {
+            std.sys.Fs.make_dir_all("/sys/j616c/cpu$c")?
+            let cap = if c >= 1 && c <= 4 { "383\n" } else { "1024\n" }
+            std.sys.write_text("/sys/j616c/cpu$c/cpu_capacity", cap)?
+        }
+        std.sys.Fs.make_dir_all("/sys/j616c/cpufreq/policy0")?
+
+        let .Some(masks) = topo_read_cpu_masks("/sys/j616c") else {
+            assert false
+            return
+        }
+        let exp_e: Vec<u32> = [1, 2, 3, 4]
+        let exp_p: Vec<u32> = [0, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+        assert masks.e_cpus == exp_e
+        assert masks.p_cpus == exp_p
+        assert masks.all_cpus.len() == 14
+        assert thread_target_cpus(masks, .BgShaderReopt) == .Some(exp_e.clone())
+        assert thread_target_cpus(masks, .GameCritical) == .Some(exp_p.clone())
+        assert thread_target_cpus(masks, .Untouched) == .None
+
+        // Offline E-core (cpu2) is excluded from mask.
+        std.sys.write_text("/sys/j616c/cpu2/online", "0\n")?
+        let .Some(m_off) = topo_read_cpu_masks("/sys/j616c") else {
+            assert false
+            return
+        }
+        let exp_e_off: Vec<u32> = [1, 3, 4]
+        assert m_off.e_cpus == exp_e_off
+        assert m_off.p_cpus == exp_p
+
+        // Fallback to cpufreq/cpuinfo_max_freq scales e_capacity proportionally (2592/4512*1024 = 588).
+        std.sys.Fs.make_dir_all("/sys/freq/cpu0/cpufreq")?
+        std.sys.Fs.make_dir_all("/sys/freq/cpu1/cpufreq")?
+        std.sys.Fs.make_dir_all("/sys/freq/cpu2/cpufreq")?
+        std.sys.write_text("/sys/freq/cpu0/cpufreq/cpuinfo_max_freq", "2592000\n")?
+        std.sys.write_text("/sys/freq/cpu1/cpufreq/cpuinfo_max_freq", "4512000\n")?
+        std.sys.write_text("/sys/freq/cpu2/cpufreq/cpuinfo_max_freq", "4512000\n")?
+        let .Some(mf) = topo_read_cpu_masks("/sys/freq") else {
+            assert false
+            return
+        }
+        let exp_fe: Vec<u32> = [0]
+        let exp_fp: Vec<u32> = [1, 2]
+        assert mf.e_cpus == exp_fe
+        assert mf.p_cpus == exp_fp
+        assert mf.e_capacity == 588
+        assert topo_worker_uclamp_min(mf) == 652
+
+        // Symmetric CPU returns None.
+        std.sys.Fs.make_dir_all("/sys/sym/cpu0")?
+        std.sys.Fs.make_dir_all("/sys/sym/cpu1")?
+        std.sys.write_text("/sys/sym/cpu0/cpu_capacity", "1024\n")?
+        std.sys.write_text("/sys/sym/cpu1/cpu_capacity", "1024\n")?
+        assert topo_read_cpu_masks("/sys/sym") == .None
+    }
+}
+
+priv fn tt_j616c_masks() -> CpuMasks {
+    let e: Vec<u32> = [1, 2, 3, 4]
+    let p0: Vec<u32> = [0, 5, 6, 7, 8]
+    let p1: Vec<u32> = [9, 10, 11, 12, 13]
+    let p: Vec<u32> = [0, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+    let all: Vec<u32> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+    CpuMasks {
+        e_cpus: move e
+        p_cpus: move p
+        all_cpus: move all
+        p_clusters: [move p0, move p1]
+        e_capacity: 383
+    }
+}
+
+priv fn tt_single_p_masks() -> CpuMasks {
+    let e: Vec<u32> = [0, 1, 2, 3, 4, 5]
+    let p: Vec<u32> = [6, 7, 8, 9]
+    let p_cl = p.clone()
+    let all: Vec<u32> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    CpuMasks {
+        e_cpus: move e
+        p_cpus: move p
+        all_cpus: move all
+        p_clusters: [move p_cl]
+        e_capacity: 383
+    }
+}
+
+priv fn tt_set_task_stat_pol(
+    proc_root: str,
+    pid: i32,
+    tid: i32,
+    comm: str,
+    utime: u64,
+    stime: u64,
+    prio: i32,
+    nice: i32,
+    start: u64,
+    policy: u32,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "$proc_root/$pid/task/$tid"
+    std.sys.Fs.make_dir_all(dir)?
+    let pad18 = std.text.repeat("0 ", 18)
+    let line = "$tid ($comm) R 1 0 0 0 0 0 0 0 0 0 $utime $stime 0 0 $prio $nice 1 0 $start ${pad18}$policy 0 0\n"
+    std.sys.write_text("$dir/stat", line)?
+    std.sys.write_text("$dir/comm", "$comm\n")?
+}
+
+priv fn tt_set_task_stat(
+    proc_root: str,
+    pid: i32,
+    tid: i32,
+    comm: str,
+    utime: u64,
+    stime: u64,
+    prio: i32,
+    nice: i32,
+    start: u64,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    tt_set_task_stat_pol(proc_root, pid, tid, comm, utime, stime, prio, nice, start, 0)?
+}
+
+priv fn tt_add_task(proc_root: str, pid: i32, tid: i32, comm: str, children: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    tt_set_task_stat(proc_root, pid, tid, comm, 10, 0, 20, 0, 100 + tid.to_u64())?
+    if !children.is_empty() {
+        std.sys.write_text("$proc_root/$pid/task/$tid/children", children)?
+    }
+}
+
+test "thread aff plan dynamic separates visible game critical hidden reopt missing stat and non-games" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Null } {
+        let prefix = "/user.slice/user-1001.slice/user@1001.service/app.slice"
+        let cg_root = "/cg$prefix"
+        let proc_root = "/proc"
+        let game_unit = "app-steam-subnautica2.scope"
+        let bg_unit = "app-steam-client.scope"
+        let browser_unit = "app-helium.scope"
+
+        std.sys.Fs.make_dir_all("$cg_root/$game_unit")?
+        std.sys.Fs.make_dir_all("$cg_root/$bg_unit")?
+        std.sys.Fs.make_dir_all("$cg_root/$browser_unit")?
+
+        std.sys.write_text("$cg_root/$game_unit/cgroup.procs", "1000\n1050\n")?
+        std.sys.Fs.make_dir_all("$proc_root/1000")?
+        std.sys.write_text("$proc_root/1000/cgroup", "0::$prefix/$game_unit\n")?
+        tt_add_task(proc_root, 1000, 1000, "reaper", "1050")?
+
+        std.sys.Fs.make_dir_all("$proc_root/1050")?
+        std.sys.write_text("$proc_root/1050/cgroup", "0::$prefix/$game_unit\n")?
+        tt_add_task(proc_root, 1050, 1051, "wine:hk:reopt0", "")?
+        tt_add_task(proc_root, 1050, 1052, "wine:hk:reopt1", "")?
+        tt_add_task(proc_root, 1050, 1053, "wi:hk:recover0", "")?
+        tt_add_task(proc_root, 1050, 1054, "RenderThread 0", "")?
+        tt_add_task(proc_root, 1050, 1055, "RHIThread", "")?
+        tt_add_task(proc_root, 1050, 1056, "RHIInterruptThr", "")?
+        tt_add_task(proc_root, 1050, 1057, "GameThread", "")?
+        tt_add_task(proc_root, 1050, 1058, "dxvk-shader", "")?
+        tt_add_task(proc_root, 1050, 1059, "FEXInterpreter", "")?
+        // Thread with comm only (missing stat) MUST NOT bypass nice/priority verification!
+        std.sys.Fs.make_dir_all("$proc_root/1050/task/1060")?
+        std.sys.write_text("$proc_root/1050/task/1060/comm", "RenderThread 9\n")?
+
+        // Hidden game/Steam window PID 2000: reopt -> E-cores, hidden RenderThread NOT pinned to P-cores!
+        std.sys.write_text("$cg_root/$bg_unit/cgroup.procs", "2000\n2050\n")?
+        std.sys.Fs.make_dir_all("$proc_root/2000")?
+        std.sys.write_text("$proc_root/2000/cgroup", "0::$prefix/$bg_unit\n")?
+        tt_add_task(proc_root, 2000, 2001, "stea:hk:reopt0", "")?
+        // Hidden reopt with missing stat -> skipped safely!
+        std.sys.Fs.make_dir_all("$proc_root/2000/task/2002")?
+        std.sys.write_text("$proc_root/2000/task/2002/comm", "stea:hk:reopt1\n")?
+        std.sys.Fs.make_dir_all("$proc_root/2050")?
+        std.sys.write_text("$proc_root/2050/cgroup", "0::$prefix/$bg_unit\n")?
+        tt_add_task(proc_root, 2050, 2051, "st:hk:recover0", "")?
+        tt_add_task(proc_root, 2050, 2052, "RenderThread 0", "")?
+
+        // Visible desktop/browser window PID 3000: untouched!
+        std.sys.write_text("$cg_root/$browser_unit/cgroup.procs", "3000\n")?
+        std.sys.Fs.make_dir_all("$proc_root/3000")?
+        std.sys.write_text("$proc_root/3000/cgroup", "0::$prefix/$browser_unit\n")?
+        tt_add_task(proc_root, 3000, 3001, "QSGRenderThread", "")?
+        tt_add_task(proc_root, 3000, 3002, "Chrome_IOThread", "")?
+
+        // Non-window process PID 9000: never scanned!
+        std.sys.Fs.make_dir_all("$proc_root/9000")?
+        tt_add_task(proc_root, 9000, 9001, "wine:hk:reopt0", "")?
+        tt_add_task(proc_root, 9000, 9002, "RenderThread 0", "")?
+
+        let entries: Vec<WindowEntry> = [
+            WindowEntry { wid: "w1", pid: 1000, visible: true },
+            WindowEntry { wid: "w2", pid: 2000, visible: false },
+            WindowEntry { wid: "w3", pid: 3000, visible: true },
+        ]
+        let snap = make_snapshot(entries.view_of())
+        let tr = thread_aff_new(tt_j616c_masks())
+        let plan = thread_aff_plan_dynamic(mut tr, proc_new(proc_root), cg_new(cg_root, prefix), snap, 10_000_000_000, TOPO_BALANCED, true)
+
+        assert plan.roles.lookup(1051) == .Some(.BgShaderReopt)
+        assert plan.roles.lookup(1052) == .Some(.BgShaderReopt)
+        assert plan.roles.lookup(1053) == .Some(.BgShaderReopt)
+        assert plan.roles.lookup(1054) == .Some(.GameCritical)
+        assert plan.roles.lookup(1055) == .Some(.GameCritical)
+        assert plan.roles.lookup(1056) == .Some(.GameCritical)
+        assert plan.roles.lookup(1057) == .Some(.GameCritical)
+        assert !plan.roles.contains(1058)
+        assert !plan.roles.contains(1059)
+        assert !plan.roles.contains(1060)
+
+        assert plan.roles.lookup(2001) == .Some(.BgShaderReopt)
+        assert !plan.roles.contains(2002)
+        assert plan.roles.lookup(2051) == .Some(.BgShaderReopt)
+        assert !plan.roles.contains(2052)
+
+        assert !plan.roles.contains(3001)
+        assert !plan.roles.contains(3002)
+        assert !plan.roles.contains(9001)
+        assert !plan.roles.contains(9002)
+    }
+}
+
+test "AfSys live uclamp set verify reset and thread_aff_apply_plan release_all end-to-end" {
+    provide { AfSys, std.sys.SystemFs, std.sys.Stdio.Null } {
+        let self_pid = AfSys.getpid()
+        let buf: [u32; 1024] = [0u32; 1024]
+        assert AfSys.sched_getaffinity(self_pid, mut buf) > 0
+        assert AfSys.sched_getaffinity(-1, mut buf) < 0
+        assert AfSys.raise_tid_nice(-1, 10) < 0
+        assert AfSys.clk_tck() > 0
+        assert AfSys.boottime_ns() > 0
+
+        let umin0: u32 = 0
+        let umax0: u32 = 1024
+        let flags0: u64 = 0
+        assert AfSys.sched_get_uclamp(self_pid, mut umin0, mut umax0, mut flags0) == 0
+        assert AfSys.sched_get_uclamp(-1, mut umin0, mut umax0, mut flags0) < 0
+        assert AfSys.sched_set_uclamp_min(-1, 420) < 0
+        assert AfSys.sched_set_uclamp_min(self_pid, 1025) < 0
+
+        // Live uclamp.min round-trip (447 -> UINT32_MAX reset) when permitted by host kernel.
+        if AfSys.sched_set_uclamp_min(self_pid, 447) == 0 {
+            let umin1: u32 = 0
+            let umax1: u32 = 0
+            let flags1: u64 = 0
+            assert AfSys.sched_get_uclamp(self_pid, mut umin1, mut umax1, mut flags1) == 0
+            assert umin1 == 447
+            assert AfSys.sched_set_uclamp_min(self_pid, std.u32.MAX) == 0
+            let umin2: u32 = 999
+            assert AfSys.sched_get_uclamp(self_pid, mut umin2, mut umax1, mut flags1) == 0
+            assert umin2 == 0
+        }
+
+        // End-to-end exercise of thread_aff_apply_plan + thread_aff_release_all on live self_pid
+        // using FlatWorkerBoost (uclamp.min only, preserving host affinity).
+        let tr = thread_aff_new(tt_j616c_masks())
+        let proc = proc_system()
+        let self_start: u64 = match proc_task_stat(proc, self_pid, self_pid) {
+            .Some(st) => st.starttime
+            .None => 0
+        }
+        let roles: Map<i32, ThreadRole> = Map.new()
+        let pids: Map<i32, i32> = Map.new()
+        let groups: Map<i32, str> = Map.new()
+        let comms: Map<i32, str> = Map.new()
+        let uclamps: Map<i32, u32> = Map.new()
+        let starts: Map<i32, u64> = Map.new()
+        roles.insert(self_pid, .FlatWorkerBoost)
+        pids.insert(self_pid, self_pid)
+        groups.insert(self_pid, "u:test-self")
+        comms.insert(self_pid, "self")
+        uclamps.insert(self_pid, 447)
+        starts.insert(self_pid, self_start)
+        let plan = ThreadSweepPlan {
+            roles: move roles
+            pids: move pids
+            groups: move groups
+            comms: move comms
+            uclamp_mins: move uclamps
+            starttimes: move starts
+            isolated_groups: Set.new()
+            group_max_starttimes: Map.new()
+            scrub_candidates: []
+        }
+        thread_aff_apply_plan(mut tr, proc, plan)
+        // Release cleanly restores uclamp.min to original baseline and empties tr.pinned.
+        thread_aff_release_all(mut tr, proc, true)
+        assert tr.pinned.is_empty()
+        let umin_end: u32 = 999
+        let umax_end: u32 = 0
+        let flags_end: u64 = 0
+        assert AfSys.sched_get_uclamp(self_pid, mut umin_end, mut umax_end, mut flags_end) == 0
+        assert umin_end == umin0
+    }
+}
+
+test "dual cluster isolates only hottest of 24 Main threads protects nice -8 and active RBX workers" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Null } {
+        let prefix = "/user.slice/user-1001.slice/user@1001.service/app.slice"
+        let cg_root = "/cg$prefix"
+        let proc_root = "/proc"
+        let unit = "app-cordial.scope"
+
+        std.sys.Fs.make_dir_all("$cg_root/$unit")?
+        std.sys.write_text("$cg_root/$unit/cgroup.procs", "20788\n")?
+        std.sys.Fs.make_dir_all("$proc_root/20788")?
+        std.sys.write_text("$proc_root/20788/cgroup", "0::$prefix/$unit\n")?
+
+        let tr = thread_aff_new(tt_j616c_masks())
+        thread_aff_set_clk_tck(mut tr, 100)
+        let proc = proc_new(proc_root)
+        let cg = cg_new(cg_root, prefix)
+
+        let entries: Vec<WindowEntry> = [WindowEntry { wid: "w1", pid: 20788, visible: true }]
+        let snap = make_snapshot(entries.view_of())
+
+        for step in 0u64..4u64 {
+            let mul: u64 = if step == 0 { 0 } else if step == 1 || step == 2 { 1 } else { 2 }
+            // Main = 60% (120 ticks / 2s); hottest active RBX Worker D = 50% (100 ticks / 2s):
+            // 0.60 >= 1.15 * 0.50 (0.575) -> qualifies via sole_main!
+            tt_set_task_stat(proc_root, 20788, 20788, "Main", 1000 + mul * 120, 0, 20, 0, 100)?
+            // 23 sibling "Main" threads: 20789 at 1%, rest idle 0%.
+            tt_set_task_stat(proc_root, 20788, 20789, "Main", 50 + mul * 2, 0, 20, 0, 101)?
+            for tid in 20790i32..20812i32 {
+                tt_set_task_stat(proc_root, 20788, tid, "Main", 10, 0, 20, 0, 102 + tid.to_u64())?
+            }
+            // 4 audio/RTC leading-space RBX workers with nice = -8 -> MUST NEVER BE TOUCHED!
+            for k in 0i32..4i32 {
+                let name = if k % 2 == 0 { " RBX Worker B" } else { " RBX Worker C" }
+                tt_set_task_stat(proc_root, 20788, 20821 + k, name, 200 + mul * 16, 0, 12, -8, 200 + k.to_u64())?
+            }
+            // 1 RT SCHED_FIFO thread (priority < 0, nice == 0) -> MUST NEVER BE TOUCHED!
+            tt_set_task_stat(proc_root, 20788, 20825, " RBX Worker A", 200 + mul * 30, 0, -50, 0, 205)?
+            // 1 SCHED_IDLE thread (policy=5) at 80% -> MUST NEVER BE TOUCHED!
+            tt_set_task_stat_pol(proc_root, 20788, 20826, "IdleWorker", 200 + mul * 160, 0, 20, 0, 206, 5)?
+
+            // 8 active nice == 0 leading-space RBX workers (20% each = 1.60c)
+            // + 1 genuinely IDLE 0% RBX Worker M (MUST NOT be boosted when idle!)
+            // + 1 generic sibling at 10% (>= 2%).
+            // Total non-Main (incl. nice=-8, RT, SCHED_IDLE): 1.60 + 0.32 + 0.15 + 0.80 + 0.10 + 0.01 = 2.98c <= 3.50c.
+            for k in 0i32..8i32 {
+                tt_set_task_stat(proc_root, 20788, 20830 + k, " RBX Worker D", 300 + mul * 40, 0, 20, 0, 300 + k.to_u64())?
+            }
+            tt_set_task_stat(proc_root, 20788, 20838, " RBX Worker M", 10, 0, 20, 0, 308)?
+            tt_set_task_stat(proc_root, 20788, 20839, "PhysicsStep", 100 + mul * 20, 0, 20, 0, 309)?
+            // Mesa background shader reopt at 100% -> Tier 3 E-cores, excluded from sum_other!
+            tt_set_task_stat(proc_root, 20788, 20840, "wine:hk:reopt0", 500 + mul * 200, 0, 30, 10, 310)?
+
+            let ts_ns: u64 = if step == 0 {
+                10_000_000_000
+            } else if step == 1 {
+                12_000_000_000
+            } else if step == 2 {
+                12_200_000_000
+            } else {
+                14_000_000_000
+            }
+            let plan = thread_aff_plan_dynamic(mut tr, proc, cg, snap, ts_ns, TOPO_BALANCED, true)
+
+            if step == 0 {
+                assert plan.isolated_groups.is_empty()
+                assert plan.roles.lookup(20840) == .Some(.BgShaderReopt)
+                assert !plan.roles.contains(20788)
+            } else if step == 1 || step == 2 {
+                assert plan.isolated_groups.is_empty()
+                assert plan.roles.lookup(20788) == .Some(.FlatWorkerBoost)
+                assert plan.roles.lookup(20830) == .Some(.FlatWorkerBoost)
+                assert plan.uclamp_mins.lookup(20830) == .Some(447)
+                // Idle 0% RBX Worker M, audio/RTC nice=-8, RT, SCHED_IDLE, and 23 idle Main threads stay untouched!
+                assert !plan.roles.contains(20838)
+                assert !plan.roles.contains(20789)
+                assert !plan.roles.contains(20821)
+                assert !plan.roles.contains(20825)
+                assert !plan.roles.contains(20826)
+            } else {
+                assert plan.isolated_groups.len() == 1
+                assert plan.roles.lookup(20788) == .Some(.DominantMain)
+                assert plan.uclamp_mins.lookup(20788) == .Some(1024)
+                for tid in 20789i32..20812i32 {
+                    assert !plan.roles.contains(tid)
+                }
+                for tid in 20821i32..20827i32 {
+                    assert !plan.roles.contains(tid)
+                    assert !plan.uclamp_mins.contains(tid)
+                }
+                for tid in 20830i32..20838i32 {
+                    assert plan.roles.lookup(tid) == .Some(.GameWorkers)
+                    assert plan.uclamp_mins.lookup(tid) == .Some(447)
+                }
+                // Idle 0% RBX Worker M stays untouched (does not needlessly wake P-cores)!
+                assert !plan.roles.contains(20838)
+                assert plan.roles.lookup(20839) == .Some(.GameWorkers)
+                assert plan.roles.lookup(20840) == .Some(.BgShaderReopt)
+                assert !plan.uclamp_mins.contains(20840)
+            }
+        }
+
+        // Battery uses conservative worker floor (447) instead of pegging turbo at 1024.
+        let p_bat = thread_aff_plan_dynamic(mut tr, proc, cg, snap, 14_100_000_000, TOPO_BALANCED, false)
+        assert p_bat.roles.lookup(20788) == .Some(.DominantMain)
+        assert p_bat.uclamp_mins.lookup(20788) == .Some(447)
+        assert p_bat.uclamp_mins.lookup(20830) == .Some(447)
+
+        // Switching to power-saver IMMEDIATELY releases Dual-Cluster Isolation, GameCritical & FlatWorkerBoost!
+        let p_ps = thread_aff_plan_dynamic(mut tr, proc, cg, snap, 14_200_000_000, TOPO_POWER_SAVER, false)
+        assert p_ps.isolated_groups.is_empty()
+        assert tr.isol_states.is_empty()
+        assert !p_ps.roles.contains(20788)
+        assert !p_ps.roles.contains(20830)
+        assert p_ps.uclamp_mins.is_empty()
+        // BgShaderReopt stays on E-cores in power-saver (saves power).
+        assert p_ps.roles.lookup(20840) == .Some(.BgShaderReopt)
+    }
+}
+
+test "contrasting multi-threaded workload 4.5c 2-sweep release and 6.5c 1-sweep fast release" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Null } {
+        let prefix = "/user.slice/user-1001.slice/user@1001.service/app.slice"
+        let cg_root = "/cg$prefix"
+        let proc_root = "/proc"
+        let unit = "app-game.scope"
+
+        std.sys.Fs.make_dir_all("$cg_root/$unit")?
+        std.sys.write_text("$cg_root/$unit/cgroup.procs", "5000\n")?
+        std.sys.Fs.make_dir_all("$proc_root/5000")?
+        std.sys.write_text("$proc_root/5000/cgroup", "0::$prefix/$unit\n")?
+
+        let tr = thread_aff_new(tt_j616c_masks())
+        let proc = proc_new(proc_root)
+        let cg = cg_new(cg_root, prefix)
+        let entries: Vec<WindowEntry> = [WindowEntry { wid: "g1", pid: 5000, visible: true }]
+        let snap = make_snapshot(entries.view_of())
+
+        let main_t: u64 = 100
+        let w_ticks: Vec<u64> = Vec.filled(8, 100u64)
+
+        // Enter isolation (Main=70%, 8 workers=20% = 1.6c <= 3.5c).
+        for s in 0u64..3u64 {
+            if s > 0 {
+                main_t += 140
+                for k in 0u64..8u64 { w_ticks[k] += 40 }
+            }
+            tt_set_task_stat(proc_root, 5000, 5000, "Main", main_t, 0, 20, 0, 10)?
+            for k in 0u64..8u64 {
+                tt_set_task_stat(proc_root, 5000, 5001 + k.to_i32(), " RBX Worker A", w_ticks[k], 0, 20, 0, 20 + k)?
+            }
+            let plan = thread_aff_plan_dynamic(mut tr, proc, cg, snap, 10_000_000_000 + s * 2_000_000_000, TOPO_BALANCED, true)
+            if s == 2 {
+                assert plan.isolated_groups.len() == 1
+            }
+        }
+
+        // Hysteresis band (3.80c between 3.50c enter and 4.00c release) stays split.
+        main_t += 140
+        for k in 0u64..8u64 { w_ticks[k] += 95 }
+        tt_set_task_stat(proc_root, 5000, 5000, "Main", main_t, 0, 20, 0, 10)?
+        for k in 0u64..8u64 {
+            tt_set_task_stat(proc_root, 5000, 5001 + k.to_i32(), " RBX Worker A", w_ticks[k], 0, 20, 0, 20 + k)?
+        }
+        assert thread_aff_plan_dynamic(mut tr, proc, cg, snap, 16_000_000_000, TOPO_BALANCED, true).isolated_groups.len() == 1
+
+        // Moderate overload (4.48c in 4.00..=6.00c): holds 1 sweep, releases on sweep 2!
+        for ov in 1u64..=2u64 {
+            main_t += 140
+            for k in 0u64..8u64 { w_ticks[k] += 112 } // 8 * 0.56 = 4.48c
+            tt_set_task_stat(proc_root, 5000, 5000, "Main", main_t, 0, 20, 0, 10)?
+            for k in 0u64..8u64 {
+                tt_set_task_stat(proc_root, 5000, 5001 + k.to_i32(), " RBX Worker A", w_ticks[k], 0, 20, 0, 20 + k)?
+            }
+            let p = thread_aff_plan_dynamic(mut tr, proc, cg, snap, 16_000_000_000 + ov * 2_000_000_000, TOPO_BALANCED, true)
+            if ov == 1 {
+                assert p.isolated_groups.len() == 1
+            } else {
+                assert p.isolated_groups.is_empty()
+                assert p.roles.lookup(5001) == .Some(.FlatWorkerBoost)
+                assert p.uclamp_mins.lookup(5001) == .Some(447)
+            }
+        }
+
+        // Re-enter isolation, then hit extreme 6.5c burst (> 1.20 * 5 = 6.0c) -> IMMEDIATE 1-sweep release!
+        for s in 1u64..=2u64 {
+            main_t += 140
+            for k in 0u64..8u64 { w_ticks[k] += 40 }
+            tt_set_task_stat(proc_root, 5000, 5000, "Main", main_t, 0, 20, 0, 10)?
+            for k in 0u64..8u64 {
+                tt_set_task_stat(proc_root, 5000, 5001 + k.to_i32(), " RBX Worker A", w_ticks[k], 0, 20, 0, 20 + k)?
+            }
+            let p = thread_aff_plan_dynamic(mut tr, proc, cg, snap, 20_000_000_000 + s * 2_000_000_000, TOPO_BALANCED, true)
+            if s == 2 {
+                assert p.isolated_groups.len() == 1
+            }
+        }
+        main_t += 140
+        for k in 0u64..8u64 { w_ticks[k] += 163 } // 8 * 0.815 = 6.52c > 6.0c
+        tt_set_task_stat(proc_root, 5000, 5000, "Main", main_t, 0, 20, 0, 10)?
+        for k in 0u64..8u64 {
+            tt_set_task_stat(proc_root, 5000, 5001 + k.to_i32(), " RBX Worker A", w_ticks[k], 0, 20, 0, 20 + k)?
+        }
+        let p_fast = thread_aff_plan_dynamic(mut tr, proc, cg, snap, 26_000_000_000, TOPO_BALANCED, true)
+        assert p_fast.isolated_groups.is_empty()
+        assert p_fast.roles.lookup(5000) == .Some(.FlatWorkerBoost)
+        assert p_fast.roles.lookup(5001) == .Some(.FlatWorkerBoost)
+        assert thread_target_cpus(tr.masks, .FlatWorkerBoost) == .None
+    }
+}
+
+test "adversarial sole_main ties UE5 GameThread-RenderThread pair nice -8 overload and browser/compile rejection" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Null } {
+        let prefix = "/user.slice/user-1001.slice/user@1001.service/app.slice"
+        let cg_root = "/cg$prefix"
+        let proc_root = "/proc"
+        let proc = proc_new(proc_root)
+        let cg = cg_new(cg_root, prefix)
+
+        // Case 1: Main=46% + 5 workers=45% each (near-tie) -> MUST NOT isolate!
+        std.sys.Fs.make_dir_all("$cg_root/app-tie.scope")?
+        std.sys.write_text("$cg_root/app-tie.scope/cgroup.procs", "1100\n")?
+        std.sys.Fs.make_dir_all("$proc_root/1100")?
+        std.sys.write_text("$proc_root/1100/cgroup", "0::$prefix/app-tie.scope\n")?
+        let tr1 = thread_aff_new(tt_j616c_masks())
+        let e1: Vec<WindowEntry> = [WindowEntry { wid: "t1", pid: 1100, visible: true }]
+        let s1 = make_snapshot(e1.view_of())
+        for step in 0u64..4u64 {
+            tt_set_task_stat(proc_root, 1100, 1100, "Main", 100 + step * 92, 0, 20, 0, 10)?
+            for k in 1i32..=5i32 {
+                tt_set_task_stat(proc_root, 1100, 1100 + k, " RBX Worker A", 100 + step * 90, 0, 20, 0, 10 + k.to_u64())?
+            }
+            let p = thread_aff_plan_dynamic(mut tr1, proc, cg, s1, 10_000_000_000 + step * 2_000_000_000, TOPO_BALANCED, true)
+            assert p.isolated_groups.is_empty()
+        }
+
+        // Case 2: UE5 GameThread=60% + RenderThread=59% + workers -> MUST NOT demote RenderThread to P1!
+        std.sys.Fs.make_dir_all("$cg_root/app-ue5.scope")?
+        std.sys.write_text("$cg_root/app-ue5.scope/cgroup.procs", "1200\n")?
+        std.sys.Fs.make_dir_all("$proc_root/1200")?
+        std.sys.write_text("$proc_root/1200/cgroup", "0::$prefix/app-ue5.scope\n")?
+        let tr2 = thread_aff_new(tt_j616c_masks())
+        let e2: Vec<WindowEntry> = [WindowEntry { wid: "u1", pid: 1200, visible: true }]
+        let s2 = make_snapshot(e2.view_of())
+        for step in 0u64..4u64 {
+            tt_set_task_stat(proc_root, 1200, 1200, "GameThread", 100 + step * 120, 0, 20, 0, 10)?
+            tt_set_task_stat(proc_root, 1200, 1201, "RenderThread 0", 100 + step * 118, 0, 20, 0, 11)?
+            tt_set_task_stat(proc_root, 1200, 1202, "Worker 0", 100 + step * 60, 0, 20, 0, 12)?
+            let p = thread_aff_plan_dynamic(mut tr2, proc, cg, s2, 10_000_000_000 + step * 2_000_000_000, TOPO_BALANCED, true)
+            assert p.isolated_groups.is_empty()
+            assert p.roles.lookup(1200) == .Some(.GameCritical)
+            assert p.roles.lookup(1201) == .Some(.GameCritical)
+        }
+
+        // Case 3: Single hot browser/4K video tab (50% + 0.10c helpers) + multi-core compile (8 x 80%):
+        // NEITHER gets isolated OR boosted (even on AC)!
+        std.sys.Fs.make_dir_all("$cg_root/app-browser.scope")?
+        std.sys.write_text("$cg_root/app-browser.scope/cgroup.procs", "1300\n")?
+        std.sys.Fs.make_dir_all("$proc_root/1300")?
+        std.sys.write_text("$proc_root/1300/cgroup", "0::$prefix/app-browser.scope\n")?
+        let tr3 = thread_aff_new(tt_j616c_masks())
+        let e3: Vec<WindowEntry> = [WindowEntry { wid: "b1", pid: 1300, visible: true }]
+        let s3 = make_snapshot(e3.view_of())
+        for step in 0u64..4u64 {
+            tt_set_task_stat(proc_root, 1300, 1300, "WebTab", 100 + step * 100, 0, 20, 0, 10)?
+            tt_set_task_stat(proc_root, 1300, 1301, "Chrome_IOThread", 100 + step * 10, 0, 20, 0, 11)?
+            tt_set_task_stat(proc_root, 1300, 1302, "Compositor", 100 + step * 10, 0, 20, 0, 12)?
+            let p = thread_aff_plan_dynamic(mut tr3, proc, cg, s3, 10_000_000_000 + step * 2_000_000_000, TOPO_BALANCED, true)
+            assert p.isolated_groups.is_empty()
+            assert p.roles.is_empty()
+            assert p.uclamp_mins.is_empty()
+        }
+
+        std.sys.Fs.make_dir_all("$cg_root/app-term.scope")?
+        std.sys.write_text("$cg_root/app-term.scope/cgroup.procs", "1400\n")?
+        std.sys.Fs.make_dir_all("$proc_root/1400")?
+        std.sys.write_text("$proc_root/1400/cgroup", "0::$prefix/app-term.scope\n")?
+        let tr4 = thread_aff_new(tt_j616c_masks())
+        let e4: Vec<WindowEntry> = [WindowEntry { wid: "c1", pid: 1400, visible: true }]
+        let s4 = make_snapshot(e4.view_of())
+        for step in 0u64..4u64 {
+            for k in 0i32..8i32 {
+                tt_set_task_stat(proc_root, 1400, 1400 + k, "clang", 100 + step * 160, 0, 20, 0, 10 + k.to_u64())?
+            }
+            let p = thread_aff_plan_dynamic(mut tr4, proc, cg, s4, 10_000_000_000 + step * 2_000_000_000, TOPO_BALANCED, true)
+            assert p.isolated_groups.is_empty()
+            assert p.roles.is_empty()
+            assert p.uclamp_mins.is_empty()
+        }
+
+        // Case 4: Heavy nice=-8 audio/RTC threads count toward sum_other overload (3.2c + 1.6c = 4.8c > 4.0c)
+        // so isolation is NEVER entered / released while nice=-8 threads stay completely untouched!
+        std.sys.Fs.make_dir_all("$cg_root/app-audio-heavy.scope")?
+        std.sys.write_text("$cg_root/app-audio-heavy.scope/cgroup.procs", "1500\n")?
+        std.sys.Fs.make_dir_all("$proc_root/1500")?
+        std.sys.write_text("$proc_root/1500/cgroup", "0::$prefix/app-audio-heavy.scope\n")?
+        let tr5 = thread_aff_new(tt_j616c_masks())
+        let e5: Vec<WindowEntry> = [WindowEntry { wid: "a1", pid: 1500, visible: true }]
+        let s5 = make_snapshot(e5.view_of())
+        for step in 0u64..4u64 {
+            tt_set_task_stat(proc_root, 1500, 1500, "Main", 100 + step * 140, 0, 20, 0, 10)?
+            for k in 1i32..=4i32 {
+                tt_set_task_stat(proc_root, 1500, 1500 + k, " RBX Worker A", 100 + step * 160, 0, 20, 0, 10 + k.to_u64())?
+            }
+            // 2 nice=-8 audio/RTC threads at 80% each (1.60c) -> total other = 4.80c > 3.50c!
+            tt_set_task_stat(proc_root, 1500, 1510, " RBX Worker B", 100 + step * 160, 0, 12, -8, 20)?
+            tt_set_task_stat(proc_root, 1500, 1511, " RBX Worker C", 100 + step * 160, 0, 12, -8, 21)?
+            let p = thread_aff_plan_dynamic(mut tr5, proc, cg, s5, 10_000_000_000 + step * 2_000_000_000, TOPO_BALANCED, true)
+            assert p.isolated_groups.is_empty()
+            assert !p.roles.contains(1510)
+            assert !p.roles.contains(1511)
+        }
+    }
+}
+
+test "multiple visible windows global overload release and sticky winner hysteresis" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Null } {
+        let prefix = "/user.slice/user-1001.slice/user@1001.service/app.slice"
+        let cg_root = "/cg$prefix"
+        let proc_root = "/proc"
+        let proc = proc_new(proc_root)
+        let cg = cg_new(cg_root, prefix)
+
+        std.sys.Fs.make_dir_all("$cg_root/app-g1.scope")?
+        std.sys.Fs.make_dir_all("$cg_root/app-g2.scope")?
+        std.sys.write_text("$cg_root/app-g1.scope/cgroup.procs", "2100\n")?
+        std.sys.write_text("$cg_root/app-g2.scope/cgroup.procs", "2200\n")?
+        std.sys.Fs.make_dir_all("$proc_root/2100")?
+        std.sys.Fs.make_dir_all("$proc_root/2200")?
+        std.sys.write_text("$proc_root/2100/cgroup", "0::$prefix/app-g1.scope\n")?
+        std.sys.write_text("$proc_root/2200/cgroup", "0::$prefix/app-g2.scope\n")?
+
+        let tr = thread_aff_new(tt_j616c_masks())
+        let entries: Vec<WindowEntry> = [
+            WindowEntry { wid: "g1", pid: 2100, visible: true },
+            WindowEntry { wid: "g2", pid: 2200, visible: true },
+        ]
+        let snap = make_snapshot(entries.view_of())
+
+        // Both games visible and moderate (total ~2.0c <= 3.5c): G1=70% + 20% worker, G2=60% + 20% worker.
+        // G1 wins P0; G2 must NOT get FlatWorkerBoost (cannot invade P0).
+        let g1m: u64 = 100
+        let g1w: u64 = 100
+        let g2m: u64 = 100
+        let g2w: u64 = 100
+        for step in 0u64..3u64 {
+            if step > 0 { g1m += 140; g1w += 40; g2m += 120; g2w += 40 }
+            tt_set_task_stat(proc_root, 2100, 2100, "Main", g1m, 0, 20, 0, 10)?
+            tt_set_task_stat(proc_root, 2100, 2101, " RBX Worker A", g1w, 0, 20, 0, 11)?
+            tt_set_task_stat(proc_root, 2200, 2200, "Main", g2m, 0, 20, 0, 20)?
+            tt_set_task_stat(proc_root, 2200, 2201, " RBX Worker A", g2w, 0, 20, 0, 21)?
+            let p = thread_aff_plan_dynamic(mut tr, proc, cg, snap, 10_000_000_000 + step * 2_000_000_000, TOPO_BALANCED, true)
+            if step == 2 {
+                assert p.isolated_groups.contains("u:app-g1.scope")
+                assert p.roles.lookup(2100) == .Some(.DominantMain)
+                assert !p.roles.contains(2200)
+                assert !p.roles.contains(2201)
+            }
+        }
+
+        // Small 2% crossover (G1=68%, G2=70%): sticky winner hysteresis (1.25x) keeps G1 on P0 with zero thrash!
+        g1m += 136; g1w += 40; g2m += 140; g2w += 40
+        tt_set_task_stat(proc_root, 2100, 2100, "Main", g1m, 0, 20, 0, 10)?
+        tt_set_task_stat(proc_root, 2100, 2101, " RBX Worker A", g1w, 0, 20, 0, 11)?
+        tt_set_task_stat(proc_root, 2200, 2200, "Main", g2m, 0, 20, 0, 20)?
+        tt_set_task_stat(proc_root, 2200, 2201, " RBX Worker A", g2w, 0, 20, 0, 21)?
+        let p_sticky = thread_aff_plan_dynamic(mut tr, proc, cg, snap, 16_000_000_000, TOPO_BALANCED, true)
+        assert p_sticky.isolated_groups.contains("u:app-g1.scope")
+        assert p_sticky.roles.lookup(2100) == .Some(.DominantMain)
+
+        // G2 adds 6 heavy cores -> global other > 6.0c -> IMMEDIATELY releases G1 isolation!
+        g1m += 136; g1w += 40; g2m += 140; g2w += 180
+        tt_set_task_stat(proc_root, 2100, 2100, "Main", g1m, 0, 20, 0, 10)?
+        tt_set_task_stat(proc_root, 2100, 2101, " RBX Worker A", g1w, 0, 20, 0, 11)?
+        tt_set_task_stat(proc_root, 2200, 2200, "Main", g2m, 0, 20, 0, 20)?
+        tt_set_task_stat(proc_root, 2200, 2201, " RBX Worker A", g2w, 0, 20, 0, 21)?
+        for k in 2i32..7i32 {
+            tt_set_task_stat(proc_root, 2200, 2200 + k, " RBX Worker D", 100, 0, 20, 0, 30 + k.to_u64())?
+        }
+        let _ = thread_aff_plan_dynamic(mut tr, proc, cg, snap, 18_000_000_000, TOPO_BALANCED, true)
+        g1m += 136; g1w += 40; g2m += 140; g2w += 180
+        tt_set_task_stat(proc_root, 2100, 2100, "Main", g1m, 0, 20, 0, 10)?
+        tt_set_task_stat(proc_root, 2100, 2101, " RBX Worker A", g1w, 0, 20, 0, 11)?
+        tt_set_task_stat(proc_root, 2200, 2200, "Main", g2m, 0, 20, 0, 20)?
+        tt_set_task_stat(proc_root, 2200, 2201, " RBX Worker A", g2w, 0, 20, 0, 21)?
+        for k in 2i32..7i32 {
+            tt_set_task_stat(proc_root, 2200, 2200 + k, " RBX Worker D", 100 + 180, 0, 20, 0, 30 + k.to_u64())?
+        }
+        let p_glob = thread_aff_plan_dynamic(mut tr, proc, cg, snap, 20_000_000_000, TOPO_BALANCED, true)
+        assert p_glob.isolated_groups.is_empty()
+    }
+}
+
+test "dom handoff starttime guard reset-stale clock-rewind clk_tck-250 and unitless key stability" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Null } {
+        let prefix = "/user.slice/user-1001.slice/user@1001.service/app.slice"
+        let cg_root = "/cg$prefix"
+        let proc_root = "/proc"
+        let proc = proc_new(proc_root)
+        let cg = cg_new(cg_root, prefix)
+
+        // Unitless process (no cgroup file): keyed stably by oldest root starttime + pid ("r:50:4000").
+        let pad18 = std.text.repeat("0 ", 18)
+        std.sys.Fs.make_dir_all("$proc_root/4000")?
+        std.sys.write_text("$proc_root/4000/stat", "4000 (game) R 1 0 0 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 50 ${pad18}0 0 0\n")?
+
+        let tr = thread_aff_new(tt_j616c_masks())
+        // Verify non-100 CLK_TCK (250 Hz -> 2s = 500 ticks per 100% core).
+        thread_aff_set_clk_tck(mut tr, 250)
+        let entries: Vec<WindowEntry> = [WindowEntry { wid: "u1", pid: 4000, visible: true }]
+        let snap = make_snapshot(entries.view_of())
+
+        let t1: u64 = 100
+        let t2: u64 = 100
+        let tw: u64 = 100
+        for step in 0u64..3u64 {
+            if step > 0 { t1 += 300; t2 += 50; tw += 100 } // 60%, 10%, 20% at 250 Hz
+            tt_set_task_stat(proc_root, 4000, 4000, "Main", t1, 0, 20, 0, 50)?
+            tt_set_task_stat(proc_root, 4000, 4001, "Main", t2, 0, 20, 0, 51)?
+            tt_set_task_stat(proc_root, 4000, 4002, " RBX Worker A", tw, 0, 20, 0, 52)?
+            let p = thread_aff_plan_dynamic(mut tr, proc, cg, snap, 10_000_000_000 + step * 2_000_000_000, TOPO_BALANCED, true)
+            if step == 2 {
+                assert p.isolated_groups.contains("r:50:4000")
+                assert p.roles.lookup(4000) == .Some(.DominantMain)
+            }
+        }
+
+        // Clock rewind (now_ns <= last_sample_ns) safely reuses cached state without underflow.
+        let p_rew = thread_aff_plan_dynamic(mut tr, proc, cg, snap, 13_000_000_000, TOPO_BALANCED, true)
+        assert p_rew.isolated_groups.contains("r:50:4000")
+        assert p_rew.roles.lookup(4000) == .Some(.DominantMain)
+
+        // Hot-thread handoff: 4001 jumps to 70% while 4000 drops to 30% (2.33x >= 1.35x) for 2 sweeps.
+        // Sweep 1 of handoff (t=16s): streak=1 with starttime=51.
+        t1 += 150; t2 += 350; tw += 100
+        tt_set_task_stat(proc_root, 4000, 4000, "Main", t1, 0, 20, 0, 50)?
+        tt_set_task_stat(proc_root, 4000, 4001, "Main", t2, 0, 20, 0, 51)?
+        tt_set_task_stat(proc_root, 4000, 4002, " RBX Worker A", tw, 0, 20, 0, 52)?
+        let p_h1 = thread_aff_plan_dynamic(mut tr, proc, cg, snap, 16_000_000_000, TOPO_BALANCED, true)
+        assert p_h1.roles.lookup(4000) == .Some(.DominantMain)
+
+        // Sweep 2 of handoff (t=18s): streak=2 -> clean handoff to 4001!
+        t1 += 150; t2 += 350; tw += 100
+        tt_set_task_stat(proc_root, 4000, 4000, "Main", t1, 0, 20, 0, 50)?
+        tt_set_task_stat(proc_root, 4000, 4001, "Main", t2, 0, 20, 0, 51)?
+        tt_set_task_stat(proc_root, 4000, 4002, " RBX Worker A", tw, 0, 20, 0, 52)?
+        let p_h2 = thread_aff_plan_dynamic(mut tr, proc, cg, snap, 18_000_000_000, TOPO_BALANCED, true)
+        assert p_h2.roles.lookup(4001) == .Some(.DominantMain)
+        assert p_h2.roles.lookup(4000) == .Some(.GameWorkers)
+
+        // Suspend/resume ResetStale (dt = 20s > 10s): cleanly releases isolation & sets needs_topo_refresh!
+        let p_stale = thread_aff_plan_dynamic(mut tr, proc, cg, snap, 38_000_000_000, TOPO_BALANCED, true)
+        assert p_stale.isolated_groups.is_empty()
+        assert tr.isol_states.is_empty()
+        assert tr.needs_topo_refresh
+    }
+}
+
+test "single p-cluster chip falls back gracefully without dual-cluster split" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Null } {
+        let prefix = "/user.slice/user-1001.slice/user@1001.service/app.slice"
+        let cg_root = "/cg$prefix"
+        let proc_root = "/proc"
+        let unit = "app-cordial.scope"
+
+        std.sys.Fs.make_dir_all("$cg_root/$unit")?
+        std.sys.write_text("$cg_root/$unit/cgroup.procs", "6000\n")?
+        std.sys.Fs.make_dir_all("$proc_root/6000")?
+        std.sys.write_text("$proc_root/6000/cgroup", "0::$prefix/$unit\n")?
+
+        let tr = thread_aff_new(tt_single_p_masks())
+        let proc = proc_new(proc_root)
+        let cg = cg_new(cg_root, prefix)
+        let entries: Vec<WindowEntry> = [WindowEntry { wid: "s1", pid: 6000, visible: true }]
+        let snap = make_snapshot(entries.view_of())
+
+        for s in 0u64..4u64 {
+            tt_set_task_stat(proc_root, 6000, 6000, "Main", 100 + s * 130, 0, 20, 0, 10)?
+            tt_set_task_stat(proc_root, 6000, 6001, " RBX Worker A", 100 + s * 40, 0, 20, 0, 11)?
+            tt_set_task_stat(proc_root, 6000, 6002, " RBX Worker B", 100 + s * 10, 0, 12, -8, 12)?
+            let plan = thread_aff_plan_dynamic(mut tr, proc, cg, snap, 10_000_000_000 + s * 2_000_000_000, TOPO_BALANCED, true)
+            assert plan.isolated_groups.is_empty()
+            assert plan.roles.lookup(6000) != .Some(.DominantMain)
+            assert plan.roles.lookup(6001) != .Some(.GameWorkers)
+            assert !plan.roles.contains(6002)
+            if s >= 1 {
+                assert plan.roles.lookup(6001) == .Some(.FlatWorkerBoost)
+                assert plan.uclamp_mins.lookup(6001) == .Some(447)
+            }
+        }
+    }
+}
+
+test "idle cooldown unfocus restore symmetric Main rejection and desktop zero battery regression" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Null } {
+        let prefix = "/user.slice/user-1001.slice/user@1001.service/app.slice"
+        let cg_root = "/cg$prefix"
+        let proc_root = "/proc"
+        let game_u = "app-game.scope"
+        let desk_u = "app-helium.scope"
+        let sym_u = "app-sym.scope"
+
+        std.sys.Fs.make_dir_all("$cg_root/$game_u")?
+        std.sys.Fs.make_dir_all("$cg_root/$desk_u")?
+        std.sys.Fs.make_dir_all("$cg_root/$sym_u")?
+        std.sys.write_text("$cg_root/$game_u/cgroup.procs", "7000\n")?
+        std.sys.write_text("$cg_root/$desk_u/cgroup.procs", "8000\n")?
+        std.sys.write_text("$cg_root/$sym_u/cgroup.procs", "9000\n")?
+        std.sys.Fs.make_dir_all("$proc_root/7000")?
+        std.sys.Fs.make_dir_all("$proc_root/8000")?
+        std.sys.Fs.make_dir_all("$proc_root/9000")?
+        std.sys.write_text("$proc_root/7000/cgroup", "0::$prefix/$game_u\n")?
+        std.sys.write_text("$proc_root/8000/cgroup", "0::$prefix/$desk_u\n")?
+        std.sys.write_text("$proc_root/9000/cgroup", "0::$prefix/$sym_u\n")?
+
+        let tr = thread_aff_new(tt_j616c_masks())
+        let proc = proc_new(proc_root)
+        let cg = cg_new(cg_root, prefix)
+
+        let desk_entries: Vec<WindowEntry> = [
+            WindowEntry { wid: "d1", pid: 8000, visible: true },
+            WindowEntry { wid: "s1", pid: 9000, visible: true },
+        ]
+        let desk_snap = make_snapshot(desk_entries.view_of())
+        for s in 0u64..4u64 {
+            tt_set_task_stat(proc_root, 8000, 8000, "Main", 100 + s * 30, 0, 20, 0, 10)?
+            tt_set_task_stat(proc_root, 8000, 8001, "Compositor", 100 + s * 20, 0, 20, 0, 11)?
+            tt_set_task_stat(proc_root, 8000, 8002, "QSGRenderThread", 100 + s * 10, 0, 20, 0, 12)?
+            tt_set_task_stat(proc_root, 9000, 9000, "Main", 100 + s * 120, 0, 20, 0, 20)?
+            tt_set_task_stat(proc_root, 9000, 9001, "Main", 100 + s * 116, 0, 20, 0, 21)?
+            let p = thread_aff_plan_dynamic(mut tr, proc, cg, desk_snap, 10_000_000_000 + s * 2_000_000_000, TOPO_BALANCED, true)
+            assert p.isolated_groups.is_empty()
+            assert p.roles.is_empty()
+            assert p.uclamp_mins.is_empty()
+        }
+
+        // Enter Dual-Cluster Isolation on game 7000, then test 3-sweep idle cooldown (<20%).
+        let g_entries: Vec<WindowEntry> = [WindowEntry { wid: "g1", pid: 7000, visible: true }]
+        let g_snap = make_snapshot(g_entries.view_of())
+        let m_t: u64 = 100
+        let w_t: u64 = 100
+        for s in 0u64..3u64 {
+            if s > 0 { m_t += 120; w_t += 40 }
+            tt_set_task_stat(proc_root, 7000, 7000, "Main", m_t, 0, 20, 0, 50)?
+            tt_set_task_stat(proc_root, 7000, 7001, " RBX Worker A", w_t, 0, 20, 0, 51)?
+            let p = thread_aff_plan_dynamic(mut tr, proc, cg, g_snap, 30_000_000_000 + s * 2_000_000_000, TOPO_BALANCED, true)
+            if s == 2 {
+                assert p.isolated_groups.len() == 1
+                assert p.roles.lookup(7000) == .Some(.DominantMain)
+            }
+        }
+        for i in 1u64..=3u64 {
+            m_t += 20 // 10%
+            tt_set_task_stat(proc_root, 7000, 7000, "Main", m_t, 0, 20, 0, 50)?
+            tt_set_task_stat(proc_root, 7000, 7001, " RBX Worker A", w_t, 0, 20, 0, 51)?
+            let p = thread_aff_plan_dynamic(mut tr, proc, cg, g_snap, 34_000_000_000 + i * 2_000_000_000, TOPO_BALANCED, true)
+            if i < 3 {
+                assert p.isolated_groups.len() == 1
+            } else {
+                assert p.isolated_groups.is_empty()
+                assert p.roles.is_empty()
+                assert p.uclamp_mins.is_empty()
+            }
+        }
+
+        // Re-enter isolation, then unfocus window -> IMMEDIATE release even on dt = 0.1s!
+        for s in 1u64..=2u64 {
+            m_t += 130
+            w_t += 40
+            tt_set_task_stat(proc_root, 7000, 7000, "Main", m_t, 0, 20, 0, 50)?
+            tt_set_task_stat(proc_root, 7000, 7001, " RBX Worker A", w_t, 0, 20, 0, 51)?
+            tt_set_task_stat(proc_root, 7000, 7002, "wine:hk:reopt0", 500 + s * 100, 0, 30, 10, 52)?
+            let p = thread_aff_plan_dynamic(mut tr, proc, cg, g_snap, 40_000_000_000 + s * 2_000_000_000, TOPO_BALANCED, true)
+            if s == 2 {
+                assert p.isolated_groups.len() == 1
+            }
+        }
+        let hidden_entries: Vec<WindowEntry> = [WindowEntry { wid: "g1", pid: 7000, visible: false }]
+        let hidden_snap = make_snapshot(hidden_entries.view_of())
+        let p_unfocus = thread_aff_plan_dynamic(mut tr, proc, cg, hidden_snap, 44_100_000_000, TOPO_BALANCED, true)
+        assert p_unfocus.isolated_groups.is_empty()
+        assert tr.isol_states.is_empty()
+        assert !p_unfocus.roles.contains(7000)
+        assert !p_unfocus.roles.contains(7001)
+        assert p_unfocus.uclamp_mins.is_empty()
+        assert p_unfocus.roles.lookup(7002) == .Some(.BgShaderReopt)
+    }
+}
+
+test "per-group clone sanitization protects unrelated apps and pre-pin user taskset" {
+    let masks = tt_j616c_masks()
+    let tr = thread_aff_new(masks)
+    let p0: Vec<u32> = [0, 5, 6, 7, 8]
+    let all = tr.masks.all_cpus.clone()
+
+    // Before pinning, user taskset is preserved verbatim.
+    assert thread_sanitize_orig_cpus(tr, "u:app-a.scope", 500, p0.clone()) == p0
+    assert thread_sanitize_orig_uclamp(tr, "u:app-a.scope", 500, 1024) == 1024
+
+    // Record pin history for App A starting at epoch starttime = 200.
+    thread_record_group_pin(mut tr, "u:app-a.scope", 200, .Some(p0.clone()), .Some(1024))
+
+    // Newly cloned child in App A (starttime 500 > 200) inheriting P0 + 1024 -> sanitized to all_cpus + 0!
+    assert thread_sanitize_orig_cpus(tr, "u:app-a.scope", 500, p0.clone()) == all
+    assert thread_sanitize_orig_uclamp(tr, "u:app-a.scope", 500, 1024) == 0
+
+    // Pre-existing thread in App A (starttime 150 <= 200) with intentional user taskset -> PRESERVED!
+    assert thread_sanitize_orig_cpus(tr, "u:app-a.scope", 150, p0.clone()) == p0
+    assert thread_sanitize_orig_uclamp(tr, "u:app-a.scope", 150, 1024) == 1024
+
+    // Unrelated App B (even with starttime 500) -> NEVER clobbered by App A's pin history!
+    assert thread_sanitize_orig_cpus(tr, "u:app-b.scope", 500, p0.clone()) == p0
+    assert thread_sanitize_orig_uclamp(tr, "u:app-b.scope", 500, 1024) == 1024
+
+    // Unrelated custom mask [5, 6] in App A -> PRESERVED!
+    let custom: Vec<u32> = [5, 6]
+    assert thread_sanitize_orig_cpus(tr, "u:app-a.scope", 500, custom.clone()) == custom
+}
+
+test "zero false positives on browsers compilers IDEs terminals compositors audio media and random spikes" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Null } {
+        // 1. Direct allowlist / denylist matrix verification
+        assert thread_is_denied_process("firefox")
+        assert thread_is_denied_process("chromium")
+        assert thread_is_denied_process("helium")
+        assert thread_is_denied_process("zen-bin")
+        assert thread_is_denied_process("rustc")
+        assert thread_is_denied_process("clang")
+        assert thread_is_denied_process("cc1")
+        assert thread_is_denied_process("mold")
+        assert thread_is_denied_process("cargo")
+        assert thread_is_denied_process("ninja")
+        assert thread_is_denied_process("make")
+        assert thread_is_denied_process("code")
+        assert thread_is_denied_process("zed")
+        assert thread_is_denied_process("nvim")
+        assert thread_is_denied_process("kitty")
+        assert thread_is_denied_process("Hyprland")
+        assert thread_is_denied_process("pipewire")
+        assert thread_is_denied_process("speakerguardd")
+        assert thread_is_denied_process("mpv")
+        assert thread_is_denied_process("vlc")
+        assert thread_is_denied_process("steamwebhelper")
+        assert thread_is_denied_process("dolphin")
+
+        // Real game runtimes are NOT denied and ARE positively recognized.
+        assert !thread_is_denied_process("cordial")
+        assert !thread_is_denied_process("FEXInterpreter")
+        assert !thread_is_denied_process("wine64-preloader")
+        assert !thread_is_denied_process("Subnautica2.exe")
+        assert !thread_is_denied_process("dolphin-emu")
+        assert thread_is_game_process("cordial", .None)
+        assert thread_is_game_process("FEXInterpreter", .None)
+        assert thread_is_game_process("wine64-preloader", .None)
+        assert thread_is_game_process("Subnautica2.exe", .None)
+        assert thread_is_game_process("dolphin-emu", .None)
+        assert thread_is_game_process("game-bin", .Some("app-steam_app_1962700.scope"))
+        // Denied process is NEVER eligible even if placed in a game-named unit!
+        assert !thread_is_game_process("firefox", .Some("app-cordial.scope"))
+        assert !thread_is_game_process("clang", .Some("app-steam_app_1962700.scope"))
+        assert !thread_is_game_process("speakerguardd", .None)
+        // Bare Steam client or random unnamed process is NOT eligible.
+        assert !thread_is_game_process("steam", .Some("app-steam.scope"))
+        assert !thread_is_game_process("my-random-tool", .Some("app-random.scope"))
+
+        // 2. End-to-end sweep across every non-game category with an adversarial "hot Main + workers"
+        //    workload (65% Main + 3 x 25% workers = 1.40c) for 4 sweeps: ZERO pins, ZERO uclamp!
+        let prefix = "/user.slice/user-1001.slice/user@1001.service/app.slice"
+        let cg_root = "/cg$prefix"
+        let proc_root = "/proc"
+        let proc = proc_new(proc_root)
+        let cg = cg_new(cg_root, prefix)
+
+        let non_game_comms: [str; 14] = [
+            "firefox",
+            "chromium",
+            "helium",
+            "zen-bin",
+            "rustc",
+            "clang",
+            "mold",
+            "cargo",
+            "code",
+            "kitty",
+            "Hyprland",
+            "pipewire",
+            "speakerguardd",
+            "mpv",
+        ]
+
+        for idx in 0u64..non_game_comms.len() {
+            let pname = non_game_comms[idx]
+            let pid: i32 = 30000 + idx.to_i32() * 10
+            let unit = "app-ng-$idx.scope"
+            std.sys.Fs.make_dir_all("$cg_root/$unit")?
+            std.sys.write_text("$cg_root/$unit/cgroup.procs", "$pid\n")?
+            std.sys.Fs.make_dir_all("$proc_root/$pid")?
+            std.sys.write_text("$proc_root/$pid/comm", "$pname\n")?
+            std.sys.write_text("$proc_root/$pid/cgroup", "0::$prefix/$unit\n")?
+
+            let tr = thread_aff_new(tt_j616c_masks())
+            let entries: Vec<WindowEntry> = [WindowEntry { wid: "w", pid: pid, visible: true }]
+            let snap = make_snapshot(entries.view_of())
+
+            for step in 0u64..4u64 {
+                // Even if the non-game process has threads named "Main" and "RenderThread 0"!
+                tt_set_task_stat(proc_root, pid, pid, "Main", 100 + step * 130, 0, 20, 0, 10)?
+                tt_set_task_stat(proc_root, pid, pid + 1, "RenderThread 0", 100 + step * 50, 0, 20, 0, 11)?
+                tt_set_task_stat(proc_root, pid, pid + 2, "Worker 1", 100 + step * 50, 0, 20, 0, 12)?
+                tt_set_task_stat(proc_root, pid, pid + 3, "Worker 2", 100 + step * 50, 0, 20, 0, 13)?
+                let p = thread_aff_plan_dynamic(mut tr, proc, cg, snap, 10_000_000_000 + step * 2_000_000_000, TOPO_BALANCED, true)
+                assert p.isolated_groups.is_empty()
+                assert p.roles.is_empty()
+                assert p.uclamp_mins.is_empty()
+            }
+        }
+
+        // 3. Random unknown non-game app with a hot CPU spike (no game signature) -> ZERO pins/uclamp!
+        std.sys.Fs.make_dir_all("$cg_root/app-random.scope")?
+        std.sys.write_text("$cg_root/app-random.scope/cgroup.procs", "35000\n")?
+        std.sys.Fs.make_dir_all("$proc_root/35000")?
+        std.sys.write_text("$proc_root/35000/comm", "random-daemon\n")?
+        std.sys.write_text("$proc_root/35000/cgroup", "0::$prefix/app-random.scope\n")?
+        let tr_rand = thread_aff_new(tt_j616c_masks())
+        let r_entries: Vec<WindowEntry> = [WindowEntry { wid: "r", pid: 35000, visible: true }]
+        let r_snap = make_snapshot(r_entries.view_of())
+        for step in 0u64..4u64 {
+            tt_set_task_stat(proc_root, 35000, 35000, "Main", 100 + step * 150, 0, 20, 0, 10)?
+            tt_set_task_stat(proc_root, 35000, 35001, "Worker 0", 100 + step * 60, 0, 20, 0, 11)?
+            tt_set_task_stat(proc_root, 35000, 35002, "Worker 1", 100 + step * 60, 0, 20, 0, 12)?
+            let p = thread_aff_plan_dynamic(mut tr_rand, proc, cg, r_snap, 10_000_000_000 + step * 2_000_000_000, TOPO_BALANCED, true)
+            assert p.isolated_groups.is_empty()
+            assert p.roles.is_empty()
+            assert p.uclamp_mins.is_empty()
+        }
+
+        // 4. Cordial launched from kitty (sharing app-kitty.scope): kitty & sibling cargo build
+        //    are NEVER pulled into cordial's group or touched, while cordial itself IS isolated!
+        let k_unit = "app-kitty-1234.scope"
+        std.sys.Fs.make_dir_all("$cg_root/$k_unit")?
+        std.sys.write_text("$cg_root/$k_unit/cgroup.procs", "36000\n36100\n36200\n")?
+        std.sys.Fs.make_dir_all("$proc_root/36000")?
+        std.sys.write_text("$proc_root/36000/comm", "kitty\n")?
+        std.sys.write_text("$proc_root/36000/cgroup", "0::$prefix/$k_unit\n")?
+        std.sys.Fs.make_dir_all("$proc_root/36100")?
+        std.sys.write_text("$proc_root/36100/comm", "rustc\n")?
+        std.sys.write_text("$proc_root/36100/cgroup", "0::$prefix/$k_unit\n")?
+        std.sys.Fs.make_dir_all("$proc_root/36200")?
+        std.sys.write_text("$proc_root/36200/comm", "cordial\n")?
+        std.sys.write_text("$proc_root/36200/cgroup", "0::$prefix/$k_unit\n")?
+        let pad18 = std.text.repeat("0 ", 18)
+        std.sys.write_text("$proc_root/36200/stat", "36200 (cordial) R 36000 0 0 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 700 ${pad18}0 0 0\n")?
+
+        let tr_k = thread_aff_new(tt_j616c_masks())
+        let k_entries: Vec<WindowEntry> = [WindowEntry { wid: "cord", pid: 36200, visible: true }]
+        let k_snap = make_snapshot(k_entries.view_of())
+        for step in 0u64..3u64 {
+            tt_set_task_stat(proc_root, 36000, 36000, "kitty", 100 + step * 40, 0, 20, 0, 500)?
+            tt_set_task_stat(proc_root, 36100, 36100, "rustc", 100 + step * 180, 0, 20, 0, 600)?
+            tt_set_task_stat(proc_root, 36200, 36200, "Main", 100 + step * 130, 0, 20, 0, 700)?
+            tt_set_task_stat(proc_root, 36200, 36201, " RBX Worker A", 100 + step * 50, 0, 20, 0, 701)?
+            let p = thread_aff_plan_dynamic(mut tr_k, proc, cg, k_snap, 10_000_000_000 + step * 2_000_000_000, TOPO_BALANCED, true)
+            assert !p.roles.contains(36000)
+            assert !p.roles.contains(36100)
+            if step == 2 {
+                assert p.isolated_groups.contains("r:700:36200")
+                assert p.roles.lookup(36200) == .Some(.DominantMain)
+                assert p.roles.lookup(36201) == .Some(.GameWorkers)
+            }
+        }
+    }
+}
+
+test "guaranteed clean restoration on unfocus tid-reuse and daemon cleanup" {
+    provide { AfSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let self_pid = AfSys.getpid()
+        let umin_orig: u32 = 0
+        let umax_orig: u32 = 1024
+        let flags_orig: u64 = 0
+        assert AfSys.sched_get_uclamp(self_pid, mut umin_orig, mut umax_orig, mut flags_orig) == 0
+
+        let proc = proc_system()
+        let self_start: u64 = match proc_task_stat(proc, self_pid, self_pid) {
+            .Some(st) => st.starttime
+            .None => 0
+        }
+
+        // 1. Apply uclamp.min=447 via thread_aff_apply_plan, then remove from plan (simulates unfocus/overload):
+        //    Step 1 MUST restore uclamp.min cleanly back to umin_orig!
+        let tr = thread_aff_new(tt_j616c_masks())
+        let roles: Map<i32, ThreadRole> = Map.new()
+        let pids: Map<i32, i32> = Map.new()
+        let groups: Map<i32, str> = Map.new()
+        let comms: Map<i32, str> = Map.new()
+        let uclamps: Map<i32, u32> = Map.new()
+        let starts: Map<i32, u64> = Map.new()
+        roles.insert(self_pid, .FlatWorkerBoost)
+        pids.insert(self_pid, self_pid)
+        groups.insert(self_pid, "u:app-cordial.scope")
+        comms.insert(self_pid, "Main")
+        uclamps.insert(self_pid, 447)
+        starts.insert(self_pid, self_start)
+        let plan1 = ThreadSweepPlan {
+            roles: move roles
+            pids: move pids
+            groups: move groups
+            comms: move comms
+            uclamp_mins: move uclamps
+            starttimes: move starts
+            isolated_groups: Set.new()
+            group_max_starttimes: Map.new()
+            scrub_candidates: []
+        }
+        thread_aff_apply_plan(mut tr, proc, plan1)
+
+        // Apply empty plan (unfocus / release): must restore and clear tr.pinned!
+        let empty_plan = ThreadSweepPlan {
+            roles: Map.new()
+            pids: Map.new()
+            groups: Map.new()
+            comms: Map.new()
+            uclamp_mins: Map.new()
+            starttimes: Map.new()
+            isolated_groups: Set.new()
+            group_max_starttimes: Map.new()
+            scrub_candidates: []
+        }
+        thread_aff_apply_plan(mut tr, proc, empty_plan)
+        assert tr.pinned.is_empty()
+        let umin_after: u32 = 999
+        assert AfSys.sched_get_uclamp(self_pid, mut umin_after, mut umax_orig, mut flags_orig) == 0
+        assert umin_after == umin_orig
+
+        // 2. TID reuse protection (both same-PID starttime mismatch AND cross-process exited PID)
+        //    AND persistent external uclamp.min override preservation across multiple sweeps!
+        if AfSys.sched_set_uclamp_min(self_pid, 512) == 0 {
+            tr.pinned.insert(self_pid, PinnedThread {
+                pid: self_pid
+                group_key: "u:old-game.scope"
+                role: .FlatWorkerBoost
+                starttime: self_start + 999999 // mismatched starttime -> recycled TID!
+                affinity_pinned: false
+                user_affinity_preserved: false
+                orig_cpus: []
+                applied_cpus: []
+                uclamp_pinned: true
+                user_uclamp_preserved: false
+                orig_uclamp_min: 0
+                applied_uclamp_min: 447
+            })
+            thread_aff_release_all(mut tr, proc, true)
+            assert tr.pinned.is_empty()
+            // Our externally-set 512 MUST remain untouched!
+            let umin_rec: u32 = 0
+            assert AfSys.sched_get_uclamp(self_pid, mut umin_rec, mut umax_orig, mut flags_orig) == 0
+            assert umin_rec == 512
+
+            // Cross-process TID reuse: prev.pid=999999999 does NOT exist in /proc, while tid=self_pid is live!
+            tr.pinned.insert(self_pid, PinnedThread {
+                pid: 999999999
+                group_key: "u:exited-game.scope"
+                role: .FlatWorkerBoost
+                starttime: self_start
+                affinity_pinned: false
+                user_affinity_preserved: false
+                orig_cpus: []
+                applied_cpus: []
+                uclamp_pinned: true
+                user_uclamp_preserved: false
+                orig_uclamp_min: 0
+                applied_uclamp_min: 512
+            })
+            thread_aff_release_all(mut tr, proc, true)
+            assert tr.pinned.is_empty()
+            let umin_cross: u32 = 0
+            assert AfSys.sched_get_uclamp(self_pid, mut umin_cross, mut umax_orig, mut flags_orig) == 0
+            assert umin_cross == 512
+
+            // App external uclamp override persistence: app changes uclamp from 447 -> 200 (below our 447!).
+            // Two consecutive sweeps asking for 447 MUST NOT overwrite the app's 200!
+            assert AfSys.sched_set_uclamp_min(self_pid, 200) == 0
+            tr.pinned.insert(self_pid, PinnedThread {
+                pid: self_pid
+                group_key: "u:live-game.scope"
+                role: .FlatWorkerBoost
+                starttime: self_start
+                affinity_pinned: false
+                user_affinity_preserved: false
+                orig_cpus: []
+                applied_cpus: []
+                uclamp_pinned: true
+                user_uclamp_preserved: false
+                orig_uclamp_min: 0
+                applied_uclamp_min: 447
+            })
+            for _ in 0u32..3u32 {
+                let r_ovr: Map<i32, ThreadRole> = Map.new()
+                let p_ovr: Map<i32, i32> = Map.new()
+                let g_ovr: Map<i32, str> = Map.new()
+                let c_ovr: Map<i32, str> = Map.new()
+                let u_ovr: Map<i32, u32> = Map.new()
+                let s_ovr: Map<i32, u64> = Map.new()
+                r_ovr.insert(self_pid, .FlatWorkerBoost)
+                p_ovr.insert(self_pid, self_pid)
+                g_ovr.insert(self_pid, "u:live-game.scope")
+                c_ovr.insert(self_pid, "Main")
+                u_ovr.insert(self_pid, 447)
+                s_ovr.insert(self_pid, self_start)
+                let plan_ovr = ThreadSweepPlan {
+                    roles: move r_ovr
+                    pids: move p_ovr
+                    groups: move g_ovr
+                    comms: move c_ovr
+                    uclamp_mins: move u_ovr
+                    starttimes: move s_ovr
+                    isolated_groups: Set.new()
+                    group_max_starttimes: Map.new()
+                    scrub_candidates: []
+                }
+                thread_aff_apply_plan(mut tr, proc, plan_ovr)
+                let umin_chk: u32 = 999
+                assert AfSys.sched_get_uclamp(self_pid, mut umin_chk, mut umax_orig, mut flags_orig) == 0
+                assert umin_chk == 200
+            }
+            thread_aff_release_all(mut tr, proc, true)
+            let umin_after_ovr: u32 = 999
+            assert AfSys.sched_get_uclamp(self_pid, mut umin_after_ovr, mut umax_orig, mut flags_orig) == 0
+            assert umin_after_ovr == 200
+
+            let _ = AfSys.sched_set_uclamp_min(self_pid, thread_uclamp_restore_arg(umin_orig))
+        }
+
+        // 3. Daemon shutdown (SIGTERM/SIGINT -> daemon_cleanup) cleanly releases thread pins.
+        let tmp = std.r#test.TempDir.with_prefix("af-term-clean")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/cg")?
+        std.sys.Fs.make_dir_all("$root/cpu")?
+        std.sys.Fs.make_dir_all("$root/run")?
+        let cg = cg_new("$root/cg", "/app.slice")
+        let enf = enf_new(cg, "$root/run/state.json")
+        let ctl = ctrl_new(cg, proc_system(), move enf, .None, "$root/run")
+        let daemon = daemon_open(move ctl, "hyprland", "$root/nope", "$root/cpu")?
+        daemon_set_cpu_masks(mut daemon, .Some(tt_j616c_masks()))
+        // Hotplug collapse to symmetric topology (empty cpu dir -> topo_read_cpu_masks == .None):
+        // daemon_maybe_refresh_topo MUST release pins and clear asymmetric masks cleanly.
+        if std.mem.take(mut daemon.thread_aff) is .Some(tr_d0) {
+            let tr_d = move tr_d0
+            tr_d.needs_topo_refresh = true
+            daemon_maybe_refresh_topo(mut tr_d, "$root/cpu", proc_system())
+            assert tr_d.masks.e_cpus.is_empty()
+            assert tr_d.masks.p_cpus.is_empty()
+            assert tr_d.masks.p_clusters.is_empty()
+            assert thread_target_uclamp_min(tr_d.masks, .FlatWorkerBoost, true, TOPO_BALANCED) == .None
+            daemon.thread_aff = .Some(move tr_d)
+        }
+        // Run a sweep on an empty snapshot + verify daemon_cleanup is idempotent and leaves uclamp clean.
+        daemon_sweep_threads(mut daemon)
+        daemon_cleanup(mut daemon)
+        daemon_cleanup(mut daemon)
+        let umin_final: u32 = 999
+        assert AfSys.sched_get_uclamp(self_pid, mut umin_final, mut umax_orig, mut flags_orig) == 0
+        assert umin_final == umin_orig
+    }
+}
+
+test "round2 zero-false-positive hardening PR_SET_NAME wine-exe 15-char truncation reaper DAW and unit tokens" {
+    // 1. Token-delimited shared unit matching: no substring false matches on efootball / zenless!
+    assert !thread_unit_is_shared_non_game("app-efootball-123.scope")
+    assert !thread_unit_is_shared_non_game("app-zenless-zone-zero.scope")
+    assert !thread_unit_is_shared_non_game("app-steam_app_1962700.scope")
+    assert thread_unit_is_shared_non_game("app-foot-123.scope")
+    assert thread_unit_is_shared_non_game("app-zen-browser-123.scope")
+    assert thread_unit_is_shared_non_game("app-steam.scope")
+    assert thread_unit_is_shared_non_game("app-steam-9999.scope")
+    assert thread_unit_is_shared_non_game("app-com.heroicgameslauncher.hgl-1.scope")
+    assert thread_unit_is_shared_non_game("app-obsidian-1.scope")
+    assert thread_unit_is_shared_non_game("app-com.obsproject.Studio-1.scope")
+
+    // 2. REAPER DAW vs Steam reaper, 15-char wine64-preloade, Heroic launcher, Windows utility EXEs.
+    assert !thread_is_game_process("reaper", .Some("app-reaper-daw.scope"))
+    assert thread_is_game_process("reaper", .Some("app-steam_app_1962700.scope"))
+    assert thread_is_game_process("wine64-preloade", .None)
+    assert !thread_is_game_process("heroic", .Some("app-heroic.scope"))
+    assert !thread_is_game_process("firefox.exe", .None)
+    assert !thread_is_game_process("setup.exe", .None)
+    assert !thread_is_game_process("explorer.exe", .None)
+    assert thread_is_denied_process("aarch64-linux-gnu-gcc")
+    assert thread_is_denied_process("niri")
+    assert thread_is_denied_process("blender")
+
+    provide { std.sys.MemFs(), std.sys.Stdio.Null } {
+        let prefix = "/user.slice/user-1001.slice/user@1001.service/app.slice"
+        let cg_root = "/cg$prefix"
+        let proc_root = "/proc"
+        let proc = proc_new(proc_root)
+        let cg = cg_new(cg_root, prefix)
+
+        // 3. PR_SET_NAME spoofing defense: firefox renames its /proc/<pid>/comm to "cordial" / "Main",
+        //    but /proc/<pid>/cmdline reveals "/usr/lib/firefox/firefox" -> STILL HARD-DENIED!
+        std.sys.Fs.make_dir_all("$cg_root/app-spoof.scope")?
+        std.sys.write_text("$cg_root/app-spoof.scope/cgroup.procs", "41000\n")?
+        std.sys.Fs.make_dir_all("$proc_root/41000")?
+        std.sys.write_text("$proc_root/41000/comm", "cordial\n")?
+        let ff_cmd = b"/usr/lib/firefox/firefox\x00--new-window\x00"
+        let ff_vec: Vec<u8> = Vec.with_capacity(ff_cmd.len())
+        for b in ff_cmd { ff_vec.push(b) }
+        std.sys.Fs.write("$proc_root/41000/cmdline", ff_vec)?
+        std.sys.write_text("$proc_root/41000/cgroup", "0::$prefix/app-spoof.scope\n")?
+
+        let tr_spoof = thread_aff_new(tt_j616c_masks())
+        let e_spoof: Vec<WindowEntry> = [WindowEntry { wid: "sp", pid: 41000, visible: true }]
+        let s_spoof = make_snapshot(e_spoof.view_of())
+        for step in 0u64..4u64 {
+            tt_set_task_stat(proc_root, 41000, 41000, "Main", 100 + step * 140, 0, 20, 0, 10)?
+            tt_set_task_stat(proc_root, 41000, 41001, " RBX Worker A", 100 + step * 50, 0, 20, 0, 11)?
+            let p = thread_aff_plan_dynamic(mut tr_spoof, proc, cg, s_spoof, 10_000_000_000 + step * 2_000_000_000, TOPO_BALANCED, true)
+            assert p.isolated_groups.is_empty()
+            assert p.roles.is_empty()
+            assert p.uclamp_mins.is_empty()
+        }
+
+        // 4. Wine running Windows firefox.exe / setup.exe -> DENIED; Wine running HollowKnight.exe
+        //    (even with 15-byte truncated comm "HollowKnight.ex") -> ALLOWED & isolated!
+        std.sys.Fs.make_dir_all("$cg_root/app-wine-ff.scope")?
+        std.sys.write_text("$cg_root/app-wine-ff.scope/cgroup.procs", "42000\n")?
+        std.sys.Fs.make_dir_all("$proc_root/42000")?
+        std.sys.write_text("$proc_root/42000/comm", "wine64-preloade\n")?
+        let wff_cmd = b"/opt/wine/bin/wine64-preloader\x00C:\\Program Files\\Mozilla Firefox\\firefox.exe\x00"
+        let wff_vec: Vec<u8> = Vec.with_capacity(wff_cmd.len())
+        for b in wff_cmd { wff_vec.push(b) }
+        std.sys.Fs.write("$proc_root/42000/cmdline", wff_vec)?
+        std.sys.write_text("$proc_root/42000/cgroup", "0::$prefix/app-wine-ff.scope\n")?
+
+        let tr_wff = thread_aff_new(tt_j616c_masks())
+        let e_wff: Vec<WindowEntry> = [WindowEntry { wid: "wf", pid: 42000, visible: true }]
+        let s_wff = make_snapshot(e_wff.view_of())
+        for step in 0u64..4u64 {
+            tt_set_task_stat(proc_root, 42000, 42000, "Main", 100 + step * 140, 0, 20, 0, 10)?
+            tt_set_task_stat(proc_root, 42000, 42001, "Worker 1", 100 + step * 50, 0, 20, 0, 11)?
+            let p = thread_aff_plan_dynamic(mut tr_wff, proc, cg, s_wff, 10_000_000_000 + step * 2_000_000_000, TOPO_BALANCED, true)
+            assert p.isolated_groups.is_empty()
+            assert p.roles.is_empty()
+        }
+
+        std.sys.Fs.make_dir_all("$cg_root/app-wine-hk.scope")?
+        std.sys.write_text("$cg_root/app-wine-hk.scope/cgroup.procs", "43000\n")?
+        std.sys.Fs.make_dir_all("$proc_root/43000")?
+        std.sys.write_text("$proc_root/43000/comm", "HollowKnight.ex\n")?
+        let whk_cmd = b"Z:\\games\\HollowKnight\\HollowKnight.exe\x00"
+        let whk_vec: Vec<u8> = Vec.with_capacity(whk_cmd.len())
+        for b in whk_cmd { whk_vec.push(b) }
+        std.sys.Fs.write("$proc_root/43000/cmdline", whk_vec)?
+        std.sys.write_text("$proc_root/43000/cgroup", "0::$prefix/app-wine-hk.scope\n")?
+
+        let tr_whk = thread_aff_new(tt_j616c_masks())
+        let e_whk: Vec<WindowEntry> = [WindowEntry { wid: "hk", pid: 43000, visible: true }]
+        let s_whk = make_snapshot(e_whk.view_of())
+        for step in 0u64..3u64 {
+            tt_set_task_stat(proc_root, 43000, 43000, "Main", 100 + step * 140, 0, 20, 0, 10)?
+            tt_set_task_stat(proc_root, 43000, 43001, "Worker 1", 100 + step * 50, 0, 20, 0, 11)?
+            let p = thread_aff_plan_dynamic(mut tr_whk, proc, cg, s_whk, 10_000_000_000 + step * 2_000_000_000, TOPO_BALANCED, true)
+            if step == 2 {
+                assert p.isolated_groups.len() == 1
+                assert p.roles.lookup(43000) == .Some(.DominantMain)
+                assert p.roles.lookup(43001) == .Some(.GameWorkers)
+            }
+        }
+    }
+}

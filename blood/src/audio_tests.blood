@@ -1,0 +1,201 @@
+// Unit tests for audio.blood.
+
+priv fn audio_test_pw_node(oid: i64, client: i64, state: str, cls: str) -> str {
+    "{\"id\": $oid, \"type\": \"PipeWire:Interface:Node\", \"info\": {\"state\": \"$state\", \"props\": {\"media.class\": \"$cls\", \"client.id\": $client}}}"
+}
+
+priv fn audio_test_native_client() -> str {
+    "{\"id\": 1, \"type\": \"PipeWire:Interface:Client\", \"info\": {\"props\": {\"pipewire.sec.pid\": 11, \"application.process.id\": 99}}}"
+}
+
+priv fn audio_test_pulse_client() -> str {
+    "{\"id\": 2, \"type\": \"PipeWire:Interface:Client\", \"info\": {\"props\": {\"client.api\": \"pipewire-pulse\", \"pipewire.sec.pid\": 5, \"application.process.id\": \"22\"}}}"
+}
+
+priv fn audio_test_pw_bytes(objs: [str]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("[\n")
+    for i in 0..objs.len() {
+        b.push_str("  ")
+        b.push_str(objs[i])
+        if i + 1 < objs.len() {
+            b.push_str(",\n")
+        } else {
+            b.push_str("\n")
+        }
+    }
+    b.push_str("]\n")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "audio pids native pulse and flatpak" {
+    let flatpak = "{\"id\": 3, \"type\": \"PipeWire:Interface:Client\", \"info\": {\"props\": {\"client.api\": \"pipewire-pulse\", \"application.process.id\": 2, \"pipewire.access.portal.app_id\": \"org.x.Y\", \"pipewire.access.portal.instance_id\": \"777\"}}}"
+    let g = audio_graph_new()
+    let objs: [str; 6] = [
+        audio_test_native_client(),
+        audio_test_pulse_client(),
+        flatpak,
+        audio_test_pw_node(10, 1, "running", "Stream/Output/Audio"),
+        audio_test_pw_node(11, 2, "running", "Stream/Input/Audio"),
+        audio_test_pw_node(12, 3, "running", "Stream/Output/Audio"),
+    ]
+    let data = audio_test_pw_bytes(objs)
+    assert audio_graph_feed(mut g, data.view_of())?
+
+    let active = audio_graph_active(g)
+    assert active.len() == 3
+    assert active.contains(audio_client_from_pid(.Some(11)))
+    assert active.contains(audio_client_from_pid(.Some(22)))
+    assert active.contains(audio_client_new(.None, .Some("777"), .Some("org.x.Y")))
+
+    let pids = audio_active_pids(active)
+    assert pids.len() == 2
+    assert pids.contains(11)
+    assert pids.contains(22)
+}
+
+test "audio state changes and removal" {
+    let g = audio_graph_new()
+    let batch1: [str; 2] = [
+        audio_test_native_client(),
+        audio_test_pw_node(10, 1, "idle", "Stream/Output/Audio"),
+    ]
+    let b1 = audio_test_pw_bytes(batch1)
+    assert audio_graph_feed(mut g, b1.view_of())?
+    assert audio_graph_active(g).len() == 0
+
+    let batch2: [str; 1] = [
+        audio_test_pw_node(10, 1, "running", "Stream/Output/Audio"),
+    ]
+    let b2 = audio_test_pw_bytes(batch2)
+    assert audio_graph_feed(mut g, b2.view_of())?
+    let act = audio_graph_active(g)
+    assert act.len() == 1
+    assert act.contains(audio_client_from_pid(.Some(11)))
+
+    let batch3: [str; 1] = ["{\"id\": 10, \"info\": null}"]
+    let b3 = audio_test_pw_bytes(batch3)
+    assert audio_graph_feed(mut g, b3.view_of())?
+    assert audio_graph_active(g).len() == 0
+}
+
+test "audio sinks and video do not count" {
+    let g = audio_graph_new()
+    let batch: [str; 4] = [
+        audio_test_native_client(),
+        audio_test_pw_node(10, 1, "running", "Audio/Sink"),
+        audio_test_pw_node(11, 1, "running", "Stream/Input/Video"),
+        "{\"id\": 12, \"type\": \"PipeWire:Interface:Node\", \"info\": {\"props\": null}}",
+    ]
+    let data = audio_test_pw_bytes(batch)
+    assert audio_graph_feed(mut g, data.view_of())?
+    assert audio_graph_active(g).len() == 0
+}
+
+@overflow(wrap)
+priv fn audio_test_next_rand(mut s: u64, max_n: u64) -> u64 {
+    s = s * 6364136223846793005 + 1442695040888963407
+    ((s >> 33) % max_n) + 1
+}
+
+test "audio any chunking" {
+    let combined = std.bytes.Bytes.new()
+    let b1 = audio_test_pw_bytes([
+        audio_test_native_client(),
+        audio_test_pw_node(10, 1, "running", "Stream/Output/Audio"),
+    ])
+    combined.push_bytes(b1.view_of())
+    combined.push_str("[\n]\n")
+    let b2 = audio_test_pw_bytes([audio_test_pulse_client()])
+    combined.push_bytes(b2.view_of())
+    let b3 = audio_test_pw_bytes([
+        audio_test_pw_node(11, 2, "running", "Stream/Output/Audio"),
+    ])
+    combined.push_bytes(b3.view_of())
+
+    let data = std.bytes.Bytes.into_vec(move combined)
+    let seed: u64 = 1
+    let sizes: [u64; 6] = [1, 2, 3, 7, 64, data.len()]
+    for size in sizes {
+        for _ in 0..5 {
+            let g = audio_graph_new()
+            let i: u64 = 0
+            let updates: u64 = 0
+            while i < data.len() {
+                let n: u64 = if size < 4 { size } else { audio_test_next_rand(mut seed, size) }
+                let end = if i + n < data.len() { i + n } else { data.len() }
+                if audio_graph_feed(mut g, data.view_of()[i..end])? {
+                    updates += 1
+                }
+                i = end
+            }
+            assert updates >= 1
+            let act = audio_graph_active(g)
+            assert act.len() == 2
+            assert act.contains(audio_client_from_pid(.Some(11)))
+            assert act.contains(audio_client_from_pid(.Some(22)))
+            assert audio_graph_buffered_len(g) == 0
+        }
+    }
+}
+
+test "audio bare empty update" {
+    let g = audio_graph_new()
+    let combined = std.bytes.Bytes.new()
+    combined.push_str("[]\n")
+    let b1 = audio_test_pw_bytes([
+        audio_test_native_client(),
+        audio_test_pw_node(10, 1, "running", "Stream/Output/Audio"),
+    ])
+    combined.push_bytes(b1.view_of())
+    let data = std.bytes.Bytes.into_vec(move combined)
+    assert audio_graph_feed(mut g, data.view_of())?
+    let act = audio_graph_active(g)
+    assert act.len() == 1
+    assert act.contains(audio_client_from_pid(.Some(11)))
+}
+
+test "audio malformed json returns err and invalid utf8 is replaced" {
+    let g = audio_graph_new()
+    let bad_res: Result<bool, std.json.Bad> = try audio_graph_feed(mut g, b"[\n  not-json\n]\n")
+    assert bad_res.is_err()
+    assert audio_graph_buffered_len(g) == 0
+
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("[\n  {\"id\": 1, \"type\": \"PipeWire:Interface:Client\", \"info\": {\"props\": {\"node.name\": \"")
+    raw.push_byte(0xffu8)
+    raw.push_byte(0xfeu8)
+    raw.push_str("\", \"pipewire.sec.pid\": 42}}},\n  {\"id\": 2, \"type\": \"PipeWire:Interface:Node\", \"info\": {\"state\": \"running\", \"props\": {\"media.class\": \"Stream/Output/Audio\", \"client.id\": 1}}}\n]\n")
+    let raw_vec = std.bytes.Bytes.into_vec(move raw)
+    assert audio_graph_feed(mut g, raw_vec.view_of())?
+    let act = audio_graph_active(g)
+    assert act.len() == 1
+    assert act.contains(audio_client_from_pid(.Some(42)))
+}
+
+priv layer AudioMockProcess(payload: str): std.sys.Process {
+    fn run_status(_cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        std.sys.Output {
+            status: .Code { code: 0 }
+            stdout: payload.clone()
+            stderr: ""
+        }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/mock/aurora-focus" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+test "audio_run_pw_dump_once via mock Process layer" {
+    let sample = "[\n  {\"id\": 1, \"type\": \"PipeWire:Interface:Client\", \"info\": {\"props\": {\"pipewire.sec.pid\": 77}}},\n  {\"id\": 2, \"type\": \"PipeWire:Interface:Node\", \"info\": {\"state\": \"running\", \"props\": {\"media.class\": \"Stream/Output/Audio\", \"client.id\": 1}}}\n]\n"
+    provide { AudioMockProcess(sample) } {
+        let bytes = audio_run_pw_dump_once(5000)?
+        let g = audio_graph_new()
+        assert audio_graph_feed(mut g, bytes.view_of())?
+        let act = audio_graph_active(g)
+        assert act.len() == 1
+        assert act.contains(audio_client_from_pid(.Some(77)))
+    }
+}

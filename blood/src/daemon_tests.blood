@@ -1,0 +1,123 @@
+// Unit tests for daemon glob expansion and PPD D-Bus sender authentication.
+
+test "daemon glob segment matching" {
+    assert daemon_glob_match_segment(b"*", b"abc")
+    assert !daemon_glob_match_segment(b"*", b".dot")
+    assert daemon_glob_match_segment(b".*", b".dot")
+    assert daemon_glob_match_segment(b"cpu[0-9]", b"cpu3")
+    assert !daemon_glob_match_segment(b"cpu[0-9]", b"cpua")
+    assert daemon_glob_match_segment(b"a?c", b"abc")
+    assert !daemon_glob_match_segment(b"a?c", b"ac")
+}
+
+test "daemon glob paths exact and wildcard" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("af-glob")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let a = "$root/platform-profile-0"
+        let b = "$root/platform-profile-1"
+        let hidden = "$root/.hidden"
+        std.sys.Fs.make_dir_all(a)?
+        std.sys.Fs.make_dir_all(b)?
+        std.sys.Fs.make_dir_all(hidden)?
+        std.sys.Fs.write("$a/profile", std.bytes.of_str("balanced\n"))?
+        std.sys.Fs.write("$b/profile", std.bytes.of_str("low-power\n"))?
+        std.sys.Fs.write("$hidden/profile", std.bytes.of_str("performance\n"))?
+
+        let exact = daemon_glob_paths("$a/profile")
+        assert exact.len() == 1
+        assert exact[0] == "$a/profile"
+
+        let missing = daemon_glob_paths("$root/nope/profile")
+        assert missing.is_empty()
+
+        let wild = daemon_glob_paths("$root/platform-profile-*/profile")
+        assert wild.len() == 2
+        assert wild[0] == "$a/profile"
+        assert wild[1] == "$b/profile"
+
+        let star = daemon_glob_paths("$root/*/profile")
+        assert star.len() == 2
+        assert star[0] == "$a/profile"
+        assert star[1] == "$b/profile"
+    }
+}
+
+priv fn dt_build_ppd_signal(sender: str, iface: str, profile: str) -> DbusMessage {
+    let enc = DbusEncoder.new()
+    enc.write_string(iface)
+    enc.write_array(8) { a =>
+        a.write_struct() { s =>
+            s.write_string("ActiveProfile")
+            s.write_variant("s") { v =>
+                v.write_string(profile)
+            }
+        }
+    }
+    enc.write_array(4) { _ => {} }
+    DbusMessage {
+        msg_type: .Signal
+        flags: 0
+        serial: 99
+        endian: .Little
+        path: .Some(DBUS_PPD_PATH)
+        interface: .Some(DBUS_PROPS_IFACE)
+        member: .Some("PropertiesChanged")
+        error_name: .None
+        reply_serial: .None
+        destination: .None
+        sender: .Some(sender.clone())
+        signature: "sa{sv}as"
+        body: enc.into_bytes()
+    }
+}
+
+test "daemon spoofed properties changed signal is rejected" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.Stdio.Null, AfSys } {
+        let tmp = std.r#test.TempDir.with_prefix("af-spoof")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let root = tmp.path()
+        let cg_root = "$root/cg"
+        let proc_root = "$root/proc"
+        let cpu_root = "$root/cpu"
+        let run_dir = "$root/run"
+        std.sys.Fs.make_dir_all(cg_root)?
+        std.sys.Fs.make_dir_all(proc_root)?
+        std.sys.Fs.make_dir_all(cpu_root)?
+        std.sys.Fs.make_dir_all(run_dir)?
+
+        let cg = cg_new(cg_root, "/app.slice")
+        let enf = enf_new(cg, "$run_dir/state.json")
+        let topo = Topology {
+            e_capacity: 383
+            p_capacity: 1024
+            cap: "35.06"
+        }
+        let ctl = ctrl_new(cg, proc_new(proc_root), move enf, .Some(move topo), run_dir)
+        let daemon = daemon_open(move ctl, "hyprland", "$root/nope", cpu_root)?
+        defer daemon_cleanup(mut daemon)
+
+        daemon.ppd_owner = .Some(":1.42")
+        daemon_set_ppd(mut daemon, .Some("balanced"))
+        assert daemon.ctl.profile == "balanced"
+
+        // 1. Wrong sender (unicast spoof from another peer) -> ignored
+        daemon_handle_dbus_message(mut daemon, dt_build_ppd_signal(":1.999", DBUS_PPD_DEST, "power-saver"))
+        assert daemon.ctl.profile == "balanced"
+
+        // 2. Wrong interface name in body -> ignored
+        daemon_handle_dbus_message(mut daemon, dt_build_ppd_signal(":1.42", "org.evil.Fake", "power-saver"))
+        assert daemon.ctl.profile == "balanced"
+
+        // 3. Empty profile value -> ignored
+        daemon_handle_dbus_message(mut daemon, dt_build_ppd_signal(":1.42", DBUS_PPD_DEST, ""))
+        assert daemon.ctl.profile == "balanced"
+
+        // 4. Legitimate sender + interface + value -> accepted
+        daemon_handle_dbus_message(mut daemon, dt_build_ppd_signal(":1.42", DBUS_PPD_DEST, "power-saver"))
+        assert daemon.ctl.profile == "power-saver"
+    }
+}

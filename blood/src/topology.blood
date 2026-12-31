@@ -1,0 +1,793 @@
+// CPU topology discovery, power profile normalization, and policy constants.
+
+pub const TOPO_DEFAULT_CPU_ROOT: str = "/sys/devices/system/cpu"
+pub const TOPO_DEFAULT_PLATFORM_PROFILE: str = "/sys/class/platform-profile/*/profile"
+pub const TOPO_DEFAULT_POWER_SUPPLY: str = "/sys/class/power_supply"
+
+pub const TOPO_NO_CAP: str = "max"
+pub const TOPO_WEIGHT_DEFAULT: str = "100"
+pub const TOPO_WEIGHT_VISIBLE: str = "200"
+pub const TOPO_WEIGHT_HIDDEN: str = "25"
+
+// Cap at 15/16 of an E core, so rounding can never land above its capacity
+// (`util_fits_cpu()` treats a task as fitting the core when `uclamp.max <= capacity`).
+pub const TOPO_CAP_NUM: u32 = 15
+pub const TOPO_CAP_DEN: u32 = 16
+
+// One pegged thread can never show more than 1.0 cores, so "a full E core" has
+// to be detected a little below that.
+pub const TOPO_ENTER_CORES: f64 = 0.85
+pub const TOPO_ENTER_HOLD_S: f64 = 2.0
+
+// The same work needs only E/P of the CPU time once it runs on a P core. The
+// exit threshold is scaled by that ratio (times this margin), or a promoted app
+// would look idle at once and flip between the two states forever.
+pub const TOPO_EXIT_MARGIN: f64 = 0.6
+pub const TOPO_EXIT_HOLD_S: f64 = 3.0
+pub const TOPO_TICK_S: u64 = 1
+
+// Longest interval one sample may count for (a stalled loop is not evidence).
+pub const TOPO_MAX_CREDIT_S: f64 = 1.5
+pub const TOPO_HOLD_EPSILON_S: f64 = 0.05
+
+pub const TOPO_PERFORMANCE: str = "performance"
+pub const TOPO_BALANCED: str = "balanced"
+pub const TOPO_POWER_SAVER: str = "power-saver"
+
+pub const TOPO_VISIBLE: str = "visible"
+pub const TOPO_AUDIO: str = "audio"
+pub const TOPO_PROMOTED: str = "promoted"
+pub const TOPO_CAPPED: str = "capped"
+
+/// Asymmetric CPU capacity description and derived `cpu.uclamp.max` percentage string.
+@derive(Eq, Show)
+pub struct Topology {
+    pub e_capacity: u32
+    pub p_capacity: u32
+    pub cap: str
+}
+
+/// Dynamically discovered online E-core and P-core CPU ID lists (sorted ascending),
+/// plus shared-L2 / frequency-domain P-core clusters (`p_clusters`).
+@derive(Eq, Show)
+pub struct CpuMasks {
+    pub e_cpus: Vec<u32>
+    pub p_cpus: Vec<u32>
+    pub all_cpus: Vec<u32>
+    pub p_clusters: Vec<Vec<u32>>
+    pub e_capacity: u32
+}
+
+/// Normalize a power profile name; unknown or missing profiles get no caps (`performance`).
+pub fn topo_normalize_profile(name: Option<str>) -> str {
+    let .Some(raw) = name else { return TOPO_PERFORMANCE }
+    let trimmed = raw.trim()
+    if trimmed == "balanced" {
+        return TOPO_BALANCED
+    }
+    if trimmed == "power-saver" || trimmed == "low-power" {
+        return TOPO_POWER_SAVER
+    }
+    TOPO_PERFORMANCE
+}
+
+/// Format the `cpu.uclamp.max` percentage string for a given E-core capacity.
+pub fn topo_format_cap(e_capacity: u32) -> str {
+    let util: u64 = e_capacity.to_u64() * TOPO_CAP_NUM.to_u64() / TOPO_CAP_DEN.to_u64()
+    std.text.fmt_f64_fixed_ties_even(util.to_f64() * 100.0 / 1024.0, 2)
+}
+
+/// Return true if `capacity` corresponds to a performance (P) core rather than an efficiency (E) core.
+priv fn topo_is_p_core(topo: Topology, capacity: u32) -> bool {
+    capacity > topo.e_capacity
+}
+
+/// Read `scaling_max_freq` (kHz) for `cpu_name` (e.g. `"cpu0"`) under `cpu_root`, if available.
+priv fn topo_scaling_max_freq(cpu_root: str, cpu_name: str) -> Option<u64> needs { std.sys.Fs } {
+    let cpu_dir = std.path.join_in(std.path.host_flavor(), cpu_root, cpu_name)
+    let cpufreq_dir = std.path.join_in(std.path.host_flavor(), cpu_dir, "cpufreq")
+    let path = std.path.join_in(std.path.host_flavor(), cpufreq_dir, "scaling_max_freq")
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None
+    }
+    let val: u64 = try {
+        std.num.parse_u64(text.trim())?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    .Some(val)
+}
+
+/// Read a `platform_profile` sysfs file and return its trimmed raw value, if readable.
+priv fn topo_read_platform_profile(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None
+    }
+    .Some(text.trim())
+}
+
+/// Read a `platform_profile` sysfs file and map it to a normalized profile name.
+priv fn topo_read_platform_profile_normalized(path: str) -> str needs { std.sys.Fs } {
+    topo_normalize_profile(topo_read_platform_profile(path))
+}
+
+priv fn topo_is_cpu_dir(name: str) -> bool {
+    if !name.starts_with("cpu") || name.len() <= 3 {
+        return false
+    }
+    std.text.is_ascii_digit(name.byte(3))
+}
+
+priv fn topo_parse_cpu_id(name: str) -> Option<u32> {
+    if !name.starts_with("cpu") || name.len() <= 3 {
+        return .None
+    }
+    let tail: view str = name[3..]
+    for i in 0..tail.len() {
+        if !std.text.is_ascii_digit(tail.byte(i)) {
+            return .None
+        }
+    }
+    try {
+        .Some(std.num.parse_u32(tail)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+priv fn topo_read_u64_file(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None
+    }
+    try {
+        .Some(std.num.parse_u64(text.trim())?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+priv fn topo_cpu_is_online(cpu_dir: str) -> bool needs { std.sys.Fs } {
+    let path = std.path.join_in(std.path.host_flavor(), cpu_dir, "online")
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return true
+    }
+    text.trim() != "0"
+}
+
+@derive(Copy)
+priv struct CpuScore {
+    cpu: u32
+    score: u64
+}
+
+priv fn topo_read_i64_file(path: str) -> Option<i64> needs { std.sys.Fs } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None
+    }
+    try {
+        .Some(std.num.parse_i64(text.trim())?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+priv fn topo_sort_dedup_u32(mut v: Vec<u32>) {
+    v.sort()
+    let out: Vec<u32> = Vec.with_capacity(v.len())
+    for c in v {
+        if out.is_empty() || out[out.len() - 1] != c {
+            out.push(c)
+        }
+    }
+    v = move out
+}
+
+priv fn topo_vec_u32_eq(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Parse a Linux sysfs CPU list (`"0,5-8\n"`, `"9-13"`, or space-separated `"0 5 6 7 8"`),
+/// returning sorted unique CPU IDs. Returns empty on malformed input.
+pub fn topo_parse_cpu_list(raw: str) -> Vec<u32> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return []
+    }
+    let out: Vec<u32> = []
+    let n = trimmed.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (trimmed.byte(i) == ',' || std.text.is_ascii_space(trimmed.byte(i))) {
+            i += 1
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n && trimmed.byte(i) != ',' && !std.text.is_ascii_space(trimmed.byte(i)) {
+            i += 1
+        }
+        let tok: view str = trimmed[start..i]
+        let dash_res: Result<u64, NotFound> = try tok.find("-")
+        if dash_res is .Ok(dpos) {
+            let lo_s: view str = tok[0..dpos]
+            let hi_s: view str = tok[dpos + 1..]
+            let lo: u32 = try {
+                std.num.parse_u32(lo_s)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => return []
+            }
+            let hi: u32 = try {
+                std.num.parse_u32(hi_s)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => return []
+            }
+            if hi < lo || (hi - lo) >= 4096 {
+                return []
+            }
+            for c in lo..=hi {
+                out.push(c)
+            }
+        } else {
+            let single: u32 = try {
+                std.num.parse_u32(tok)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => return []
+            }
+            out.push(single)
+        }
+    }
+    topo_sort_dedup_u32(mut out)
+    out
+}
+
+priv fn topo_cluster_max_score(cl: [u32], scores: Map<u32, u64>) -> u64 {
+    let best: u64 = 0
+    for c in cl {
+        let s = scores.lookup(c) ?? 0
+        if s > best {
+            best = s
+        }
+    }
+    best
+}
+
+priv fn topo_cluster_is_single_smt_core(cl: [u32], smt_siblings: Map<u32, Vec<u32>>) -> bool {
+    if cl.is_empty() {
+        return true
+    }
+    let .Some(sibs) = smt_siblings.get_view(cl[0]) else {
+        return false
+    }
+    for c in cl {
+        if !sibs.contains(c) {
+            return false
+        }
+    }
+    true
+}
+
+/// Filter, deduplicate, sort by descending core performance tier (then ascending CPU ID),
+/// and validate a candidate P-core cluster partition.
+/// Rejects overlapping, incomplete, private-L2 singleton, or pure-SMT-sibling-pair partitions
+/// when `|p_cpus| >= 2`.
+priv fn topo_validate_p_clusters(
+    p_cpus: [u32],
+    move raw_clusters: Vec<Vec<u32>>,
+    scores: Map<u32, u64>,
+    smt_siblings: Map<u32, Vec<u32>>,
+) -> Option<Vec<Vec<u32>>> {
+    if p_cpus.is_empty() {
+        return .None
+    }
+    let p_set: Set<u32> = Set.new()
+    for c in p_cpus {
+        p_set.insert(c)
+    }
+
+    let unique: Vec<Vec<u32>> = []
+    for cl in move raw_clusters {
+        let filtered: Vec<u32> = []
+        for c in cl {
+            if p_set.contains(c) {
+                filtered.push(c)
+            }
+        }
+        if filtered.is_empty() {
+            continue
+        }
+        topo_sort_dedup_u32(mut filtered)
+        let dup = for ex in unique {
+            if topo_vec_u32_eq(ex.view_of(), filtered.view_of()) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !dup {
+            unique.push(move filtered)
+        }
+    }
+
+    if unique.is_empty() {
+        return .None
+    }
+
+    // Order fastest performance tier first (fixes 3-tier big.MIDDLE.LITTLE),
+    // breaking ties by ascending first CPU ID (yields [[0,5-8], [9-13]] on M4 Max).
+    unique.sort_by { a, b =>
+        let sa = topo_cluster_max_score(a.view_of(), scores)
+        let sb = topo_cluster_max_score(b.view_of(), scores)
+        if sa != sb {
+            sb.cmp(sa)
+        } else {
+            a[0].cmp(b[0])
+        }
+    }
+
+    let covered: Set<u32> = Set.new()
+    let max_len: u64 = 0
+    let all_single_smt_core = !smt_siblings.is_empty()
+    for cl in unique {
+        if cl.len() > max_len {
+            max_len = cl.len()
+        }
+        if all_single_smt_core && !topo_cluster_is_single_smt_core(cl.view_of(), smt_siblings) {
+            all_single_smt_core = false
+        }
+        for c in cl {
+            if covered.contains(c) {
+                // Overlapping clusters -> invalid partition.
+                return .None
+            }
+            covered.insert(c)
+        }
+    }
+    if covered.len() != p_set.len() {
+        return .None
+    }
+    // Private-L2 / per-core-SMT guard: if every P-cluster is a single physical core
+    // (1 CPU or 1 SMT sibling pair) while >= 2 distinct clusters exist, reject so
+    // discovery falls through to cpufreq policy / cluster_id / flat fallback.
+    if p_cpus.len() >= 2 && (max_len < 2 || (unique.len() >= 2 && all_single_smt_core)) {
+        return .None
+    }
+    .Some(move unique)
+}
+
+priv fn topo_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+}
+
+/// Discover P-core clusters from sysfs (fastest tier first, then ascending CPU ID):
+/// 1. `cpuN/cache/index2/shared_cpu_list` (shared L2 cluster on Apple Silicon)
+/// 2. `cpufreq/policy*/affected_cpus` (DVFS cluster fallback)
+/// 3. `cpuN/topology/cluster_id` (kernel topology cluster ID fallback)
+/// Falls back to a single flat `[p_cpus]` cluster on single-P-cluster or unknown layouts.
+priv fn topo_discover_p_clusters(
+    cpu_root: str,
+    p_cpus: [u32],
+    scores: Map<u32, u64>,
+) -> Vec<Vec<u32>> needs { std.sys.Fs } {
+    if p_cpus.is_empty() {
+        return []
+    }
+    let flavor = std.path.host_flavor()
+
+    // Read SMT thread siblings per P-core so private-L2 SMT sibling pairs are not mistaken for clusters.
+    let smt_siblings: Map<u32, Vec<u32>> = Map.new()
+    for c in p_cpus {
+        let cpu_dir = std.path.join_in(flavor, cpu_root, "cpu$c")
+        let topo_dir = std.path.join_in(flavor, cpu_dir, "topology")
+        let sib_path = std.path.join_in(flavor, topo_dir, "thread_siblings_list")
+        if topo_read_text_opt(sib_path) is .Some(text) {
+            let parsed = topo_parse_cpu_list(text)
+            if !parsed.is_empty() {
+                smt_siblings.insert(c, move parsed)
+            }
+        }
+    }
+
+    // Priority 1: cache/index2/shared_cpu_list
+    let l2_cands: Vec<Vec<u32>> = []
+    for c in p_cpus {
+        let cpu_dir = std.path.join_in(flavor, cpu_root, "cpu$c")
+        let cache_dir = std.path.join_in(flavor, cpu_dir, "cache")
+        let idx2_dir = std.path.join_in(flavor, cache_dir, "index2")
+        let list_path = std.path.join_in(flavor, idx2_dir, "shared_cpu_list")
+        if topo_read_text_opt(list_path) is .Some(text) {
+            let parsed = topo_parse_cpu_list(text)
+            if !parsed.is_empty() {
+                l2_cands.push(move parsed)
+            }
+        }
+    }
+    if topo_validate_p_clusters(p_cpus, move l2_cands, scores, smt_siblings) is .Some(valid) {
+        return valid
+    }
+
+    // Priority 2: cpufreq/policy*/affected_cpus
+    let cpufreq_dir = std.path.join_in(flavor, cpu_root, "cpufreq")
+    if (try std.sys.Fs.list(cpufreq_dir)) is .Ok(entries) {
+        let pol_cands: Vec<Vec<u32>> = []
+        for entry in entries {
+            if !entry.name.starts_with("policy") {
+                continue
+            }
+            let pol_dir = std.path.join_in(flavor, cpufreq_dir, entry.name)
+            let aff_path = std.path.join_in(flavor, pol_dir, "affected_cpus")
+            if topo_read_text_opt(aff_path) is .Some(text) {
+                let parsed = topo_parse_cpu_list(text)
+                if !parsed.is_empty() {
+                    pol_cands.push(move parsed)
+                }
+            }
+        }
+        if topo_validate_p_clusters(p_cpus, move pol_cands, scores, smt_siblings) is .Some(valid) {
+            return valid
+        }
+    }
+
+    // Priority 3: cpuN/topology/cluster_id
+    let by_cid: Map<i64, Vec<u32>> = Map.new()
+    for c in p_cpus {
+        let cpu_dir = std.path.join_in(flavor, cpu_root, "cpu$c")
+        let topo_dir = std.path.join_in(flavor, cpu_dir, "topology")
+        let cid_path = std.path.join_in(flavor, topo_dir, "cluster_id")
+        if topo_read_i64_file(cid_path) is .Some(cid) && cid >= 0 {
+            let group: Vec<u32> = match by_cid.remove(cid) {
+                .Some(existing) => move existing
+                .None => []
+            }
+            group.push(c)
+            by_cid.insert(cid, move group)
+        }
+    }
+    if !by_cid.is_empty() {
+        let cid_cands: Vec<Vec<u32>> = []
+        let cid_entries = by_cid.into_entries()
+        for pair in move cid_entries {
+            cid_cands.push(move pair.1)
+        }
+        if topo_validate_p_clusters(p_cpus, move cid_cands, scores, smt_siblings) is .Some(valid) {
+            return valid
+        }
+    }
+
+    // Fallback: single flat P-core cluster.
+    let flat: Vec<u32> = Vec.with_capacity(p_cpus.len())
+    for c in p_cpus {
+        flat.push(c)
+    }
+    [move flat]
+}
+
+/// Return `true` if `masks` exposes at least two distinct P-core clusters.
+pub fn topo_has_multi_p_clusters(masks: CpuMasks) -> bool {
+    masks.p_clusters.len() >= 2
+}
+
+/// Primary P-cluster CPUs (`P0`: `[0,5,6,7,8]` on M4 Max), or flat `p_cpus` on single-cluster chips.
+pub fn topo_p_primary_cpus(masks: CpuMasks) -> Vec<u32> {
+    if masks.p_clusters.len() >= 2 {
+        return masks.p_clusters[0].clone()
+    }
+    masks.p_cpus.clone()
+}
+
+/// Worker P-cluster CPUs (`P1`: `[9,10,11,12,13]` on M4 Max; union of `p_clusters[1..]` on >2 clusters),
+/// or flat `p_cpus` on single-cluster chips.
+pub fn topo_p_worker_cpus(masks: CpuMasks) -> Vec<u32> {
+    if masks.p_clusters.len() >= 2 {
+        let out: Vec<u32> = []
+        for idx in 1..masks.p_clusters.len() {
+            for c in masks.p_clusters[idx] {
+                out.push(c)
+            }
+        }
+        topo_sort_dedup_u32(mut out)
+        return out
+    }
+    masks.p_cpus.clone()
+}
+
+/// Compute the worker `uclamp.min` floor cleanly above E-core capacity (at least 420,
+/// and `e_capacity + 64` clamped to `<= 1024`; on M4 Max `e_capacity = 383` -> `447`).
+pub fn topo_worker_uclamp_min(masks: CpuMasks) -> u32 {
+    let floor: u32 = 420
+    let cand: u32 = if masks.e_capacity > 0 {
+        let boosted: u64 = masks.e_capacity.to_u64() + 64
+        if boosted > 1024 { 1024u32 } else { boosted.to_u32() }
+    } else {
+        floor
+    }
+    if cand < floor { floor } else { cand }
+}
+
+/// Return `true` when external AC/USB-PD power is online (or on desktops with no battery/supply).
+/// `Mains` takes priority when present; USB-C PD (`USB`, `USB_PD`, `USB_C`, `USB_PD_DRP`) is used
+/// when no `Mains` supply exists; battery status (`Charging`/`Full`) breaks ties if neither exists.
+pub fn topo_is_ac_online(power_supply_root: str) -> bool needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(power_supply_root)?
+    } catch {
+        std.sys.IoError { .. } => return true
+    }
+    let flavor = std.path.host_flavor()
+    let saw_mains = false
+    let mains_online = false
+    let saw_usb = false
+    let usb_online = false
+    let saw_battery = false
+    let bat_charging = false
+    for entry in entries {
+        let dir = std.path.join_in(flavor, power_supply_root, entry.name)
+        let type_path = std.path.join_in(flavor, dir, "type")
+        let ptype_raw: str = try {
+            std.sys.Fs.read_text(type_path)?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => continue
+        }
+        let ptype = ptype_raw.trim()
+        if ptype == "Mains" {
+            saw_mains = true
+            let online_path = std.path.join_in(flavor, dir, "online")
+            if topo_read_text_opt(online_path) is .Some(on_text) {
+                if on_text.trim() == "1" {
+                    mains_online = true
+                }
+            }
+        } else if ptype == "USB" || ptype == "USB_PD" || ptype == "USB_C" || ptype == "USB_PD_DRP" {
+            saw_usb = true
+            let online_path = std.path.join_in(flavor, dir, "online")
+            if topo_read_text_opt(online_path) is .Some(on_text) {
+                if on_text.trim() == "1" {
+                    usb_online = true
+                }
+            }
+        } else if ptype == "Battery" {
+            saw_battery = true
+            let status_path = std.path.join_in(flavor, dir, "status")
+            if topo_read_text_opt(status_path) is .Some(st_text) {
+                let st = st_text.trim()
+                if st == "Charging" || st == "Full" || st == "Not charging" {
+                    bat_charging = true
+                }
+            }
+        }
+    }
+    if saw_mains {
+        return mains_online
+    }
+    if saw_usb && saw_battery {
+        return usb_online || bat_charging
+    }
+    if saw_usb {
+        return usb_online
+    }
+    if saw_battery {
+        return bat_charging
+    }
+    true
+}
+
+priv fn topo_partition_masks(scores: [CpuScore], is_capacity: bool) -> Option<CpuMasks> {
+    if scores.len() < 2 {
+        return .None
+    }
+    let min_v: u64 = scores[0].score
+    let max_v: u64 = scores[0].score
+    for item in scores {
+        if item.score < min_v {
+            min_v = item.score
+        }
+        if item.score > max_v {
+            max_v = item.score
+        }
+    }
+    if min_v == 0 || min_v >= max_v {
+        return .None
+    }
+
+    let e_cpus: Vec<u32> = []
+    let p_cpus: Vec<u32> = []
+    let all_cpus: Vec<u32> = Vec.with_capacity(scores.len())
+    for item in scores {
+        all_cpus.push(item.cpu)
+        if item.score == min_v {
+            e_cpus.push(item.cpu)
+        } else {
+            p_cpus.push(item.cpu)
+        }
+    }
+    if e_cpus.is_empty() || p_cpus.is_empty() {
+        return .None
+    }
+    e_cpus.sort()
+    p_cpus.sort()
+    all_cpus.sort()
+    let flat_p = p_cpus.clone()
+    let e_cap: u32 = if is_capacity && min_v <= 1024 {
+        min_v.to_u32()
+    } else {
+        // Estimate E-core capacity proportionally when only max_freq is available.
+        let est = (min_v * 1024) / max_v
+        if est < 1 { 1u32 } else if est > 1023 { 1023u32 } else { est.to_u32() }
+    }
+    .Some(CpuMasks {
+        e_cpus: move e_cpus
+        p_cpus: move p_cpus
+        all_cpus: move all_cpus
+        p_clusters: [move flat_p]
+        e_capacity: e_cap
+    })
+}
+
+/// Dynamically discover online E-core and P-core CPU ID lists and P-core clusters from sysfs
+/// (`cpu_capacity`, falling back to `cpufreq/cpuinfo_max_freq` or `scaling_max_freq`).
+/// Returns `.None` on symmetric CPUs.
+pub fn topo_read_cpu_masks(cpu_root: str) -> Option<CpuMasks> needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(cpu_root)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+
+    let cap_scores: Vec<CpuScore> = []
+    let freq_scores: Vec<CpuScore> = []
+    let flavor = std.path.host_flavor()
+
+    for entry in entries {
+        let .Some(cpu_id) = topo_parse_cpu_id(entry.name) else { continue }
+        let cpu_dir = std.path.join_in(flavor, cpu_root, entry.name)
+        if !topo_cpu_is_online(cpu_dir) {
+            continue
+        }
+        let cap_path = std.path.join_in(flavor, cpu_dir, "cpu_capacity")
+        if topo_read_u64_file(cap_path) is .Some(cap) && cap > 0 {
+            cap_scores.push(CpuScore { cpu: cpu_id, score: cap })
+        }
+        let cpufreq_dir = std.path.join_in(flavor, cpu_dir, "cpufreq")
+        let max_freq_path = std.path.join_in(flavor, cpufreq_dir, "cpuinfo_max_freq")
+        let freq_opt: Option<u64> = match topo_read_u64_file(max_freq_path) {
+            .Some(f) if f > 0 => .Some(f)
+            _ => topo_read_u64_file(std.path.join_in(flavor, cpufreq_dir, "scaling_max_freq"))
+        }
+        if freq_opt is .Some(freq) && freq > 0 {
+            freq_scores.push(CpuScore { cpu: cpu_id, score: freq })
+        }
+    }
+
+    let score_map: Map<u32, u64> = Map.new()
+    let base_opt: Option<CpuMasks> = if cap_scores.len() >= 2 {
+        for item in cap_scores {
+            score_map.insert(item.cpu, item.score)
+        }
+        topo_partition_masks(cap_scores.view_of(), true)
+    } else if freq_scores.len() >= 2 {
+        for item in freq_scores {
+            score_map.insert(item.cpu, item.score)
+        }
+        topo_partition_masks(freq_scores.view_of(), false)
+    } else {
+        .None
+    }
+
+    let .Some(masks) = move base_opt else { return .None }
+    let p_clusters = topo_discover_p_clusters(cpu_root, masks.p_cpus.view_of(), score_map)
+    masks.p_clusters = move p_clusters
+    .Some(move masks)
+}
+
+/// Return the asymmetric `Topology`, or `.None` when all CPUs have equal capacity (nothing to steer).
+pub fn topo_read(cpu_root: str) -> Option<Topology> needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(cpu_root)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+
+    let min_cap: Option<i64> = .None
+    let max_cap: Option<i64> = .None
+    let flavor = std.path.host_flavor()
+
+    for entry in entries {
+        if !topo_is_cpu_dir(entry.name) {
+            continue
+        }
+        let cpu_dir = std.path.join_in(flavor, cpu_root, entry.name)
+        let cap_path = std.path.join_in(flavor, cpu_dir, "cpu_capacity")
+        let text: str = try {
+            std.sys.Fs.read_text(cap_path)?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => continue
+        }
+        let cap: i64 = try {
+            std.num.parse_i64(text.trim())?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => continue
+        }
+        min_cap = match min_cap {
+            .Some(m) => if cap < m { .Some(cap) } else { .Some(m) }
+            .None => .Some(cap)
+        }
+        max_cap = match max_cap {
+            .Some(m) => if cap > m { .Some(cap) } else { .Some(m) }
+            .None => .Some(cap)
+        }
+    }
+
+    let .Some(lo) = min_cap else { return .None }
+    let .Some(hi) = max_cap else { return .None }
+    if lo <= 0 || lo >= hi {
+        return .None
+    }
+    if lo > std.u32.MAX.to_i64() || hi > std.u32.MAX.to_i64() {
+        return .None
+    }
+    let e_capacity: u32 = lo.to_u32()
+    let p_capacity: u32 = hi.to_u32()
+    .Some(Topology {
+        e_capacity: e_capacity
+        p_capacity: p_capacity
+        cap: topo_format_cap(e_capacity)
+    })
+}
+
+/// Governors that keep energy-aware scheduling off (EAS requires `schedutil`), sorted and unique.
+pub fn topo_eas_blockers(cpu_root: str) -> Vec<str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let cpufreq = std.path.join_in(flavor, cpu_root, "cpufreq")
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(cpufreq)?
+    } catch {
+        std.sys.IoError { .. } => return []
+    }
+
+    let found: Set<str> = Set.new()
+    for entry in entries {
+        if !entry.name.starts_with("policy") {
+            continue
+        }
+        let pol_dir = std.path.join_in(flavor, cpufreq, entry.name)
+        let gov_path = std.path.join_in(flavor, pol_dir, "scaling_governor")
+        let text: str = try {
+            std.sys.Fs.read_text(gov_path)?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => continue
+        }
+        let gov = text.trim()
+        if gov != "schedutil" {
+            found.insert(move gov)
+        }
+    }
+
+    let out: Vec<str> = []
+    for g in found.items_view() {
+        out.push(g.clone())
+    }
+    out.sort()
+    out
+}

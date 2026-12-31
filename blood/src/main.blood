@@ -1,0 +1,421 @@
+// CLI entry point for `aurora-focus` (byte-for-byte parity with Rust `src/main.rs`).
+
+priv const CLI_DIR_MODE: u32 = 448 // 0o700
+priv const CLI_EWOULDBLOCK: i32 = 11
+
+@derive(Copy, Eq, Show)
+priv enum Subcommand {
+    Run
+    Reset
+    Status
+    Plan
+}
+
+priv struct CliArgs {
+    command: Subcommand
+    backend: str
+    profile: str
+    app_slice: Option<str>
+    app_prefix: Option<str>
+    proc_root: str
+    cpu_root: str
+    platform_profile: str
+    runtime_dir: str
+}
+
+priv enum ParseOutcome {
+    Args(CliArgs)
+    Help
+    Error(str)
+}
+
+priv fn cli_default_runtime_dir() -> str needs { AfSys, std.sys.Env } {
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(dir) && !dir.is_empty() {
+        return dir
+    }
+    let uid = AfSys.getuid()
+    "/run/user/$uid"
+}
+
+priv fn cli_backend_list() -> str {
+    let items: Vec<str> = ["auto"]
+    for name in move reg_backend_names() {
+        items.push(move name)
+    }
+    std.text.join(items, ",")
+}
+
+priv fn cli_write_stdout(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(s)
+}
+
+priv fn cli_print_help() needs { std.sys.Stdio } {
+    let bl = cli_backend_list()
+    let text = "usage: aurora-focus [-h] [--backend {$bl}] [--profile PROFILE]\n"
+    text.push("                    {run,reset,status,plan}\n")
+    text.push("\n")
+    text.push("Keep apps that are not on screen on the efficiency cores.\n")
+    text.push("\n")
+    text.push("positional arguments:\n")
+    text.push("  {run,reset,status,plan}\n")
+    text.push("\n")
+    text.push("options:\n")
+    text.push("  -h, --help            show this help message and exit\n")
+    text.push("  --backend {$bl}\n")
+    text.push("                        where to learn which windows are on screen (default: detect)\n")
+    text.push("  --profile PROFILE     profile to assume (plan only)\n")
+    cli_write_stdout(text)
+}
+
+priv fn cli_parse_args(raw: [str], default_runtime: str) -> ParseOutcome {
+    let command: Option<Subcommand> = .None
+    let backend: str = "auto"
+    let profile: str = TOPO_BALANCED
+    let app_slice: Option<str> = .None
+    let app_prefix: Option<str> = .None
+    let proc_root: str = PROC_DEFAULT_ROOT
+    let cpu_root: str = TOPO_DEFAULT_CPU_ROOT
+    let platform_profile: str = TOPO_DEFAULT_PLATFORM_PROFILE
+    let runtime_dir: str = default_runtime.clone()
+    let valid_backends = reg_backend_names()
+
+    let i: u64 = 0
+    while i < raw.len() {
+        let arg = raw[i]
+        if arg == "-h" || arg == "--help" {
+            return .Help
+        }
+        if arg.starts_with("--") {
+            let rest: view str = arg[2..]
+            let flag: str = ""
+            let val: str = ""
+            let eq_res = try rest.find("=")
+            if eq_res is .Ok(eq_idx) {
+                let f_view: view str = rest[0..eq_idx]
+                let v_view: view str = rest[eq_idx + 1..]
+                flag = f_view.to_owned()
+                val = v_view.to_owned()
+            } else {
+                i += 1
+                if i >= raw.len() {
+                    return .Error("argument --$rest: expected one argument")
+                }
+                flag = rest.to_owned()
+                val = raw[i].clone()
+            }
+
+            if flag == "backend" {
+                if val != "auto" && !valid_backends.contains(val) {
+                    return .Error("argument --backend: invalid choice: '$val'")
+                }
+                backend = move val
+            } else if flag == "profile" {
+                profile = move val
+            } else if flag == "app-slice" {
+                app_slice = .Some(move val)
+            } else if flag == "app-prefix" {
+                app_prefix = .Some(move val)
+            } else if flag == "proc-root" {
+                proc_root = move val
+            } else if flag == "cpu-root" {
+                cpu_root = move val
+            } else if flag == "platform-profile" {
+                platform_profile = move val
+            } else if flag == "runtime-dir" {
+                runtime_dir = move val
+            } else {
+                return .Error("unrecognized argument: --$flag")
+            }
+        } else if arg.starts_with("-") {
+            return .Error("unrecognized argument: $arg")
+        } else if command.is_none() {
+            if arg == "run" {
+                command = .Some(.Run)
+            } else if arg == "reset" {
+                command = .Some(.Reset)
+            } else if arg == "status" {
+                command = .Some(.Status)
+            } else if arg == "plan" {
+                command = .Some(.Plan)
+            } else {
+                return .Error("argument command: invalid choice: '$arg' (choose from 'run', 'reset', 'status', 'plan')")
+            }
+        } else {
+            return .Error("unrecognized argument: $arg")
+        }
+        i += 1
+    }
+
+    let .Some(cmd) = command else {
+        return .Error("the following arguments are required: command")
+    }
+
+    .Args(CliArgs {
+        command: cmd
+        backend: move backend
+        profile: move profile
+        app_slice: move app_slice
+        app_prefix: move app_prefix
+        proc_root: move proc_root
+        cpu_root: move cpu_root
+        platform_profile: move platform_profile
+        runtime_dir: move runtime_dir
+    })
+}
+
+priv fn cli_lock_instance(state_path: str) -> Result<Option<i32>, str> needs { AfSys } {
+    let lock_path = "$state_path.lock"
+    let rc = AfSys.flock_open(lock_path)
+    if rc >= 0 {
+        return .Ok(.Some(rc))
+    }
+    if -rc == CLI_EWOULDBLOCK {
+        return .Ok(.None)
+    }
+    .Err("errno ${-rc}")
+}
+
+priv fn cli_cmd_run(
+    args: CliArgs,
+    cg: Cgroups,
+    state_path: str,
+) -> u8 needs { AfSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let lock_fd = match cli_lock_instance(state_path) {
+        .Ok(.Some(fd)) => fd
+        .Ok(.None) => {
+            daemon_log("already running")
+            return 1
+        }
+        .Err(e) => {
+            daemon_log("cannot lock $state_path.lock: $e")
+            return 1
+        }
+    }
+    defer {
+        let _ = AfSys.fd_close(lock_fd)
+    }
+
+    if !cg_has_uclamp_max(cg) {
+        daemon_log("${cg.root}: no cpu.uclamp.max (kernel needs CONFIG_UCLAMP_TASK_GROUP)")
+        return 1
+    }
+
+    let topology = topo_read(args.cpu_root)
+    if topology.is_none() {
+        daemon_log("all CPUs have the same capacity: nothing to do")
+    }
+    let cpu_masks = topo_read_cpu_masks(args.cpu_root)
+
+    let enforcer = enf_new(cg, state_path)
+    let _ = enf_recover(mut enforcer)
+    backend_clean_up(args.runtime_dir)
+
+    let ctl = ctrl_new(
+        cg,
+        proc_new(args.proc_root),
+        move enforcer,
+        topology,
+        args.runtime_dir,
+    )
+    ctrl_release(mut ctl)
+    if enf_sink_take_fatal_error(mut ctl.enforcer).is_some() {
+        return 1
+    }
+
+    match try daemon_open(move ctl, args.backend, args.platform_profile, args.cpu_root) {
+        .Ok(d) => {
+            let daemon = move d
+            daemon_set_cpu_masks(mut daemon, move cpu_masks)
+            daemon_run(mut daemon)
+        }
+        .Err(e) => {
+            daemon_log("failed to start daemon: ${e.display()}")
+            1
+        }
+    }
+}
+
+priv fn cli_cmd_reset(
+    args: CliArgs,
+    cg: Cgroups,
+    state_path: str,
+) -> u8 needs { AfSys, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let lock_fd = match cli_lock_instance(state_path) {
+        .Ok(.Some(fd)) => fd
+        .Ok(.None) => {
+            daemon_log("the daemon is running; stop it instead")
+            return 1
+        }
+        .Err(e) => {
+            daemon_log("cannot lock $state_path.lock: $e")
+            return 1
+        }
+    }
+    defer {
+        let _ = AfSys.fd_close(lock_fd)
+    }
+
+    let enforcer = enf_new(cg, state_path)
+    let ok = enf_recover(mut enforcer)
+    backend_clean_up(args.runtime_dir)
+    if ok { 0 } else { 1 }
+}
+
+priv fn cli_cmd_status(
+    args: CliArgs,
+    cg: Cgroups,
+    state_path: str,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let text: str = try {
+        std.sys.Fs.read_text(state_path)?
+    } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => {
+            cli_write_stdout("not running\n")
+            return 3
+        }
+        std.sys.IoError { kind, .. } => {
+            daemon_log("cannot read $state_path: ${kind.message()}")
+            return 1
+        }
+        std.Malformed { .. } => {
+            daemon_log("unreadable state file $state_path: invalid utf-8")
+            return 1
+        }
+    }
+
+    let state = match try enf_state_decode(text) {
+        .Ok(s) => move s
+        .Err(e) => {
+            daemon_log("unreadable state file $state_path: ${e.format()}")
+            return 1
+        }
+    }
+
+    cli_write_stdout(ctrl_format_status(state, cg, args.cpu_root))
+    0
+}
+
+priv fn cli_cmd_plan(
+    args: CliArgs,
+    cg: Cgroups,
+) -> u8 needs { AfSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let ctl = ctrl_new_readonly(
+        cg,
+        proc_new(args.proc_root),
+        topo_read(args.cpu_root),
+        args.runtime_dir,
+    )
+    if ctl.topology.is_none() {
+        daemon_log("all CPUs have the same capacity: nothing to do")
+        return 1
+    }
+
+    let looked = daemon_look_once(args.backend, args.runtime_dir)
+    let .Some(name) = move looked.backend_name else {
+        return 1
+    }
+    let .Some(snap) = move looked.snap else {
+        return 1
+    }
+
+    let _ = ctrl_set_profile(mut ctl, .Some(args.profile.clone()))
+
+    let pw_out = match daemon_run_pw_dump_once(10_000) {
+        .Ok(b) => move b
+        .Err(e) => {
+            daemon_log(e)
+            return 1
+        }
+    }
+
+    let graph = audio_graph_new()
+    if (try audio_graph_feed(mut graph, pw_out.view_of())) is .Err(e) {
+        daemon_log("pw-dump invalid JSON: ${e.format()}")
+        return 1
+    }
+    ctrl_set_audio(mut ctl, .Some(audio_graph_active(graph)))
+
+    if ctrl_enforcing(ctl) {
+        ctrl_set_snapshot(mut ctl, snap.clone(), true)
+    }
+
+    cli_write_stdout(ctrl_format_plan(ctl, name, snap))
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    provide { AfSys } {
+        let raw_args = std.os.args()
+        let default_rt = cli_default_runtime_dir()
+
+        let args = match cli_parse_args(raw_args.view_of(), default_rt) {
+            .Help => {
+                cli_print_help()
+                return 0
+            }
+            .Error(msg) => {
+                std.sys.Stdio.eprintln("aurora-focus: error: $msg")
+                return 2
+            }
+            .Args(a) => move a
+        }
+
+        let cg = match args.app_slice {
+            .Some(slice) => {
+                let prefix = match args.app_prefix {
+                    .Some(p) => p.clone()
+                    .None => ""
+                }
+                cg_new(slice, prefix)
+            }
+            .None => cg_for_user(AfSys.getuid())
+        }
+
+        let state_dir = std.path.join_in(std.path.host_flavor(), args.runtime_dir, "aurora-focus")
+        if args.command == .Run || args.command == .Reset {
+            let mk_res = try std.sys.Fs.make_dir_all(state_dir)
+            if mk_res is .Err(e) {
+                daemon_log("cannot create $state_dir: ${e.kind.message()}")
+                return 1
+            }
+            let _ = AfSys.chmod_mode(state_dir, CLI_DIR_MODE)
+        }
+
+        let state_path = std.path.join_in(std.path.host_flavor(), state_dir, "state.json")
+        match args.command {
+            .Run => cli_cmd_run(args, cg, state_path)
+            .Reset => cli_cmd_reset(args, cg, state_path)
+            .Status => cli_cmd_status(args, cg, state_path)
+            .Plan => cli_cmd_plan(args, cg)
+        }
+    }
+}
+
+// --- CLI & Daemon unit tests -------------------------------------------------
+
+test "cli_parse_args variants" {
+    let a1: [str; 4] = ["run", "--backend", "sway", "--runtime-dir=/tmp/r"]
+    match cli_parse_args(a1, "/run/user/1000") {
+        .Args(a) => {
+            assert a.command == .Run
+            assert a.backend == "sway"
+            assert a.runtime_dir == "/tmp/r"
+        }
+        _ => assert false
+    }
+
+    let h1: [str; 1] = ["--help"]
+    assert cli_parse_args(h1, "/run/user/1000") is .Help
+
+    let h2: [str; 1] = ["-h"]
+    assert cli_parse_args(h2, "/run/user/1000") is .Help
+
+    let bad_b: [str; 3] = ["run", "--backend", "nope"]
+    assert cli_parse_args(bad_b, "/run/user/1000") is .Error(_)
+
+    let bad_cmd: [str; 1] = ["bogus"]
+    assert cli_parse_args(bad_cmd, "/run/user/1000") is .Error(_)
+
+    let empty: [str; 0] = []
+    assert cli_parse_args(empty, "/run/user/1000") is .Error(_)
+}

@@ -1,0 +1,1931 @@
+// Pure-Blood D-Bus 1.0 wire protocol client over non-blocking Unix domain sockets.
+//
+// Zero background threads: designed for single-threaded `epoll` event loops with
+// bounded blocking calls that buffer interleaved signals and incoming method calls
+// so no messages are ever lost.
+
+/// D-Bus message header flag: caller does not expect a reply.
+pub const DBUS_FLAG_NO_REPLY_EXPECTED: u8 = 0x01
+/// D-Bus message header flag: do not auto-start a service if it is not running.
+pub const DBUS_FLAG_NO_AUTO_START: u8 = 0x02
+
+/// Well-known bus daemon destination/interface/path constants.
+pub const DBUS_DEST: str = "org.freedesktop.DBus"
+pub const DBUS_PATH: str = "/org/freedesktop/DBus"
+pub const DBUS_IFACE: str = "org.freedesktop.DBus"
+
+/// Well-known power-profiles-daemon D-Bus constants.
+pub const DBUS_PPD_DEST: str = "org.freedesktop.UPower.PowerProfiles"
+pub const DBUS_PPD_PATH: str = "/org/freedesktop/UPower/PowerProfiles"
+pub const DBUS_PROPS_IFACE: str = "org.freedesktop.DBus.Properties"
+
+/// Default timeout in milliseconds for synchronous D-Bus setup and query calls.
+pub const DBUS_DEFAULT_TIMEOUT_MS: u64 = 2000
+
+priv const DBUS_MAX_MESSAGE_BYTES: u64 = 134_217_728
+priv const DBUS_MAX_HEADER_FIELDS_BYTES: u64 = 67_108_864
+priv const DBUS_MAX_NESTING_DEPTH: u64 = 64
+
+priv const DBUS_FIELD_PATH: u8 = 1
+priv const DBUS_FIELD_INTERFACE: u8 = 2
+priv const DBUS_FIELD_MEMBER: u8 = 3
+priv const DBUS_FIELD_ERROR_NAME: u8 = 4
+priv const DBUS_FIELD_REPLY_SERIAL: u8 = 5
+priv const DBUS_FIELD_DESTINATION: u8 = 6
+priv const DBUS_FIELD_SENDER: u8 = 7
+priv const DBUS_FIELD_SIGNATURE: u8 = 8
+
+priv const DBUS_EINTR: i64 = 4
+priv const DBUS_EAGAIN: i64 = 11
+priv const DBUS_ETIMEDOUT: i64 = 110
+priv const DBUS_MAX_POLL_MS: u64 = 2_147_483_647
+
+/// Wire byte order for a D-Bus message.
+@derive(Copy, Eq, Show)
+pub enum DbusEndian {
+    Little
+    Big
+}
+
+pub fn DbusEndian.from_byte(b: u8) -> DbusEndian fails { DbusError } {
+    if b == 'l' {
+        .Little
+    } else if b == 'B' {
+        .Big
+    } else {
+        fail DbusError.Protocol { detail: "invalid D-Bus endianness byte $b" }
+    }
+}
+
+pub fn DbusEndian.as_byte(e: DbusEndian) -> u8 {
+    match e {
+        .Little => 'l'
+        .Big => 'B'
+    }
+}
+
+/// D-Bus message type.
+@derive(Copy, Eq, Show)
+pub enum DbusMessageType {
+    MethodCall
+    MethodReturn
+    Error
+    Signal
+}
+
+pub fn DbusMessageType.from_byte(b: u8) -> DbusMessageType fails { DbusError } {
+    if b == 1 {
+        .MethodCall
+    } else if b == 2 {
+        .MethodReturn
+    } else if b == 3 {
+        .Error
+    } else if b == 4 {
+        .Signal
+    } else {
+        fail DbusError.Protocol { detail: "invalid D-Bus message type $b" }
+    }
+}
+
+pub fn DbusMessageType.as_byte(t: DbusMessageType) -> u8 {
+    match t {
+        .MethodCall => 1
+        .MethodReturn => 2
+        .Error => 3
+        .Signal => 4
+    }
+}
+
+/// Errors produced by the D-Bus wire client and codec.
+@derive(Eq, Show)
+pub enum DbusError {
+    Io { code: i32, detail: str }
+    Address { detail: str }
+    Auth { detail: str }
+    Protocol { detail: str }
+    Remote { name: str, message: str }
+    Timeout
+    Disconnected
+}
+
+pub fn DbusError.display(e: DbusError) -> str {
+    match e {
+        .Io { code, detail } => if detail.is_empty() { "I/O error (errno $code)" } else { "$detail (errno $code)" }
+        .Address { detail } => "invalid bus address: $detail"
+        .Auth { detail } => "D-Bus authentication failed: $detail"
+        .Protocol { detail } => "D-Bus protocol error: $detail"
+        .Remote { name, message } => if message.is_empty() { name.clone() } else { "$name: $message" }
+        .Timeout => "D-Bus call timed out"
+        .Disconnected => "D-Bus connection closed"
+    }
+}
+
+/// A decoded D-Bus value covering all D-Bus 1.0 basic and container types.
+pub enum DbusValue {
+    Byte(u8)
+    Bool(bool)
+    Int16(i16)
+    Uint16(u16)
+    Int32(i32)
+    Uint32(u32)
+    Int64(i64)
+    Uint64(u64)
+    Double(f64)
+    UnixFd(u32)
+    String(str)
+    ObjectPath(str)
+    Signature(str)
+    Array(Vec<DbusValue>)
+    Struct(Vec<DbusValue>)
+    DictEntry { key: Box<DbusValue>, value: Box<DbusValue> }
+    Variant { sig: str, value: Box<DbusValue> }
+}
+
+pub fn DbusValue.as_str(v: DbusValue) -> Option<str> {
+    match v {
+        .Variant { sig: _, value } => match value.view() {
+            .String(s) => .Some(s.clone())
+            .ObjectPath(s) => .Some(s.clone())
+            .Signature(s) => .Some(s.clone())
+            _ => .None
+        }
+        .String(s) => .Some(s.clone())
+        .ObjectPath(s) => .Some(s.clone())
+        .Signature(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+pub fn DbusValue.into_string(move v: DbusValue) -> Option<str> {
+    match move v {
+        .Variant { sig: _, value } => DbusValue.into_string(move value.take())
+        .String(s) => .Some(move s)
+        .ObjectPath(s) => .Some(move s)
+        .Signature(s) => .Some(move s)
+        _ => .None
+    }
+}
+
+priv fn dbus_val_as_i32(v: DbusValue) -> Option<i32> {
+    match v {
+        .Variant { sig: _, value } => match value.view() {
+            .Int32(n) => .Some(n)
+            _ => .None
+        }
+        .Int32(n) => .Some(n)
+        _ => .None
+    }
+}
+
+pub fn DbusValue.as_u32(v: DbusValue) -> Option<u32> {
+    match v {
+        .Variant { sig: _, value } => match value.view() {
+            .Uint32(n) => .Some(n)
+            _ => .None
+        }
+        .Uint32(n) => .Some(n)
+        _ => .None
+    }
+}
+
+priv fn dbus_val_as_bool(v: DbusValue) -> Option<bool> {
+    match v {
+        .Variant { sig: _, value } => match value.view() {
+            .Bool(b) => .Some(b)
+            _ => .None
+        }
+        .Bool(b) => .Some(b)
+        _ => .None
+    }
+}
+
+priv fn dbus_val_as_u8(v: DbusValue) -> Option<u8> {
+    match v {
+        .Variant { sig: _, value } => match value.view() {
+            .Byte(n) => .Some(n)
+            _ => .None
+        }
+        .Byte(n) => .Some(n)
+        _ => .None
+    }
+}
+
+priv fn dbus_val_as_i16(v: DbusValue) -> Option<i16> {
+    match v {
+        .Variant { sig: _, value } => match value.view() {
+            .Int16(n) => .Some(n)
+            _ => .None
+        }
+        .Int16(n) => .Some(n)
+        _ => .None
+    }
+}
+
+priv fn dbus_val_as_u16(v: DbusValue) -> Option<u16> {
+    match v {
+        .Variant { sig: _, value } => match value.view() {
+            .Uint16(n) => .Some(n)
+            _ => .None
+        }
+        .Uint16(n) => .Some(n)
+        _ => .None
+    }
+}
+
+priv fn dbus_val_as_i64(v: DbusValue) -> Option<i64> {
+    match v {
+        .Variant { sig: _, value } => match value.view() {
+            .Int64(n) => .Some(n)
+            _ => .None
+        }
+        .Int64(n) => .Some(n)
+        _ => .None
+    }
+}
+
+priv fn dbus_val_as_u64(v: DbusValue) -> Option<u64> {
+    match v {
+        .Variant { sig: _, value } => match value.view() {
+            .Uint64(n) => .Some(n)
+            _ => .None
+        }
+        .Uint64(n) => .Some(n)
+        _ => .None
+    }
+}
+
+priv fn dbus_val_as_f64(v: DbusValue) -> Option<f64> {
+    match v {
+        .Variant { sig: _, value } => match value.view() {
+            .Double(n) => .Some(n)
+            _ => .None
+        }
+        .Double(n) => .Some(n)
+        _ => .None
+    }
+}
+
+/// Decoded payload of `org.freedesktop.DBus.Properties.PropertiesChanged(s, a{sv}, as)`.
+pub struct DbusPropertiesChanged {
+    pub interface: str
+    pub changed: Map<str, DbusValue>
+    pub invalidated: Vec<str>
+}
+
+/// Decoded payload of `org.freedesktop.DBus.NameOwnerChanged(s, s, s)`.
+@derive(Eq, Show)
+pub struct DbusNameOwnerChanged {
+    pub name: str
+    pub old_owner: str
+    pub new_owner: str
+}
+
+/// Header fields for encoding a D-Bus wire message.
+pub struct DbusHeaderFields {
+    pub path: Option<str> = .None
+    pub interface: Option<str> = .None
+    pub member: Option<str> = .None
+    pub error_name: Option<str> = .None
+    pub reply_serial: Option<u32> = .None
+    pub destination: Option<str> = .None
+    pub signature: str = ""
+}
+
+/// A decoded D-Bus message frame (header fields parsed, body kept as wire bytes).
+pub struct DbusMessage {
+    pub msg_type: DbusMessageType
+    pub flags: u8
+    pub serial: u32
+    pub endian: DbusEndian
+    pub path: Option<str>
+    pub interface: Option<str>
+    pub member: Option<str>
+    pub error_name: Option<str>
+    pub reply_serial: Option<u32>
+    pub destination: Option<str>
+    pub sender: Option<str>
+    pub signature: str
+    pub body: Vec<u8>
+}
+
+/// Result of decoding one framed D-Bus message from a byte buffer.
+pub struct DbusDecodedFrame {
+    pub msg: DbusMessage
+    pub consumed: u64
+}
+
+pub fn DbusMessage.decode_body(m: DbusMessage) -> Vec<DbusValue> fails { DbusError } {
+    let dec = DbusDecoder.new(m.body.view_of(), m.endian)
+    dec.read_all(m.signature)?
+}
+
+pub fn DbusMessage.decode_string(m: DbusMessage) -> str fails { DbusError } {
+    if m.signature != "s" {
+        fail DbusError.Protocol { detail: "expected signature 's', got '${m.signature}'" }
+    }
+    let dec = DbusDecoder.new(m.body.view_of(), m.endian)
+    dec.read_string()?
+}
+
+pub fn DbusMessage.decode_i32(m: DbusMessage) -> i32 fails { DbusError } {
+    if m.signature != "i" {
+        fail DbusError.Protocol { detail: "expected signature 'i', got '${m.signature}'" }
+    }
+    let dec = DbusDecoder.new(m.body.view_of(), m.endian)
+    dec.read_i32()?
+}
+
+priv fn DbusMessage.decode_u32(m: DbusMessage) -> u32 fails { DbusError } {
+    if m.signature != "u" {
+        fail DbusError.Protocol { detail: "expected signature 'u', got '${m.signature}'" }
+    }
+    let dec = DbusDecoder.new(m.body.view_of(), m.endian)
+    dec.read_u32()?
+}
+
+pub fn DbusMessage.decode_variant_string(m: DbusMessage) -> str fails { DbusError } {
+    if m.signature != "v" {
+        fail DbusError.Protocol { detail: "expected signature 'v', got '${m.signature}'" }
+    }
+    let dec = DbusDecoder.new(m.body.view_of(), m.endian)
+    let val = dec.read_variant(0)?
+    let .Some(s) = DbusValue.into_string(move val) else {
+        fail DbusError.Protocol { detail: "variant did not contain a string" }
+    }
+    s
+}
+
+pub fn DbusMessage.decode_name_owner_changed(m: DbusMessage) -> DbusNameOwnerChanged fails { DbusError } {
+    if m.signature != "sss" {
+        fail DbusError.Protocol { detail: "expected signature 'sss', got '${m.signature}'" }
+    }
+    let dec = DbusDecoder.new(m.body.view_of(), m.endian)
+    let name = dec.read_string()?
+    let old_owner = dec.read_string()?
+    let new_owner = dec.read_string()?
+    DbusNameOwnerChanged { name, old_owner, new_owner }
+}
+
+pub fn DbusMessage.decode_properties_changed(m: DbusMessage) -> DbusPropertiesChanged fails { DbusError } {
+    if m.signature != "sa{sv}as" {
+        fail DbusError.Protocol { detail: "expected signature 'sa{sv}as', got '${m.signature}'" }
+    }
+    let vals = m.decode_body()?
+    if vals.len() < 3 {
+        fail DbusError.Protocol { detail: "PropertiesChanged missing arguments" }
+    }
+    let iface_opt: Option<str> = .None
+    let changed: Map<str, DbusValue> = Map.new()
+    let invalidated: Vec<str> = []
+    let idx: u64 = 0
+    for val in move vals {
+        if idx == 0 {
+            iface_opt = DbusValue.into_string(move val)
+        } else if idx == 1 {
+            match move val {
+                .Array(entries) => {
+                    for entry in move entries {
+                        match move entry {
+                            .DictEntry { key, value } => {
+                                if DbusValue.into_string(move key.take()) is .Some(k) {
+                                    changed.insert(move k, move value.take())
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => fail DbusError.Protocol { detail: "PropertiesChanged missing changed properties dict" }
+            }
+        } else if idx == 2 {
+            match move val {
+                .Array(items) => {
+                    for item in move items {
+                        if DbusValue.into_string(move item) is .Some(s) {
+                            invalidated.push(move s)
+                        }
+                    }
+                }
+                _ => fail DbusError.Protocol { detail: "PropertiesChanged missing invalidated array" }
+            }
+        }
+        idx += 1
+    }
+    let .Some(iface) = iface_opt else {
+        fail DbusError.Protocol { detail: "PropertiesChanged missing interface" }
+    }
+    DbusPropertiesChanged {
+        interface: move iface
+        changed: move changed
+        invalidated: move invalidated
+    }
+}
+
+/// Extract the `ActiveProfile` string from a `PropertiesChanged` signal for `DBUS_PPD_DEST`
+/// if present and non-empty.
+pub fn DbusMessage.decode_active_profile_changed(m: DbusMessage) -> Option<str> fails { DbusError } {
+    let pc = m.decode_properties_changed()?
+    if pc.interface != DBUS_PPD_DEST {
+        return .None
+    }
+    if pc.changed.get_view("ActiveProfile") is .Some(v) {
+        if v.as_str() is .Some(s) && !s.is_empty() {
+            return .Some(move s)
+        }
+    }
+    .None
+}
+
+/// Extract human-readable error details from an `Error` message.
+pub fn DbusMessage.decode_error_message(m: DbusMessage) -> str {
+    if m.signature.starts_with("s") {
+        let dec = DbusDecoder.new(m.body.view_of(), m.endian)
+        let res = try dec.read_string()
+        if res is .Ok(s) {
+            return s
+        }
+    }
+    ""
+}
+
+/// Decode an authenticated `org.freedesktop.DBus.NameOwnerChanged` signal.
+/// Rejects signals whose sender is not `org.freedesktop.DBus`.
+pub fn dbus_decode_authentic_name_owner_changed(m: DbusMessage) -> Option<DbusNameOwnerChanged> {
+    if m.msg_type != .Signal {
+        return .None
+    }
+    if m.sender != .Some(DBUS_DEST) {
+        return .None
+    }
+    if m.interface != .Some(DBUS_IFACE) || m.member != .Some("NameOwnerChanged") {
+        return .None
+    }
+    match try m.decode_name_owner_changed() {
+        .Ok(noc) => .Some(move noc)
+        .Err(_) => .None
+    }
+}
+
+/// Decode an authenticated `PropertiesChanged` signal from `power-profiles-daemon`.
+/// Rejects spoofed unicast signals whose sender does not match `expected_ppd_owner`.
+pub fn dbus_decode_authentic_ppd_active_profile(m: DbusMessage, expected_ppd_owner: Option<str>) -> Option<str> fails { DbusError } {
+    if m.msg_type != .Signal {
+        return .None
+    }
+    if m.interface != .Some(DBUS_PROPS_IFACE) || m.member != .Some("PropertiesChanged") || m.path != .Some(DBUS_PPD_PATH) {
+        return .None
+    }
+    let .Some(owner) = expected_ppd_owner else {
+        return .None
+    }
+    let .Some(sender) = m.sender else {
+        return .None
+    }
+    if sender != owner {
+        return .None
+    }
+    m.decode_active_profile_changed()?
+}
+
+// ---------------------------------------------------------------------------
+// Alignment & signature helpers
+// ---------------------------------------------------------------------------
+
+priv fn dbus_align_up(pos: u64, align: u64) -> u64 {
+    let mask = align - 1
+    (pos + mask) & ~mask
+}
+
+/// Return the alignment requirement (1, 2, 4, or 8) for the first complete type in `sig`.
+priv fn dbus_type_alignment(sig: str) -> u64 fails { DbusError } {
+    if sig.is_empty() {
+        fail DbusError.Protocol { detail: "empty type signature" }
+    }
+    dbus_type_alignment_byte(sig.byte(0))?
+}
+
+priv fn dbus_type_alignment_byte(first: u8) -> u64 fails { DbusError } {
+    if first == 'y' || first == 'g' || first == 'v' {
+        1
+    } else if first == 'n' || first == 'q' {
+        2
+    } else if first == 'b' || first == 'i' || first == 'u' || first == 'h' || first == 's' || first == 'o' || first == 'a' {
+        4
+    } else if first == 'x' || first == 't' || first == 'd' || first == '(' || first == '{' {
+        8
+    } else {
+        fail DbusError.Protocol { detail: "unknown D-Bus type code $first" }
+    }
+}
+
+priv fn dbus_is_basic_or_variant(b: u8) -> bool {
+    b == 'y' || b == 'b' || b == 'n' || b == 'q' || b == 'i' || b == 'u' || b == 'x' || b == 't' || b == 'd' || b == 'h' || b == 's' || b == 'o' || b == 'g' || b == 'v'
+}
+
+/// Return the end byte offset of the first single complete type starting at `start` in `sig[..end]`.
+priv fn dbus_split_complete_type_end(sig: str, start: u64, end: u64, depth: u64) -> u64 fails { DbusError } {
+    if depth > DBUS_MAX_NESTING_DEPTH {
+        fail DbusError.Protocol { detail: "D-Bus signature nesting too deep" }
+    }
+    if start >= end {
+        fail DbusError.Protocol { detail: "unexpected end of D-Bus signature" }
+    }
+    let first = sig.byte(start)
+    if dbus_is_basic_or_variant(first) {
+        return start + 1
+    }
+    if first == 'a' {
+        return dbus_split_complete_type_end(sig, start + 1, end, depth + 1)?
+    }
+    if first == '(' {
+        let cur = start + 1
+        if cur >= end {
+            fail DbusError.Protocol { detail: "unterminated struct in signature" }
+        }
+        if sig.byte(cur) == ')' {
+            fail DbusError.Protocol { detail: "empty struct in signature" }
+        }
+        while cur < end && sig.byte(cur) != ')' {
+            cur = dbus_split_complete_type_end(sig, cur, end, depth + 1)?
+        }
+        if cur >= end || sig.byte(cur) != ')' {
+            fail DbusError.Protocol { detail: "unterminated struct in signature" }
+        }
+        return cur + 1
+    }
+    if first == '{' {
+        let after_key = dbus_split_complete_type_end(sig, start + 1, end, depth + 1)?
+        let after_val = dbus_split_complete_type_end(sig, after_key, end, depth + 1)?
+        if after_val >= end || sig.byte(after_val) != '}' {
+            fail DbusError.Protocol { detail: "unterminated dict entry in signature" }
+        }
+        return after_val + 1
+    }
+    fail DbusError.Protocol { detail: "unexpected type byte $first in signature '$sig'" }
+}
+
+// ---------------------------------------------------------------------------
+// Wire Encoder (little-endian)
+// ---------------------------------------------------------------------------
+
+/// Little-endian D-Bus wire encoder with strict D-Bus 1.0 alignment.
+pub struct DbusEncoder {
+    priv buf: std.bytes.Bytes
+}
+
+pub fn DbusEncoder.new() -> DbusEncoder {
+    DbusEncoder { buf: std.bytes.Bytes.new() }
+}
+
+pub fn DbusEncoder.into_bytes(move e: DbusEncoder) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move e.buf)
+}
+
+pub fn DbusEncoder.view_of(e: DbusEncoder) -> [u8] {
+    e.buf.view_of()
+}
+
+pub fn DbusEncoder.len(e: DbusEncoder) -> u64 {
+    e.buf.len()
+}
+
+pub fn DbusEncoder.pad_to(mut e: DbusEncoder, align: u64) {
+    let target = dbus_align_up(e.buf.len(), align)
+    if target > e.buf.len() {
+        e.buf.resize(target, 0)
+    }
+}
+
+pub fn DbusEncoder.write_byte(mut e: DbusEncoder, v: u8) {
+    e.buf.push_byte(v)
+}
+
+priv fn dbus_enc_write_bool(mut e: DbusEncoder, v: bool) {
+    let n: u32 = if v { 1 } else { 0 }
+    e.write_u32(n)
+}
+
+priv fn dbus_enc_write_i16(mut e: DbusEncoder, v: i16) {
+    e.pad_to(2)
+    e.buf.push_u16_le(v.to_u16())
+}
+
+priv fn dbus_enc_write_u16(mut e: DbusEncoder, v: u16) {
+    e.pad_to(2)
+    e.buf.push_u16_le(v)
+}
+
+priv fn dbus_enc_write_i32(mut e: DbusEncoder, v: i32) {
+    e.pad_to(4)
+    e.buf.push_u32_le(v.to_u32())
+}
+
+pub fn DbusEncoder.write_u32(mut e: DbusEncoder, v: u32) {
+    e.pad_to(4)
+    e.buf.push_u32_le(v)
+}
+
+priv fn dbus_enc_write_i64(mut e: DbusEncoder, v: i64) {
+    e.pad_to(8)
+    e.buf.push_u64_le(v.to_u64())
+}
+
+priv fn dbus_enc_write_u64(mut e: DbusEncoder, v: u64) {
+    e.pad_to(8)
+    e.buf.push_u64_le(v)
+}
+
+priv fn dbus_enc_write_f64(mut e: DbusEncoder, v: f64) {
+    e.pad_to(8)
+    e.buf.push_u64_le(std.f64.to_bits(v))
+}
+
+pub fn DbusEncoder.write_string(mut e: DbusEncoder, s: str) {
+    e.pad_to(4)
+    e.buf.push_u32_le(s.len().to_u32())
+    e.buf.push_str(s)
+    e.buf.push_byte(0)
+}
+
+pub fn DbusEncoder.write_object_path(mut e: DbusEncoder, path: str) {
+    e.write_string(path)
+}
+
+pub fn DbusEncoder.write_signature(mut e: DbusEncoder, sig: str) {
+    e.buf.push_byte(sig.len().to_u8())
+    e.buf.push_str(sig)
+    e.buf.push_byte(0)
+}
+
+/// Encode a D-Bus array with element alignment `elem_align`.
+/// Inserts element alignment padding after the length prefix even for empty arrays.
+pub fn DbusEncoder.write_array(mut e: DbusEncoder, elem_align: u64, f: (mut DbusEncoder) -> ()) {
+    e.pad_to(4)
+    let len_pos = e.buf.len()
+    e.buf.push_u32_le(0)
+    e.pad_to(elem_align)
+    let start = e.buf.len()
+    f(mut e)
+    let byte_len = (e.buf.len() - start).to_u32()
+    e.buf.put_u32_le(len_pos, byte_len)
+}
+
+/// Encode a D-Bus struct or dict entry (8-byte aligned).
+pub fn DbusEncoder.write_struct(mut e: DbusEncoder, f: (mut DbusEncoder) -> ()) {
+    e.pad_to(8)
+    f(mut e)
+}
+
+/// Encode a D-Bus variant `v`.
+pub fn DbusEncoder.write_variant(mut e: DbusEncoder, sig: str, f: (mut DbusEncoder) -> ()) {
+    e.write_signature(sig)
+    f(mut e)
+}
+
+/// Convenience helper to encode `as` (array of strings).
+priv fn dbus_enc_write_string_array(mut e: DbusEncoder, items: [str]) {
+    e.write_array(4) { enc =>
+        for s in items {
+            enc.write_string(s)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire Decoder (little-endian AND big-endian)
+// ---------------------------------------------------------------------------
+
+/// D-Bus 1.0 wire decoder supporting both little-endian (`'l'`) and big-endian (`'B'`).
+@derive(Copy)
+pub struct DbusDecoder {
+    priv buf: [u8]
+    priv pos: u64
+    priv endian: DbusEndian
+}
+
+pub fn DbusDecoder.new(buf: [u8], endian: DbusEndian) -> DbusDecoder {
+    DbusDecoder { buf, pos: 0, endian }
+}
+
+pub fn DbusDecoder.position(d: DbusDecoder) -> u64 {
+    d.pos
+}
+
+priv fn dbus_dec_align(mut d: DbusDecoder, align: u64) fails { DbusError } {
+    let rem = d.pos & (align - 1)
+    if rem == 0 {
+        return
+    }
+    let pad = align - rem
+    if pad > d.buf.len() - d.pos {
+        fail DbusError.Protocol { detail: "truncated D-Bus padding" }
+    }
+    d.pos += pad
+}
+
+priv fn dbus_dec_check_avail(d: DbusDecoder, n: u64) fails { DbusError } {
+    if n > d.buf.len() - d.pos {
+        fail DbusError.Protocol { detail: "unexpected end of D-Bus buffer" }
+    }
+}
+
+priv fn dbus_read_u16_raw(buf: [u8], at: u64, endian: DbusEndian) -> u16 {
+    let b0 = buf[at].to_u16()
+    let b1 = buf[at + 1].to_u16()
+    match endian {
+        .Little => b0 | (b1 << 8)
+        .Big => (b0 << 8) | b1
+    }
+}
+
+priv fn dbus_read_u32_raw(buf: [u8], at: u64, endian: DbusEndian) -> u32 {
+    let b0 = buf[at].to_u32()
+    let b1 = buf[at + 1].to_u32()
+    let b2 = buf[at + 2].to_u32()
+    let b3 = buf[at + 3].to_u32()
+    match endian {
+        .Little => b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+        .Big => (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    }
+}
+
+priv fn dbus_read_u64_raw(buf: [u8], at: u64, endian: DbusEndian) -> u64 {
+    let hi = dbus_read_u32_raw(buf, at, endian).to_u64()
+    let lo = dbus_read_u32_raw(buf, at + 4, endian).to_u64()
+    match endian {
+        .Little => hi | (lo << 32)
+        .Big => (hi << 32) | lo
+    }
+}
+
+pub fn DbusDecoder.read_byte(mut d: DbusDecoder) -> u8 fails { DbusError } {
+    dbus_dec_check_avail(d, 1)?
+    let b = d.buf[d.pos]
+    d.pos += 1
+    b
+}
+
+pub fn DbusDecoder.read_bool(mut d: DbusDecoder) -> bool fails { DbusError } {
+    let v = d.read_u32()?
+    if v == 0 {
+        false
+    } else if v == 1 {
+        true
+    } else {
+        fail DbusError.Protocol { detail: "invalid D-Bus boolean value $v" }
+    }
+}
+
+pub fn DbusDecoder.read_u16(mut d: DbusDecoder) -> u16 fails { DbusError } {
+    dbus_dec_align(mut d, 2)?
+    dbus_dec_check_avail(d, 2)?
+    let v = dbus_read_u16_raw(d.buf, d.pos, d.endian)
+    d.pos += 2
+    v
+}
+
+pub fn DbusDecoder.read_i16(mut d: DbusDecoder) -> i16 fails { DbusError } {
+    d.read_u16()?.to_i16()
+}
+
+pub fn DbusDecoder.read_u32(mut d: DbusDecoder) -> u32 fails { DbusError } {
+    dbus_dec_align(mut d, 4)?
+    dbus_dec_check_avail(d, 4)?
+    let v = dbus_read_u32_raw(d.buf, d.pos, d.endian)
+    d.pos += 4
+    v
+}
+
+pub fn DbusDecoder.read_i32(mut d: DbusDecoder) -> i32 fails { DbusError } {
+    d.read_u32()?.to_i32()
+}
+
+pub fn DbusDecoder.read_u64(mut d: DbusDecoder) -> u64 fails { DbusError } {
+    dbus_dec_align(mut d, 8)?
+    dbus_dec_check_avail(d, 8)?
+    let v = dbus_read_u64_raw(d.buf, d.pos, d.endian)
+    d.pos += 8
+    v
+}
+
+pub fn DbusDecoder.read_i64(mut d: DbusDecoder) -> i64 fails { DbusError } {
+    d.read_u64()?.to_i64()
+}
+
+pub fn DbusDecoder.read_f64(mut d: DbusDecoder) -> f64 fails { DbusError } {
+    std.f64.from_bits(d.read_u64()?)
+}
+
+pub fn DbusDecoder.read_string(mut d: DbusDecoder) -> str fails { DbusError } {
+    let len = d.read_u32()?.to_u64()
+    dbus_dec_check_avail(d, len)?
+    let start = d.pos
+    let end = start + len
+    d.pos = end
+    let nul = d.read_byte()?
+    if nul != 0 {
+        fail DbusError.Protocol { detail: "missing NUL terminator on D-Bus string" }
+    }
+    std.text.from_utf8_slice(d.buf[start..end]) catch {
+        std.Malformed { .. } => fail DbusError.Protocol { detail: "invalid UTF-8 in D-Bus string" }
+    }
+}
+
+pub fn DbusDecoder.read_signature(mut d: DbusDecoder) -> str fails { DbusError } {
+    let len = d.read_byte()?.to_u64()
+    dbus_dec_check_avail(d, len)?
+    let start = d.pos
+    let end = start + len
+    d.pos = end
+    let nul = d.read_byte()?
+    if nul != 0 {
+        fail DbusError.Protocol { detail: "missing NUL terminator on D-Bus signature" }
+    }
+    std.text.from_utf8_slice(d.buf[start..end]) catch {
+        std.Malformed { .. } => fail DbusError.Protocol { detail: "invalid UTF-8 in D-Bus signature" }
+    }
+}
+
+pub fn DbusDecoder.read_variant(mut d: DbusDecoder, depth: u64) -> DbusValue fails { DbusError } {
+    if depth > DBUS_MAX_NESTING_DEPTH {
+        fail DbusError.Protocol { detail: "variant nesting too deep" }
+    }
+    let sig = d.read_signature()?
+    let head_end = dbus_split_complete_type_end(sig, 0, sig.len(), depth)?
+    if head_end != sig.len() {
+        fail DbusError.Protocol { detail: "variant signature '$sig' contains more than one complete type" }
+    }
+    let inner = dbus_dec_read_single(mut d, sig, 0, head_end, depth + 1)?
+    DbusValue.Variant { sig: move sig, value: Box.new(move inner) }
+}
+
+/// Decode all complete types listed in `sig`.
+pub fn DbusDecoder.read_all(mut d: DbusDecoder, sig: str) -> Vec<DbusValue> fails { DbusError } {
+    let out: Vec<DbusValue> = []
+    let pos: u64 = 0
+    let n = sig.len()
+    while pos < n {
+        let head_end = dbus_split_complete_type_end(sig, pos, n, 0)?
+        out.push(dbus_dec_read_single(mut d, sig, pos, head_end, 0)?)
+        pos = head_end
+    }
+    out
+}
+
+priv fn dbus_dec_read_single(mut d: DbusDecoder, sig: str, start: u64, end: u64, depth: u64) -> DbusValue fails { DbusError } {
+    if depth > DBUS_MAX_NESTING_DEPTH {
+        fail DbusError.Protocol { detail: "D-Bus container nesting too deep" }
+    }
+    if start >= end {
+        fail DbusError.Protocol { detail: "empty type" }
+    }
+    let first = sig.byte(start)
+    if first == 'y' { return .Byte(d.read_byte()?) }
+    if first == 'b' { return .Bool(d.read_bool()?) }
+    if first == 'n' { return .Int16(d.read_i16()?) }
+    if first == 'q' { return .Uint16(d.read_u16()?) }
+    if first == 'i' { return .Int32(d.read_i32()?) }
+    if first == 'u' { return .Uint32(d.read_u32()?) }
+    if first == 'x' { return .Int64(d.read_i64()?) }
+    if first == 't' { return .Uint64(d.read_u64()?) }
+    if first == 'd' { return .Double(d.read_f64()?) }
+    if first == 'h' { return .UnixFd(d.read_u32()?) }
+    if first == 's' { return .String(d.read_string()?) }
+    if first == 'o' { return .ObjectPath(d.read_string()?) }
+    if first == 'g' { return .Signature(d.read_signature()?) }
+    if first == 'v' { return d.read_variant(depth + 1)? }
+    if first == 'a' {
+        let elem_start = start + 1
+        if elem_start >= end {
+            fail DbusError.Protocol { detail: "empty array element signature" }
+        }
+        let elem_align = dbus_type_alignment_byte(sig.byte(elem_start))?
+        let byte_len = d.read_u32()?.to_u64()
+        dbus_dec_align(mut d, elem_align)?
+        if byte_len > d.buf.len() - d.pos {
+            fail DbusError.Protocol { detail: "truncated D-Bus array" }
+        }
+        let arr_end = d.pos + byte_len
+        let items: Vec<DbusValue> = []
+        while d.pos < arr_end {
+            items.push(dbus_dec_read_single(mut d, sig, elem_start, end, depth + 1)?)
+        }
+        if d.pos != arr_end {
+            fail DbusError.Protocol { detail: "D-Bus array element overran declared byte length" }
+        }
+        return .Array(move items)
+    }
+    if first == '(' {
+        dbus_dec_align(mut d, 8)?
+        let inner_end = end - 1
+        let cur = start + 1
+        let fields: Vec<DbusValue> = []
+        while cur < inner_end {
+            let next = dbus_split_complete_type_end(sig, cur, inner_end, depth + 1)?
+            fields.push(dbus_dec_read_single(mut d, sig, cur, next, depth + 1)?)
+            cur = next
+        }
+        return .Struct(move fields)
+    }
+    if first == '{' {
+        dbus_dec_align(mut d, 8)?
+        let inner_end = end - 1
+        let k_start = start + 1
+        let k_end = dbus_split_complete_type_end(sig, k_start, inner_end, depth + 1)?
+        let k = dbus_dec_read_single(mut d, sig, k_start, k_end, depth + 1)?
+        let v = dbus_dec_read_single(mut d, sig, k_end, inner_end, depth + 1)?
+        return .DictEntry { key: Box.new(move k), value: Box.new(move v) }
+    }
+    fail DbusError.Protocol { detail: "unsupported D-Bus type byte $first" }
+}
+
+// ---------------------------------------------------------------------------
+// Message framing: encode & decode full wire messages
+// ---------------------------------------------------------------------------
+
+/// Encode a complete little-endian D-Bus 1.0 message frame.
+pub fn dbus_encode_message(
+    msg_type: DbusMessageType,
+    flags: u8,
+    serial: u32,
+    fields: DbusHeaderFields,
+    body: [u8],
+) -> Vec<u8> {
+    let enc = DbusEncoder.new()
+    enc.write_byte(DbusEndian.Little.as_byte())
+    enc.write_byte(msg_type.as_byte())
+    enc.write_byte(flags)
+    enc.write_byte(1)
+    enc.write_u32(body.len().to_u32())
+    enc.write_u32(serial)
+
+    enc.write_array(8) { e =>
+        if fields.path is .Some(p) {
+            e.write_struct { s =>
+                s.write_byte(DBUS_FIELD_PATH)
+                s.write_variant("o") { v => v.write_object_path(p) }
+            }
+        }
+        if fields.interface is .Some(iface) {
+            e.write_struct { s =>
+                s.write_byte(DBUS_FIELD_INTERFACE)
+                s.write_variant("s") { v => v.write_string(iface) }
+            }
+        }
+        if fields.member is .Some(member) {
+            e.write_struct { s =>
+                s.write_byte(DBUS_FIELD_MEMBER)
+                s.write_variant("s") { v => v.write_string(member) }
+            }
+        }
+        if fields.error_name is .Some(err) {
+            e.write_struct { s =>
+                s.write_byte(DBUS_FIELD_ERROR_NAME)
+                s.write_variant("s") { v => v.write_string(err) }
+            }
+        }
+        if fields.reply_serial is .Some(rs) {
+            e.write_struct { s =>
+                s.write_byte(DBUS_FIELD_REPLY_SERIAL)
+                s.write_variant("u") { v => v.write_u32(rs) }
+            }
+        }
+        if fields.destination is .Some(dest) {
+            e.write_struct { s =>
+                s.write_byte(DBUS_FIELD_DESTINATION)
+                s.write_variant("s") { v => v.write_string(dest) }
+            }
+        }
+        if !fields.signature.is_empty() {
+            e.write_struct { s =>
+                s.write_byte(DBUS_FIELD_SIGNATURE)
+                s.write_variant("g") { v => v.write_signature(fields.signature) }
+            }
+        }
+    }
+
+    enc.pad_to(8)
+    enc.buf.push_bytes(body)
+    DbusEncoder.into_bytes(move enc)
+}
+
+/// Try to parse one complete D-Bus message from the front of `buf`.
+/// Returns `.Some(frame)` when complete, `.None` if more bytes are needed,
+/// or fails `DbusError.Protocol` if the header is malformed.
+pub fn dbus_try_decode_message(buf: [u8]) -> Option<DbusDecodedFrame> fails { DbusError } {
+    if buf.len() < 16 {
+        return .None
+    }
+    let endian = DbusEndian.from_byte(buf[0])?
+    let msg_type = DbusMessageType.from_byte(buf[1])?
+    let flags = buf[2]
+    let version = buf[3]
+    if version != 1 {
+        fail DbusError.Protocol { detail: "unsupported D-Bus protocol version $version" }
+    }
+
+    let body_len = dbus_read_u32_raw(buf, 4, endian).to_u64()
+    let serial = dbus_read_u32_raw(buf, 8, endian)
+    if serial == 0 {
+        fail DbusError.Protocol { detail: "D-Bus message serial must be non-zero" }
+    }
+    let fields_len = dbus_read_u32_raw(buf, 12, endian).to_u64()
+    if fields_len > DBUS_MAX_HEADER_FIELDS_BYTES {
+        fail DbusError.Protocol { detail: "D-Bus header fields exceed limit" }
+    }
+    let header_end = dbus_align_up(16 + fields_len, 8)
+    if body_len > DBUS_MAX_MESSAGE_BYTES || header_end > DBUS_MAX_MESSAGE_BYTES - body_len {
+        fail DbusError.Protocol { detail: "D-Bus message exceeds 128 MiB limit" }
+    }
+    let total_len = header_end + body_len
+    if buf.len() < total_len {
+        return .None
+    }
+
+    let path: Option<str> = .None
+    let interface: Option<str> = .None
+    let member: Option<str> = .None
+    let error_name: Option<str> = .None
+    let reply_serial: Option<u32> = .None
+    let destination: Option<str> = .None
+    let sender: Option<str> = .None
+    let signature: str = ""
+
+    let dec = DbusDecoder { buf: buf[0..header_end], pos: 16, endian }
+    let fields_end = 16 + fields_len
+    while dec.pos < fields_end {
+        dbus_dec_align(mut dec, 8)?
+        let code = dec.read_byte()?
+        let val = dec.read_variant(0)?
+        if code == DBUS_FIELD_PATH {
+            path = DbusValue.into_string(move val)
+        } else if code == DBUS_FIELD_INTERFACE {
+            interface = DbusValue.into_string(move val)
+        } else if code == DBUS_FIELD_MEMBER {
+            member = DbusValue.into_string(move val)
+        } else if code == DBUS_FIELD_ERROR_NAME {
+            error_name = DbusValue.into_string(move val)
+        } else if code == DBUS_FIELD_REPLY_SERIAL {
+            reply_serial = val.as_u32()
+        } else if code == DBUS_FIELD_DESTINATION {
+            destination = DbusValue.into_string(move val)
+        } else if code == DBUS_FIELD_SENDER {
+            sender = DbusValue.into_string(move val)
+        } else if code == DBUS_FIELD_SIGNATURE {
+            if DbusValue.into_string(move val) is .Some(s) {
+                signature = move s
+            }
+        }
+    }
+    if dec.pos != fields_end {
+        fail DbusError.Protocol { detail: "D-Bus header fields overran declared length" }
+    }
+
+    let body_buf = std.bytes.Bytes.with_capacity(body_len)
+    body_buf.push_bytes(buf[header_end..total_len])
+    let body = std.bytes.Bytes.into_vec(move body_buf)
+    let msg = DbusMessage {
+        msg_type
+        flags
+        serial
+        endian
+        path: move path
+        interface: move interface
+        member: move member
+        error_name: move error_name
+        reply_serial
+        destination: move destination
+        sender: move sender
+        signature: move signature
+        body: move body
+    }
+    .Some(DbusDecodedFrame { msg: move msg, consumed: total_len })
+}
+
+// ---------------------------------------------------------------------------
+// D-Bus address parsing & socket connection
+// ---------------------------------------------------------------------------
+
+/// Parsed `unix:` transport target from a D-Bus bus address string.
+@derive(Eq, Show)
+pub enum DbusUnixTarget {
+    Path(Vec<u8>)
+    Abstract(Vec<u8>)
+}
+
+priv fn dbus_hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+/// Percent-unescape a D-Bus address parameter value into raw bytes.
+pub fn dbus_percent_unescape(input: str) -> Vec<u8> fails { DbusError } {
+    let n = input.len()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = input.byte(i)
+        if b == '%' {
+            if i + 2 >= n {
+                fail DbusError.Address { detail: "truncated percent-escape in '$input'" }
+            }
+            let .Some(hi) = dbus_hex_nibble(input.byte(i + 1)) else {
+                fail DbusError.Address { detail: "invalid hex escape in '$input'" }
+            }
+            let .Some(lo) = dbus_hex_nibble(input.byte(i + 2)) else {
+                fail DbusError.Address { detail: "invalid hex escape in '$input'" }
+            }
+            out.push((hi << 4) | lo)
+            i += 3
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    out
+}
+
+/// Parse a semicolon-separated D-Bus address string into `unix:` targets.
+pub fn dbus_parse_address_list(addr: str) -> Vec<DbusUnixTarget> fails { DbusError } {
+    let targets: Vec<DbusUnixTarget> = []
+    let entries = addr.split(";")
+    for raw_entry in entries {
+        let entry = raw_entry.trim()
+        if entry.is_empty() {
+            continue
+        }
+        let colon_res = try entry.find(":")
+        let .Ok(colon_idx) = colon_res else {
+            continue
+        }
+        let transport: view str = entry[0..colon_idx]
+        if transport != "unix" {
+            continue
+        }
+        let params = entry[colon_idx + 1..].clone()
+        let path: Option<Vec<u8>> = .None
+        let abstr: Option<Vec<u8>> = .None
+        let pairs = params.split(",")
+        for raw_pair in pairs {
+            let pair = raw_pair.trim()
+            if pair.is_empty() {
+                continue
+            }
+            let eq_res = try pair.find("=")
+            let .Ok(eq_idx) = eq_res else {
+                fail DbusError.Address { detail: "malformed parameter '$pair'" }
+            }
+            let is_path = pair[0..eq_idx] == "path"
+            let is_abstract = pair[0..eq_idx] == "abstract"
+            if is_path {
+                let v = pair[eq_idx + 1..].clone()
+                path = .Some(dbus_percent_unescape(v)?)
+            } else if is_abstract {
+                let v = pair[eq_idx + 1..].clone()
+                abstr = .Some(dbus_percent_unescape(v)?)
+            }
+        }
+        if move path is .Some(p) {
+            targets.push(.Path(move p))
+        } else if move abstr is .Some(a) {
+            targets.push(.Abstract(move a))
+        }
+    }
+    if targets.is_empty() {
+        fail DbusError.Address { detail: "no supported unix: transport found in '$addr'" }
+    }
+    targets
+}
+
+/// Resolve the system bus address (`DBUS_SYSTEM_BUS_ADDRESS` or `/run/dbus/system_bus_socket`).
+pub fn dbus_system_bus_address() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("DBUS_SYSTEM_BUS_ADDRESS") is .Some(v) && !v.is_empty() {
+        return v
+    }
+    "unix:path=/run/dbus/system_bus_socket"
+}
+
+/// Resolve the session bus address (`DBUS_SESSION_BUS_ADDRESS` or `$XDG_RUNTIME_DIR/bus`).
+pub fn dbus_session_bus_address() -> str needs { std.sys.Env } fails { DbusError } {
+    if std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") is .Some(v) && !v.is_empty() {
+        return v
+    }
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(runtime) && !runtime.is_empty() {
+        return "unix:path=$runtime/bus"
+    }
+    fail DbusError.Address { detail: "neither DBUS_SESSION_BUS_ADDRESS nor XDG_RUNTIME_DIR is set" }
+}
+
+priv fn dbus_connect_unix_target(target: DbusUnixTarget) -> i32 needs { AfSys } {
+    let timeout_ms = DBUS_DEFAULT_TIMEOUT_MS.to_i64()
+    match target {
+        .Path(bytes) => AfSys.unix_connect_path(bytes.view_of(), timeout_ms)
+        .Abstract(bytes) => AfSys.unix_connect_abstract(bytes.view_of(), timeout_ms)
+    }
+}
+
+priv fn dbus_hex_digit_lower(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+priv fn dbus_hex_encode_uid() -> str needs { AfSys } {
+    let uid = AfSys.getuid()
+    let dec = "$uid"
+    let out = std.bytes.Bytes.with_capacity(dec.len() * 2)
+    for i in 0..dec.len() {
+        let b = dec.byte(i)
+        out.push_byte(dbus_hex_digit_lower((b >> 4) & 0x0f))
+        out.push_byte(dbus_hex_digit_lower(b & 0x0f))
+    }
+    out.to_str() ?? ""
+}
+
+@overflow(wrap)
+priv fn dbus_advance_serial(cur: u32) -> u32 {
+    let next = cur + 1
+    if next == 0 { 1 } else { next }
+}
+
+priv fn dbus_deadline_ns(timeout_ms: u64) -> u64 needs { AfSys } {
+    let now = AfSys.monotonic_ns()
+    let delta_ns = if timeout_ms > std.u64.MAX / 1_000_000 {
+        std.u64.MAX - now
+    } else {
+        timeout_ms * 1_000_000
+    }
+    if delta_ns > std.u64.MAX - now { std.u64.MAX } else { now + delta_ns }
+}
+
+priv fn dbus_remaining_ms(deadline_ns: u64) -> u64 needs { AfSys } fails { DbusError } {
+    let now = AfSys.monotonic_ns()
+    if now >= deadline_ns {
+        fail DbusError.Timeout
+    }
+    let rem_ns = deadline_ns - now
+    let ms = (rem_ns + 999_999) / 1_000_000
+    if ms < 1 {
+        1
+    } else if ms > DBUS_MAX_POLL_MS {
+        DBUS_MAX_POLL_MS
+    } else {
+        ms
+    }
+}
+
+priv fn dbus_poll_read_deadline(fd: i32, deadline_ns: u64) needs { AfSys } fails { DbusError } {
+    let rem_ms = dbus_remaining_ms(deadline_ns)?
+    let rc = AfSys.fd_poll_read(fd, rem_ms.to_i32())
+    if rc == 0 {
+        fail DbusError.Timeout
+    }
+    if rc < 0 {
+        fail DbusError.Io { code: -rc, detail: "poll failed" }
+    }
+}
+
+priv fn dbus_write_blocking_once(fd: i32, data: [u8], rem_ms: u64) -> i64 needs { AfSys } {
+    let _ = AfSys.fd_set_timeout_ms(fd, rem_ms.to_i64())
+    let _ = AfSys.fd_set_nonblock(fd, 0)
+    defer dbus_restore_nonblock(fd)
+    AfSys.fd_write(fd, data)
+}
+
+priv fn dbus_restore_nonblock(fd: i32) needs { AfSys } {
+    let _ = AfSys.fd_set_nonblock(fd, 1)
+}
+
+// ---------------------------------------------------------------------------
+// Match-rule helpers
+// ---------------------------------------------------------------------------
+
+/// Build a D-Bus `NameOwnerChanged` match rule for `bus_name`.
+pub fn dbus_match_rule_name_owner_changed(bus_name: str) -> str {
+    "type='signal',sender='$DBUS_DEST',interface='$DBUS_IFACE',path='$DBUS_PATH',member='NameOwnerChanged',arg0='$bus_name'"
+}
+
+/// Build a D-Bus `PropertiesChanged` match rule for `power-profiles-daemon`.
+pub fn dbus_match_rule_ppd_properties_changed() -> str {
+    "type='signal',sender='$DBUS_PPD_DEST',interface='$DBUS_PROPS_IFACE',member='PropertiesChanged',path='$DBUS_PPD_PATH',arg0='$DBUS_PPD_DEST'"
+}
+
+// ---------------------------------------------------------------------------
+// DbusConn
+// ---------------------------------------------------------------------------
+
+/// Non-blocking D-Bus 1.0 client connection with pending-message buffering.
+pub struct DbusConn {
+    priv fd: i32
+    priv unique_name: str
+    priv next_serial: u32
+    priv read_buf: std.bytes.Bytes
+    priv pending: Vec<DbusMessage>
+    priv eof: bool
+}
+
+/// Connect to the system bus (`DBUS_SYSTEM_BUS_ADDRESS` or `/run/dbus/system_bus_socket`).
+pub fn DbusConn.connect_system() -> DbusConn needs { AfSys, std.sys.Env } fails { DbusError } {
+    let addr = dbus_system_bus_address()
+    DbusConn.connect_address(addr)?
+}
+
+/// Connect to the session bus (`DBUS_SESSION_BUS_ADDRESS` or `$XDG_RUNTIME_DIR/bus`).
+pub fn DbusConn.connect_session() -> DbusConn needs { AfSys, std.sys.Env } fails { DbusError } {
+    let addr = dbus_session_bus_address()?
+    DbusConn.connect_address(addr)?
+}
+
+/// Connect to a D-Bus address string (supports semicolon-separated `unix:path=` / `unix:abstract=`).
+pub fn DbusConn.connect_address(addr: str) -> DbusConn needs { AfSys } fails { DbusError } {
+    let targets = dbus_parse_address_list(addr)?
+    let fd: i32 = -1
+    let last_errno: i32 = 107
+    for target in targets {
+        let rc = dbus_connect_unix_target(target)
+        if rc >= 0 {
+            fd = rc
+            break
+        }
+        last_errno = -rc
+    }
+    if fd < 0 {
+        if last_errno == DBUS_ETIMEDOUT.to_i32() {
+            fail DbusError.Timeout
+        }
+        fail DbusError.Io { code: last_errno, detail: "could not connect to D-Bus" }
+    }
+    let nb = AfSys.fd_set_nonblock(fd, 1)
+    if nb < 0 {
+        let _ = AfSys.fd_close(fd)
+        fail DbusError.Io { code: -nb, detail: "failed to set non-blocking mode" }
+    }
+
+    let conn = DbusConn {
+        fd
+        unique_name: ""
+        next_serial: 1
+        read_buf: std.bytes.Bytes.with_capacity(4096)
+        pending: []
+        eof: false
+    }
+
+    let deadline_ns = dbus_deadline_ns(DBUS_DEFAULT_TIMEOUT_MS)
+    let auth_res = try dbus_sasl_external_handshake(mut conn, deadline_ns)
+    if auth_res is .Err(e) {
+        conn.close()
+        fail e
+    }
+
+    let empty: [u8; 0] = []
+    let hello_res = try dbus_call_blocking_with_flags(
+        mut conn,
+        DBUS_DEST,
+        DBUS_PATH,
+        DBUS_IFACE,
+        "Hello",
+        "",
+        empty,
+        0,
+        DBUS_DEFAULT_TIMEOUT_MS,
+    )
+    let reply = match move hello_res {
+        .Ok(r) => move r
+        .Err(e) => {
+            conn.close()
+            fail e
+        }
+    }
+    let uname_res = try reply.decode_string()
+    match move uname_res {
+        .Ok(u) => conn.unique_name = move u
+        .Err(e) => {
+            conn.close()
+            fail e
+        }
+    }
+    conn
+}
+
+/// Raw file descriptor for registering in an `epoll` loop, or `-1` if closed.
+pub fn DbusConn.raw_fd(c: DbusConn) -> i32 {
+    c.fd
+}
+
+/// Unique bus name assigned by `Hello()` (e.g. `":1.42"`).
+pub fn DbusConn.unique_name(c: DbusConn) -> str {
+    c.unique_name.clone()
+}
+
+/// True if interleaved messages were buffered during a prior synchronous call.
+pub fn DbusConn.has_pending(c: DbusConn) -> bool {
+    !c.pending.is_empty()
+}
+
+/// True if the peer has already closed the connection (EOF observed).
+pub fn DbusConn.is_eof(c: DbusConn) -> bool {
+    c.eof
+}
+
+/// Close the underlying D-Bus socket. Idempotent.
+pub fn DbusConn.close(mut c: DbusConn) needs { AfSys } {
+    if c.fd >= 0 {
+        let _ = AfSys.fd_close(c.fd)
+        c.fd = -1
+    }
+    c.eof = true
+    c.read_buf.clear()
+    c.pending.clear()
+}
+
+priv fn dbus_alloc_serial(mut c: DbusConn) -> u32 {
+    let s = c.next_serial
+    c.next_serial = dbus_advance_serial(s)
+    s
+}
+
+priv fn dbus_write_all_deadline(mut c: DbusConn, data: [u8], deadline_ns: u64) needs { AfSys } fails { DbusError } {
+    if c.fd < 0 {
+        fail DbusError.Disconnected
+    }
+    let offset: u64 = 0
+    while offset < data.len() {
+        let n = AfSys.fd_write(c.fd, data[offset..])
+        if n == 0 {
+            c.eof = true
+            fail DbusError.Disconnected
+        }
+        if n > 0 {
+            offset += n.to_u64()
+            continue
+        }
+        if n == -DBUS_EINTR {
+            continue
+        }
+        if n == -DBUS_EAGAIN {
+            let rem_ms = dbus_remaining_ms(deadline_ns)?
+            let m = dbus_write_blocking_once(c.fd, data[offset..], rem_ms)
+            if m == 0 {
+                c.eof = true
+                fail DbusError.Disconnected
+            }
+            if m > 0 {
+                offset += m.to_u64()
+                continue
+            }
+            if m == -DBUS_EAGAIN || m == -DBUS_ETIMEDOUT {
+                fail DbusError.Timeout
+            }
+            fail DbusError.Io { code: (-m).to_i32(), detail: "D-Bus write failed" }
+        }
+        fail DbusError.Io { code: (-n).to_i32(), detail: "D-Bus write failed" }
+    }
+}
+
+/// Read one `\r\n`-terminated SASL line byte-by-byte so we never over-read
+/// into the binary D-Bus stream that immediately follows `BEGIN\r\n`.
+priv fn dbus_read_sasl_line(mut c: DbusConn, deadline_ns: u64) -> str needs { AfSys } fails { DbusError } {
+    let line = std.bytes.Bytes.with_capacity(64)
+    let one: [u8; 1] = [0]
+    while true {
+        let n = AfSys.fd_read(c.fd, mut one)
+        if n == 0 {
+            c.eof = true
+            fail DbusError.Disconnected
+        }
+        if n > 0 {
+            line.push_byte(one[0])
+            let l = line.len()
+            if l >= 2 && line.byte(l - 2) == '\r' && line.byte(l - 1) == '\n' {
+                line.truncate(l - 2)
+                return line.to_str() catch {
+                    std.Malformed { .. } => fail DbusError.Auth { detail: "non-UTF8 SASL reply" }
+                }
+            }
+            if l > 4096 {
+                fail DbusError.Auth { detail: "SASL line too long" }
+            }
+            continue
+        }
+        if n == -DBUS_EINTR {
+            continue
+        }
+        if n == -DBUS_EAGAIN {
+            dbus_poll_read_deadline(c.fd, deadline_ns)?
+            continue
+        }
+        fail DbusError.Io { code: (-n).to_i32(), detail: "SASL read failed" }
+    }
+    fail DbusError.Auth { detail: "SASL terminated unexpectedly" }
+}
+
+priv fn dbus_sasl_external_handshake(mut c: DbusConn, deadline_ns: u64) needs { AfSys } fails { DbusError } {
+    let hex_uid = dbus_hex_encode_uid()
+    let cmd = std.bytes.Bytes.with_capacity(20 + hex_uid.len())
+    cmd.push_byte(0)
+    cmd.push_str("AUTH EXTERNAL ")
+    cmd.push_str(hex_uid)
+    cmd.push_str("\r\n")
+    dbus_write_all_deadline(mut c, cmd.view_of(), deadline_ns)?
+
+    while true {
+        let line = dbus_read_sasl_line(mut c, deadline_ns)?
+        if line.starts_with("OK ") || line == "OK" {
+            dbus_write_all_deadline(mut c, b"BEGIN\r\n", deadline_ns)?
+            return
+        }
+        if line.starts_with("DATA") {
+            dbus_write_all_deadline(mut c, b"DATA\r\n", deadline_ns)?
+            continue
+        }
+        fail DbusError.Auth { detail: move line }
+    }
+}
+
+/// Send a method call asynchronously (`NO_AUTO_START`) and return its serial.
+pub fn DbusConn.send_call_async(
+    mut c: DbusConn,
+    dest: str,
+    path: str,
+    iface: str,
+    method: str,
+    body_sig: str,
+    body_bytes: [u8],
+) -> u32 needs { AfSys } fails { DbusError } {
+    let serial = dbus_alloc_serial(mut c)
+    let iface_opt: Option<str> = if iface.is_empty() { .None } else { .Some(iface.clone()) }
+    let dest_opt: Option<str> = if dest.is_empty() { .None } else { .Some(dest.clone()) }
+    let bytes = dbus_encode_message(
+        .MethodCall,
+        DBUS_FLAG_NO_AUTO_START,
+        serial,
+        DbusHeaderFields {
+            path: .Some(path.clone())
+            interface: move iface_opt
+            member: .Some(method.clone())
+            destination: move dest_opt
+            signature: body_sig.clone()
+        },
+        body_bytes,
+    )
+    let deadline_ns = dbus_deadline_ns(DBUS_DEFAULT_TIMEOUT_MS)
+    dbus_write_all_deadline(mut c, bytes.view_of(), deadline_ns)?
+    serial
+}
+
+/// Perform a bounded blocking method call (`NO_AUTO_START`).
+///
+/// Any signals or incoming method calls that arrive before our reply are
+/// buffered in an internal pending queue and returned by the next `drain_incoming` call.
+pub fn DbusConn.call_blocking(
+    mut c: DbusConn,
+    dest: str,
+    path: str,
+    iface: str,
+    method: str,
+    body_sig: str,
+    body_bytes: [u8],
+    timeout_ms: u64,
+) -> DbusMessage needs { AfSys } fails { DbusError } {
+    dbus_call_blocking_with_flags(
+        mut c,
+        dest,
+        path,
+        iface,
+        method,
+        body_sig,
+        body_bytes,
+        DBUS_FLAG_NO_AUTO_START,
+        timeout_ms,
+    )?
+}
+
+priv fn dbus_call_blocking_with_flags(
+    mut c: DbusConn,
+    dest: str,
+    path: str,
+    iface: str,
+    method: str,
+    body_sig: str,
+    body_bytes: [u8],
+    flags: u8,
+    timeout_ms: u64,
+) -> DbusMessage needs { AfSys } fails { DbusError } {
+    let deadline_ns = dbus_deadline_ns(timeout_ms)
+    let serial = dbus_alloc_serial(mut c)
+    let iface_opt: Option<str> = if iface.is_empty() { .None } else { .Some(iface.clone()) }
+    let dest_opt: Option<str> = if dest.is_empty() { .None } else { .Some(dest.clone()) }
+    let bytes = dbus_encode_message(
+        .MethodCall,
+        flags,
+        serial,
+        DbusHeaderFields {
+            path: .Some(path.clone())
+            interface: move iface_opt
+            member: .Some(method.clone())
+            destination: move dest_opt
+            signature: body_sig.clone()
+        },
+        body_bytes,
+    )
+    dbus_write_all_deadline(mut c, bytes.view_of(), deadline_ns)?
+
+    let tmp: [u8; 8192] = [0; 8192]
+    while true {
+        let found: Option<DbusMessage> = .None
+        while true {
+            let decoded = dbus_try_decode_message(c.read_buf.view_of())?
+            let .Some(frame) = decoded else {
+                break
+            }
+            c.read_buf.consume(frame.consumed)
+            let is_match = found.is_none()
+                && frame.msg.reply_serial == .Some(serial)
+                && (frame.msg.msg_type == .MethodReturn || frame.msg.msg_type == .Error)
+            if is_match {
+                found = .Some(move frame.msg)
+            } else {
+                c.pending.push(move frame.msg)
+            }
+        }
+        if move found is .Some(reply) {
+            if reply.msg_type == .Error {
+                let err_name = if reply.error_name is .Some(en) { en.clone() } else { "org.freedesktop.DBus.Error.Failed" }
+                let err_msg = reply.decode_error_message()
+                fail DbusError.Remote { name: move err_name, message: move err_msg }
+            }
+            return reply
+        }
+
+        if c.eof || c.fd < 0 {
+            fail DbusError.Disconnected
+        }
+
+        let n = AfSys.fd_read(c.fd, mut tmp)
+        if n == 0 {
+            c.eof = true
+            fail DbusError.Disconnected
+        }
+        if n > 0 {
+            c.read_buf.push_bytes(tmp[0..n.to_u64()])
+            continue
+        }
+        if n == -DBUS_EINTR {
+            continue
+        }
+        if n == -DBUS_EAGAIN {
+            dbus_poll_read_deadline(c.fd, deadline_ns)?
+            continue
+        }
+        fail DbusError.Io { code: (-n).to_i32(), detail: "D-Bus read failed" }
+    }
+    fail DbusError.Disconnected
+}
+
+/// Send a `MethodReturn` reply to an incoming `MethodCall`.
+pub fn DbusConn.send_reply(
+    mut c: DbusConn,
+    reply_serial: u32,
+    dest: Option<str>,
+    body_sig: str,
+    body_bytes: [u8],
+) needs { AfSys } fails { DbusError } {
+    let serial = dbus_alloc_serial(mut c)
+    let bytes = dbus_encode_message(
+        .MethodReturn,
+        0,
+        serial,
+        DbusHeaderFields {
+            reply_serial: .Some(reply_serial)
+            destination: dest.clone()
+            signature: body_sig.clone()
+        },
+        body_bytes,
+    )
+    let deadline_ns = dbus_deadline_ns(DBUS_DEFAULT_TIMEOUT_MS)
+    dbus_write_all_deadline(mut c, bytes.view_of(), deadline_ns)?
+}
+
+/// Send an `Error` reply to an incoming `MethodCall`.
+pub fn DbusConn.send_error(
+    mut c: DbusConn,
+    reply_serial: u32,
+    dest: Option<str>,
+    error_name: str,
+    message: str,
+) needs { AfSys } fails { DbusError } {
+    let serial = dbus_alloc_serial(mut c)
+    let body_enc = DbusEncoder.new()
+    let sig: str = if message.is_empty() {
+        ""
+    } else {
+        body_enc.write_string(message)
+        "s"
+    }
+    let bytes = dbus_encode_message(
+        .Error,
+        0,
+        serial,
+        DbusHeaderFields {
+            error_name: .Some(error_name.clone())
+            reply_serial: .Some(reply_serial)
+            destination: dest.clone()
+            signature: move sig
+        },
+        body_enc.view_of(),
+    )
+    let deadline_ns = dbus_deadline_ns(DBUS_DEFAULT_TIMEOUT_MS)
+    dbus_write_all_deadline(mut c, bytes.view_of(), deadline_ns)?
+}
+
+/// Emit a D-Bus `Signal`.
+priv fn dbus_conn_send_signal(
+    mut c: DbusConn,
+    path: str,
+    iface: str,
+    member: str,
+    body_sig: str,
+    body_bytes: [u8],
+) needs { AfSys } fails { DbusError } {
+    let serial = dbus_alloc_serial(mut c)
+    let bytes = dbus_encode_message(
+        .Signal,
+        0,
+        serial,
+        DbusHeaderFields {
+            path: .Some(path.clone())
+            interface: .Some(iface.clone())
+            member: .Some(member.clone())
+            signature: body_sig.clone()
+        },
+        body_bytes,
+    )
+    let deadline_ns = dbus_deadline_ns(DBUS_DEFAULT_TIMEOUT_MS)
+    dbus_write_all_deadline(mut c, bytes.view_of(), deadline_ns)?
+}
+
+/// Subscribe to a D-Bus match rule via `org.freedesktop.DBus.AddMatch`.
+pub fn DbusConn.add_match(mut c: DbusConn, rule: str) needs { AfSys } fails { DbusError } {
+    let enc = DbusEncoder.new()
+    enc.write_string(rule)
+    let _ = c.call_blocking(
+        DBUS_DEST,
+        DBUS_PATH,
+        DBUS_IFACE,
+        "AddMatch",
+        "s",
+        enc.view_of(),
+        DBUS_DEFAULT_TIMEOUT_MS,
+    )?
+}
+
+/// Unsubscribe from a D-Bus match rule via `org.freedesktop.DBus.RemoveMatch`.
+pub fn DbusConn.remove_match(mut c: DbusConn, rule: str) needs { AfSys } fails { DbusError } {
+    let enc = DbusEncoder.new()
+    enc.write_string(rule)
+    let _ = c.call_blocking(
+        DBUS_DEST,
+        DBUS_PATH,
+        DBUS_IFACE,
+        "RemoveMatch",
+        "s",
+        enc.view_of(),
+        DBUS_DEFAULT_TIMEOUT_MS,
+    )?
+}
+
+/// Query the unique bus name owning `name`, or `.None` if unowned.
+pub fn DbusConn.get_name_owner(mut c: DbusConn, name: str) -> Option<str> needs { AfSys } fails { DbusError } {
+    let enc = DbusEncoder.new()
+    enc.write_string(name)
+    let res = try c.call_blocking(
+        DBUS_DEST,
+        DBUS_PATH,
+        DBUS_IFACE,
+        "GetNameOwner",
+        "s",
+        enc.view_of(),
+        DBUS_DEFAULT_TIMEOUT_MS,
+    )
+    match move res {
+        .Ok(reply) => .Some(reply.decode_string()?)
+        .Err(DbusError.Remote { name: err_name, message: _ }) if err_name == "org.freedesktop.DBus.Error.NameHasNoOwner" => .None
+        .Err(e) => fail e
+    }
+}
+
+/// Request ownership of a well-known bus name (`org.freedesktop.DBus.RequestName`).
+priv fn dbus_conn_request_name(mut c: DbusConn, name: str, flags: u32) -> u32 needs { AfSys } fails { DbusError } {
+    let enc = DbusEncoder.new()
+    enc.write_string(name)
+    enc.write_u32(flags)
+    let reply = c.call_blocking(
+        DBUS_DEST,
+        DBUS_PATH,
+        DBUS_IFACE,
+        "RequestName",
+        "su",
+        enc.view_of(),
+        DBUS_DEFAULT_TIMEOUT_MS,
+    )?
+    reply.decode_u32()?
+}
+
+/// Release ownership of a well-known bus name (`org.freedesktop.DBus.ReleaseName`).
+pub fn DbusConn.release_name(mut c: DbusConn, name: str) -> u32 needs { AfSys } fails { DbusError } {
+    let enc = DbusEncoder.new()
+    enc.write_string(name)
+    let reply = c.call_blocking(
+        DBUS_DEST,
+        DBUS_PATH,
+        DBUS_IFACE,
+        "ReleaseName",
+        "s",
+        enc.view_of(),
+        DBUS_DEFAULT_TIMEOUT_MS,
+    )?
+    reply.decode_u32()?
+}
+
+/// Query `ActiveProfile` from `org.freedesktop.UPower.PowerProfiles` (blocking, bounded).
+pub fn DbusConn.get_ppd_active_profile(mut c: DbusConn, timeout_ms: u64) -> str needs { AfSys } fails { DbusError } {
+    let enc = DbusEncoder.new()
+    enc.write_string(DBUS_PPD_DEST)
+    enc.write_string("ActiveProfile")
+    let reply = c.call_blocking(
+        DBUS_PPD_DEST,
+        DBUS_PPD_PATH,
+        DBUS_PROPS_IFACE,
+        "Get",
+        "ss",
+        enc.view_of(),
+        timeout_ms,
+    )?
+    reply.decode_variant_string()?
+}
+
+/// Send an async `org.freedesktop.DBus.Properties.Get` for PPD `ActiveProfile`.
+/// Returns the call serial to match against an incoming `MethodReturn`/`Error`.
+pub fn DbusConn.send_get_ppd_active_profile_async(mut c: DbusConn) -> u32 needs { AfSys } fails { DbusError } {
+    let enc = DbusEncoder.new()
+    enc.write_string(DBUS_PPD_DEST)
+    enc.write_string("ActiveProfile")
+    c.send_call_async(
+        DBUS_PPD_DEST,
+        DBUS_PPD_PATH,
+        DBUS_PROPS_IFACE,
+        "Get",
+        "ss",
+        enc.view_of(),
+    )?
+}
+
+/// Non-blocking drain for an `epoll` loop.
+///
+/// Returns all previously buffered messages plus any complete messages currently
+/// readable on the socket. Fails `DbusError.Disconnected` when the peer has closed
+/// the connection and no messages remain.
+pub fn DbusConn.drain_incoming(mut c: DbusConn) -> Vec<DbusMessage> needs { AfSys } fails { DbusError } {
+    let out: Vec<DbusMessage> = std.mem.take(mut c.pending)
+
+    if !c.eof && c.fd >= 0 {
+        let tmp: [u8; 16384] = [0; 16384]
+        while true {
+            let n = AfSys.fd_read(c.fd, mut tmp)
+            if n == 0 {
+                c.eof = true
+                break
+            }
+            if n > 0 {
+                c.read_buf.push_bytes(tmp[0..n.to_u64()])
+                continue
+            }
+            if n == -DBUS_EINTR {
+                continue
+            }
+            if n == -DBUS_EAGAIN {
+                break
+            }
+            fail DbusError.Io { code: (-n).to_i32(), detail: "D-Bus read failed" }
+        }
+    }
+
+    while true {
+        let decoded = dbus_try_decode_message(c.read_buf.view_of())?
+        let .Some(frame) = decoded else {
+            break
+        }
+        c.read_buf.consume(frame.consumed)
+        out.push(move frame.msg)
+    }
+
+    if out.is_empty() && (c.eof || c.fd < 0) {
+        fail DbusError.Disconnected
+    }
+    out
+}

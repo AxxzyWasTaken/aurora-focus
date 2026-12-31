@@ -1,0 +1,747 @@
+// Niri backend: newline-delimited JSON event stream carrying the full window state.
+
+priv const NIRI_CONNECT_TIMEOUT_MS: i64 = 1000
+priv const NIRI_MAX_LINE_BUF: u64 = 16_777_216
+priv const NIRI_MAX_REPLY_LEN: u64 = 65_536
+
+@derive(Copy, Eq)
+priv struct NiriWinInfo {
+    pid: Option<i32>
+    workspace_id: Option<u64>
+}
+
+priv struct NiriWsInfo {
+    output: Option<str>
+    is_active: bool
+}
+
+priv struct NiriParsedWs {
+    id: u64
+    output: Option<str>
+    is_active: bool
+}
+
+@derive(Copy)
+priv struct NiriParsedWin {
+    id: u64
+    pid: Option<i32>
+    workspace_id: Option<u64>
+}
+
+priv struct NiriSockCandidate {
+    mtime: i64
+    path: str
+}
+
+/// Niri compositor backend.
+pub struct NiriBackend {
+    priv fd: i32
+    priv rest: std.bytes.Bytes
+    priv read_buf: std.bytes.Bytes
+    priv windows: Option<Map<u64, NiriWinInfo>>
+    priv workspaces: Option<Map<u64, NiriWsInfo>>
+}
+
+// --- JSON parsing helpers ----------------------------------------------------
+
+priv fn niri_parse_opt_str(c: std.json.Cursor, field: str) -> Result<Option<str>, str> {
+    let kind = match (try c.kind()) {
+        .Ok(k) => k
+        .Err(e) => return .Err("invalid event json: ${e.format()}")
+    }
+    match kind {
+        .Null => .Ok(.None)
+        .Str => match (try c.as_str()) {
+            .Ok(s) => .Ok(.Some(move s))
+            .Err(e) => .Err("invalid event json: $field: ${e.format()}")
+        }
+        _ => .Err("invalid event json: expected string or null for $field")
+    }
+}
+
+priv fn niri_parse_opt_i32(c: std.json.Cursor, field: str) -> Result<Option<i32>, str> {
+    let kind = match (try c.kind()) {
+        .Ok(k) => k
+        .Err(e) => return .Err("invalid event json: ${e.format()}")
+    }
+    match kind {
+        .Null => .Ok(.None)
+        .Number => match (try c.as_i64()) {
+            .Ok(v) => {
+                if v >= std.i32.MIN.to_i64() && v <= std.i32.MAX.to_i64() {
+                    .Ok(.Some(v.to_i32()))
+                } else {
+                    .Err("invalid event json: $field out of i32 range")
+                }
+            }
+            .Err(e) => .Err("invalid event json: $field: ${e.format()}")
+        }
+        _ => .Err("invalid event json: expected integer or null for $field")
+    }
+}
+
+priv fn niri_parse_opt_u64(c: std.json.Cursor, field: str) -> Result<Option<u64>, str> {
+    let kind = match (try c.kind()) {
+        .Ok(k) => k
+        .Err(e) => return .Err("invalid event json: ${e.format()}")
+    }
+    match kind {
+        .Null => .Ok(.None)
+        .Number => match (try c.as_u64()) {
+            .Ok(v) => .Ok(.Some(v))
+            .Err(e) => .Err("invalid event json: $field: ${e.format()}")
+        }
+        _ => .Err("invalid event json: expected u64 or null for $field")
+    }
+}
+
+priv fn niri_parse_workspace(c: std.json.Cursor) -> Result<NiriParsedWs, str> {
+    let kind = match (try c.kind()) {
+        .Ok(k) => k
+        .Err(e) => return .Err("invalid event json: ${e.format()}")
+    }
+    if !(kind is .Object) {
+        return .Err("invalid event json: expected workspace object")
+    }
+    let cur = c
+    let has_id: bool = false
+    let has_active: bool = false
+    let id: u64 = 0
+    let output: Option<str> = .None
+    let is_active: bool = false
+    loop {
+        let f_opt = match (try cur.next_field()) {
+            .Ok(v) => v
+            .Err(e) => return .Err("invalid event json: ${e.format()}")
+        }
+        let .Some(f) = f_opt else { break }
+        if f.key_eq("id") {
+            match (try f.value.as_u64()) {
+                .Ok(v) => {
+                    id = v
+                    has_id = true
+                }
+                .Err(e) => return .Err("invalid event json: workspace.id: ${e.format()}")
+            }
+        } else if f.key_eq("output") {
+            output = niri_parse_opt_str(f.value, "workspace.output")?
+        } else if f.key_eq("is_active") {
+            match (try f.value.as_bool()) {
+                .Ok(v) => {
+                    is_active = v
+                    has_active = true
+                }
+                .Err(e) => return .Err("invalid event json: workspace.is_active: ${e.format()}")
+            }
+        }
+    }
+    if !has_id || !has_active {
+        return .Err("invalid event json: workspace missing required field")
+    }
+    .Ok(NiriParsedWs { id, output: move output, is_active })
+}
+
+priv fn niri_parse_window(c: std.json.Cursor) -> Result<NiriParsedWin, str> {
+    let kind = match (try c.kind()) {
+        .Ok(k) => k
+        .Err(e) => return .Err("invalid event json: ${e.format()}")
+    }
+    if !(kind is .Object) {
+        return .Err("invalid event json: expected window object")
+    }
+    let cur = c
+    let has_id: bool = false
+    let id: u64 = 0
+    let pid: Option<i32> = .None
+    let workspace_id: Option<u64> = .None
+    loop {
+        let f_opt = match (try cur.next_field()) {
+            .Ok(v) => v
+            .Err(e) => return .Err("invalid event json: ${e.format()}")
+        }
+        let .Some(f) = f_opt else { break }
+        if f.key_eq("id") {
+            match (try f.value.as_u64()) {
+                .Ok(v) => {
+                    id = v
+                    has_id = true
+                }
+                .Err(e) => return .Err("invalid event json: window.id: ${e.format()}")
+            }
+        } else if f.key_eq("pid") {
+            pid = niri_parse_opt_i32(f.value, "window.pid")?
+        } else if f.key_eq("workspace_id") {
+            workspace_id = niri_parse_opt_u64(f.value, "window.workspace_id")?
+        }
+    }
+    if !has_id {
+        return .Err("invalid event json: window missing required field `id`")
+    }
+    .Ok(NiriParsedWin { id, pid, workspace_id })
+}
+
+priv fn niri_parse_workspaces_changed(c: std.json.Cursor) -> Result<Map<u64, NiriWsInfo>, str> {
+    let kind = match (try c.kind()) {
+        .Ok(k) => k
+        .Err(e) => return .Err("invalid event json: ${e.format()}")
+    }
+    if !(kind is .Object) {
+        return .Err("invalid event json: expected WorkspacesChanged object")
+    }
+    let cur = c
+    let found: bool = false
+    let next: Map<u64, NiriWsInfo> = Map.new()
+    loop {
+        let f_opt = match (try cur.next_field()) {
+            .Ok(v) => v
+            .Err(e) => return .Err("invalid event json: ${e.format()}")
+        }
+        let .Some(f) = f_opt else { break }
+        if f.key_eq("workspaces") {
+            let ak = match (try f.value.kind()) {
+                .Ok(k) => k
+                .Err(e) => return .Err("invalid event json: ${e.format()}")
+            }
+            if !(ak is .Array) {
+                return .Err("invalid event json: expected workspaces array")
+            }
+            found = true
+            let arr = f.value
+            loop {
+                let elem_opt = match (try arr.next_elem()) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err("invalid event json: ${e.format()}")
+                }
+                let .Some(elem) = elem_opt else { break }
+                let ws = niri_parse_workspace(elem)?
+                next.insert(ws.id, NiriWsInfo { output: move ws.output, is_active: ws.is_active })
+            }
+        }
+    }
+    if !found {
+        return .Err("invalid event json: WorkspacesChanged missing `workspaces`")
+    }
+    .Ok(move next)
+}
+
+priv fn niri_parse_windows_changed(c: std.json.Cursor) -> Result<Map<u64, NiriWinInfo>, str> {
+    let kind = match (try c.kind()) {
+        .Ok(k) => k
+        .Err(e) => return .Err("invalid event json: ${e.format()}")
+    }
+    if !(kind is .Object) {
+        return .Err("invalid event json: expected WindowsChanged object")
+    }
+    let cur = c
+    let found: bool = false
+    let next: Map<u64, NiriWinInfo> = Map.new()
+    loop {
+        let f_opt = match (try cur.next_field()) {
+            .Ok(v) => v
+            .Err(e) => return .Err("invalid event json: ${e.format()}")
+        }
+        let .Some(f) = f_opt else { break }
+        if f.key_eq("windows") {
+            let ak = match (try f.value.kind()) {
+                .Ok(k) => k
+                .Err(e) => return .Err("invalid event json: ${e.format()}")
+            }
+            if !(ak is .Array) {
+                return .Err("invalid event json: expected windows array")
+            }
+            found = true
+            let arr = f.value
+            loop {
+                let elem_opt = match (try arr.next_elem()) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err("invalid event json: ${e.format()}")
+                }
+                let .Some(elem) = elem_opt else { break }
+                let w = niri_parse_window(elem)?
+                next.insert(w.id, NiriWinInfo { pid: w.pid, workspace_id: w.workspace_id })
+            }
+        }
+    }
+    if !found {
+        return .Err("invalid event json: WindowsChanged missing `windows`")
+    }
+    .Ok(move next)
+}
+
+priv fn niri_parse_id_body(c: std.json.Cursor, label: str) -> Result<u64, str> {
+    let kind = match (try c.kind()) {
+        .Ok(k) => k
+        .Err(e) => return .Err("invalid event json: ${e.format()}")
+    }
+    if !(kind is .Object) {
+        return .Err("invalid event json: expected $label object")
+    }
+    let cur = c
+    let has_id: bool = false
+    let id: u64 = 0
+    loop {
+        let f_opt = match (try cur.next_field()) {
+            .Ok(v) => v
+            .Err(e) => return .Err("invalid event json: ${e.format()}")
+        }
+        let .Some(f) = f_opt else { break }
+        if f.key_eq("id") {
+            match (try f.value.as_u64()) {
+                .Ok(v) => {
+                    id = v
+                    has_id = true
+                }
+                .Err(e) => return .Err("invalid event json: $label.id: ${e.format()}")
+            }
+        }
+    }
+    if !has_id {
+        return .Err("invalid event json: $label missing `id`")
+    }
+    .Ok(id)
+}
+
+priv fn niri_parse_window_opened_or_changed(c: std.json.Cursor) -> Result<NiriParsedWin, str> {
+    let kind = match (try c.kind()) {
+        .Ok(k) => k
+        .Err(e) => return .Err("invalid event json: ${e.format()}")
+    }
+    if !(kind is .Object) {
+        return .Err("invalid event json: expected WindowOpenedOrChanged object")
+    }
+    let cur = c
+    let out: Option<NiriParsedWin> = .None
+    loop {
+        let f_opt = match (try cur.next_field()) {
+            .Ok(v) => v
+            .Err(e) => return .Err("invalid event json: ${e.format()}")
+        }
+        let .Some(f) = f_opt else { break }
+        if f.key_eq("window") {
+            out = .Some(niri_parse_window(f.value)?)
+        }
+    }
+    match out {
+        .Some(w) => .Ok(w)
+        .None => .Err("invalid event json: WindowOpenedOrChanged missing `window`")
+    }
+}
+
+priv fn niri_apply_event_line(mut b: NiriBackend, line: [u8]) -> Result<BackendChange, str> {
+    let root = std.json.Cursor.new(line)
+    let doc_opt = match (try root.next_doc()) {
+        .Ok(v) => v
+        .Err(e) => return .Err("invalid event json: ${e.format()}")
+    }
+    let .Some(doc) = doc_opt else {
+        return .Err("invalid event json: empty event")
+    }
+    if !root.at_end() {
+        return .Err("trailing event json")
+    }
+    let kind = match (try doc.kind()) {
+        .Ok(k) => k
+        .Err(e) => return .Err("invalid event json: ${e.format()}")
+    }
+    if !(kind is .Object) {
+        return .Err("invalid event json: expected Niri event JSON object")
+    }
+
+    let need: BackendChange = .None
+    loop {
+        let f_opt = match (try doc.next_field()) {
+            .Ok(v) => v
+            .Err(e) => return .Err("invalid event json: ${e.format()}")
+        }
+        let .Some(f) = f_opt else { break }
+
+        let change: BackendChange = if f.key_eq("WorkspacesChanged") {
+            let next = niri_parse_workspaces_changed(f.value)?
+            b.workspaces = .Some(move next)
+            .Rescan
+        } else if f.key_eq("WorkspaceActivated") {
+            let activated_id = niri_parse_id_body(f.value, "WorkspaceActivated")?
+            let ws_opt = std.mem.replace(mut b.workspaces, .None)
+            match move ws_opt {
+                .Some(ws_map) => {
+                    let target_out_opt: Option<Option<str>> = match ws_map.get_view(activated_id) {
+                        .Some(info) => .Some(info.output.clone())
+                        .None => .None
+                    }
+                    let ch: BackendChange = if target_out_opt is .Some(target_out) {
+                        ws_map.for_each_mut { wid, mut info =>
+                            if info.output == target_out {
+                                info.is_active = wid == activated_id
+                            }
+                        }
+                        .Refresh
+                    } else {
+                        .None
+                    }
+                    b.workspaces = .Some(move ws_map)
+                    ch
+                }
+                .None => .None
+            }
+        } else if f.key_eq("WindowsChanged") {
+            let next = niri_parse_windows_changed(f.value)?
+            b.windows = .Some(move next)
+            .Rescan
+        } else if f.key_eq("WindowOpenedOrChanged") {
+            let win = niri_parse_window_opened_or_changed(f.value)?
+            let win_opt = std.mem.replace(mut b.windows, .None)
+            match move win_opt {
+                .Some(win_map) => {
+                    let new_val = NiriWinInfo { pid: win.pid, workspace_id: win.workspace_id }
+                    let old = win_map.replace(win.id, new_val)
+                    b.windows = .Some(move win_map)
+                    if old == .Some(new_val) {
+                        .None
+                    } else if old is .Some(o) && o.pid == new_val.pid {
+                        .Refresh
+                    } else {
+                        .Rescan
+                    }
+                }
+                .None => .None
+            }
+        } else if f.key_eq("WindowClosed") {
+            let closed_id = niri_parse_id_body(f.value, "WindowClosed")?
+            let win_opt = std.mem.replace(mut b.windows, .None)
+            match move win_opt {
+                .Some(win_map) => {
+                    let _ = win_map.remove(closed_id)
+                    b.windows = .Some(move win_map)
+                    .Rescan
+                }
+                .None => .None
+            }
+        } else {
+            .None
+        }
+
+        need = stronger_change(need, change)
+    }
+
+    .Ok(need)
+}
+
+priv fn niri_is_ascii_whitespace_only(line: [u8]) -> bool {
+    for b in line {
+        if b != ' ' && b != '\t' && b != '\n' && b != '\r' && b != 12 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn niri_reply_is_ok(reply: [u8]) -> Result<bool, str> {
+    let root = std.json.Cursor.new(reply)
+    let doc_opt = match (try root.next_doc()) {
+        .Ok(v) => v
+        .Err(e) => return .Err("invalid event stream reply: ${e.format()}")
+    }
+    let .Some(doc) = doc_opt else {
+        return .Err("invalid event stream reply: empty")
+    }
+    if !root.at_end() {
+        return .Err("invalid event stream reply: trailing data")
+    }
+    let kind = match (try doc.kind()) {
+        .Ok(k) => k
+        .Err(e) => return .Err("invalid event stream reply: ${e.format()}")
+    }
+    if !(kind is .Object) {
+        return .Ok(false)
+    }
+    match (try doc.get_field("Ok")) {
+        .Ok(opt) => .Ok(opt.is_some())
+        .Err(e) => .Err("invalid event stream reply: ${e.format()}")
+    }
+}
+
+// --- Discovery & socket I/O --------------------------------------------------
+
+priv fn niri_candidate_sockets(
+    runtime_dir: str,
+    socket_override: Option<str>,
+) -> Vec<str> needs { AfSys, std.sys.Fs } {
+    let found: Vec<NiriSockCandidate> = []
+    if (try std.sys.Fs.list(runtime_dir)) is .Ok(entries) {
+        for entry in entries {
+            if entry.name.len() >= 10
+                && entry.name.starts_with("niri.")
+                && entry.name.ends_with(".sock")
+            {
+                let path = std.path.join(runtime_dir, entry.name)
+                let mtime = AfSys.stat_mtime_ns(path)
+                if mtime >= 0 {
+                    found.push(NiriSockCandidate { mtime, path: move path })
+                }
+            }
+        }
+    }
+    found.sort_by { a, b => b.mtime.cmp(a.mtime) }
+
+    let out: Vec<str> = Vec.with_capacity(found.len() + 1)
+    if socket_override is .Some(s) && !s.is_empty() {
+        out.push(s.clone())
+    }
+    for item in move found {
+        out.push(move item.path)
+    }
+    out
+}
+
+priv fn niri_write_all(fd: i32, data: [u8]) -> Result<(), str> needs { AfSys } {
+    let sent: u64 = 0
+    while sent < data.len() {
+        let n = AfSys.fd_write(fd, data[sent..])
+        if n == 0 {
+            return .Err("connection closed")
+        }
+        if n < 0 {
+            return .Err("errno ${-n}")
+        }
+        sent += n.to_u64()
+    }
+    .Ok(())
+}
+
+// --- Public API --------------------------------------------------------------
+
+/// Create an unconnected instance (for unit testing `niri_feed` and `niri_snapshot`).
+priv fn niri_new_unconnected() -> NiriBackend {
+    NiriBackend {
+        fd: -1
+        rest: std.bytes.Bytes.with_capacity(4096)
+        read_buf: std.bytes.Bytes.with_capacity(8192)
+        windows: .None
+        workspaces: .None
+    }
+}
+
+/// Discover and connect to a running Niri instance under `runtime_dir`.
+///
+/// Tries `$NIRI_SOCKET` first, then `<runtime_dir>/niri.*.sock` sorted by
+/// modification time (newest first).
+pub fn niri_connect(runtime_dir: str) -> Result<Option<NiriBackend>, str> needs { AfSys, std.sys.Fs, std.sys.Env } {
+    let env_sock = std.sys.Env.var_non_empty("NIRI_SOCKET")
+    niri_connect_with_socket(runtime_dir, env_sock)
+}
+
+/// Connect with an explicit optional socket override (useful for tests).
+pub fn niri_connect_with_socket(
+    runtime_dir: str,
+    socket_override: Option<str>,
+) -> Result<Option<NiriBackend>, str> needs { AfSys, std.sys.Fs } {
+    let candidates = niri_candidate_sockets(runtime_dir, socket_override)
+    for path in move candidates {
+        let fd = AfSys.unix_connect_path(path, NIRI_CONNECT_TIMEOUT_MS)
+        if fd < 0 {
+            continue
+        }
+
+        if niri_write_all(fd, "\"EventStream\"\n") is .Err(e) {
+            let _ = AfSys.fd_close(fd)
+            return .Err("failed to request event stream: $e")
+        }
+
+        // Read byte-by-byte until '\n' so initial event lines immediately
+        // following the Ok reply stay unread in the kernel buffer for epoll.
+        let reply = std.bytes.Bytes.with_capacity(64)
+        let byte: [u8; 1] = [0; 1]
+        loop {
+            let n = AfSys.fd_read(fd, mut byte)
+            if n == 0 {
+                let _ = AfSys.fd_close(fd)
+                return .Err("connection closed")
+            }
+            if n < 0 {
+                let _ = AfSys.fd_close(fd)
+                return .Err("failed to read event stream reply: errno ${-n}")
+            }
+            reply.push_byte(byte[0])
+            if byte[0] == '\n' {
+                break
+            }
+            if reply.len() > NIRI_MAX_REPLY_LEN {
+                let _ = AfSys.fd_close(fd)
+                return .Err("event stream reply too long")
+            }
+        }
+
+        let ok = match niri_reply_is_ok(reply.view_of()) {
+            .Ok(v) => v
+            .Err(e) => {
+                let _ = AfSys.fd_close(fd)
+                return .Err(move e)
+            }
+        }
+        if !ok {
+            let _ = AfSys.fd_close(fd)
+            return .Err("event stream refused")
+        }
+
+        let nb = AfSys.fd_set_nonblock(fd, 1)
+        if nb < 0 {
+            let _ = AfSys.fd_close(fd)
+            return .Err("failed to set non-blocking mode: errno ${-nb}")
+        }
+
+        return .Ok(.Some(NiriBackend {
+            fd
+            rest: std.bytes.Bytes.with_capacity(4096)
+            read_buf: std.bytes.Bytes.with_capacity(8192)
+            windows: .None
+            workspaces: .None
+        }))
+    }
+    .Ok(.None)
+}
+
+/// Lowercase backend name (`"niri"`).
+pub fn niri_name(_b: NiriBackend) -> str { "niri" }
+
+/// Non-blocking file descriptor to monitor in `epoll`.
+pub fn niri_raw_fd(b: NiriBackend) -> Option<i32> {
+    if b.fd >= 0 { .Some(b.fd) } else { .None }
+}
+
+/// Close the Niri event stream socket. Idempotent.
+pub fn niri_close(mut b: NiriBackend) needs { AfSys } {
+    if b.fd >= 0 {
+        let _ = AfSys.fd_close(b.fd)
+        b.fd = -1
+    }
+}
+
+/// Digest event bytes from Niri's event stream.
+pub fn niri_feed(mut b: NiriBackend, data: [u8]) -> Result<BackendChange, str> {
+    b.rest.push_bytes(data)
+
+    let last_nl_opt = std.bytes.rfind_byte(b.rest.view_of(), '\n')
+    let .Some(last_nl) = last_nl_opt else {
+        if b.rest.len() > NIRI_MAX_LINE_BUF {
+            b.rest.clear()
+            return .Err("event line exceeds maximum buffer size")
+        }
+        return .Ok(.None)
+    }
+
+    // Move buffer out so `niri_apply_event_line` can mutate `b` cleanly, then restore.
+    let raw = std.mem.replace(mut b.rest, std.bytes.Bytes.new())
+    let need: BackendChange = .None
+    let parse_err: Option<str> = .None
+    let start: u64 = 0
+    for i in 0..=last_nl {
+        if i == last_nl || raw.byte(i) == '\n' {
+            let line = raw.view_range(start, i)
+            if !niri_is_ascii_whitespace_only(line) {
+                match niri_apply_event_line(mut b, line) {
+                    .Ok(ch) => need = stronger_change(need, ch)
+                    .Err(e) => {
+                        parse_err = .Some(move e)
+                        break
+                    }
+                }
+            }
+            start = i + 1
+        }
+    }
+
+    raw.consume(last_nl + 1)
+    b.rest = move raw
+
+    if parse_err is .Some(e) {
+        return .Err(move e)
+    }
+    if b.rest.len() > NIRI_MAX_LINE_BUF {
+        b.rest.clear()
+        return .Err("event line exceeds maximum buffer size")
+    }
+
+    if b.windows.is_some() && b.workspaces.is_some() {
+        .Ok(need)
+    } else {
+        .Ok(.None)
+    }
+}
+
+/// Drain all currently available bytes from the Niri event socket without blocking.
+pub fn niri_on_readable(mut b: NiriBackend) -> BackendChange needs { AfSys, std.sys.Stdio } {
+    if b.fd < 0 {
+        return .Lost
+    }
+
+    b.read_buf.clear()
+    let tmp: [u8; 8192] = [0; 8192]
+    let eof: bool = false
+    let eagain: i64 = -std.os.EAGAIN.to_i64()
+
+    loop {
+        let n = AfSys.fd_read(b.fd, mut tmp)
+        if n == 0 {
+            eof = true
+            break
+        }
+        if n > 0 {
+            b.read_buf.push_bytes(tmp[0..n.to_u64()])
+        } else if n == eagain {
+            break
+        } else {
+            eof = true
+            break
+        }
+    }
+
+    if eof {
+        niri_close(mut b)
+        return .Lost
+    }
+
+    let buf = std.mem.replace(mut b.read_buf, std.bytes.Bytes.new())
+    let res = niri_feed(mut b, buf.view_of())
+    b.read_buf = move buf
+
+    match res {
+        .Ok(change) => change
+        .Err(e) => {
+            std.sys.Stdio.eprintln("niri: bad event stream ($e)")
+            niri_close(mut b)
+            .Lost
+        }
+    }
+}
+
+/// Zero-round-trip snapshot computed from cached Niri event stream state.
+/// Returns `.Ok(.None)` until both `WorkspacesChanged` and `WindowsChanged` have arrived.
+pub fn niri_snapshot(b: NiriBackend) -> Result<Option<Snapshot>, str> {
+    let .Some(windows) = b.windows else { return .Ok(.None) }
+    let .Some(workspaces) = b.workspaces else { return .Ok(.None) }
+
+    let shown: Set<u64> = Set.new()
+    workspaces.for_each { ws_id, info =>
+        if info.is_active {
+            if info.output is .Some(o) && !o.is_empty() {
+                let _ = shown.insert(ws_id)
+            }
+        }
+    }
+
+    let entries: Vec<WindowEntry> = Vec.with_capacity(windows.len())
+    windows.for_each { wid, info =>
+        let visible = if info.workspace_id is .Some(w) {
+            shown.contains(w)
+        } else {
+            false
+        }
+        entries.push(WindowEntry {
+            wid: "$wid"
+            pid: info.pid ?? 0
+            visible
+        })
+    }
+
+    .Ok(.Some(make_snapshot(entries.view_of())))
+}

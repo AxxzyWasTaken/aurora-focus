@@ -1,0 +1,625 @@
+// Unit and fake-socket tests for Sway and i3 IPC backends.
+
+priv fn i3_test_set_i64(xs: [i64]) -> Set<i64> {
+    let s: Set<i64> = Set.new()
+    for x in xs {
+        let _ = s.insert(x)
+    }
+    s
+}
+
+priv fn i3_test_set_i32(xs: [i32]) -> Set<i32> {
+    let s: Set<i32> = Set.new()
+    for x in xs {
+        let _ = s.insert(x)
+    }
+    s
+}
+
+priv fn i3_test_set_str(xs: [str]) -> Set<str> {
+    let s: Set<str> = Set.new()
+    for x in xs {
+        let _ = s.insert(x.clone())
+    }
+    s
+}
+
+priv fn i3_test_con(
+    cid: i64,
+    kind: str,
+    move nodes: Vec<I3TreeNode>,
+    move floating: Vec<I3TreeNode>,
+    layout: str,
+    focus_opt: Option<Vec<i64>>,
+    pid: Option<i32>,
+    window: Option<u32>,
+    visible: Option<bool>,
+    name_override: Option<str>,
+) -> I3TreeNode {
+    let focus: Vec<i64> = match focus_opt {
+        .Some(f) => f.clone()
+        .None => {
+            let def: Vec<i64> = []
+            for n in nodes {
+                def.push(n.id)
+            }
+            for n in floating {
+                def.push(n.id)
+            }
+            def
+        }
+    }
+    let name: str = match name_override {
+        .Some(n) => n.clone()
+        .None => "n$cid"
+    }
+    I3TreeNode {
+        id: cid
+        kind: .Some(kind.clone())
+        layout: .Some(layout.clone())
+        name: .Some(move name)
+        pid
+        window
+        visible
+        focus: move focus
+        nodes: move nodes
+        floating_nodes: move floating
+    }
+}
+
+priv fn i3_test_seen(tree: I3TreeNode) -> Set<i64> {
+    let wins = i3_windows(tree)
+    let out: Set<i64> = Set.new()
+    for w in wins {
+        if w.visible {
+            let _ = out.insert(w.id)
+        }
+    }
+    out
+}
+
+priv fn i3_test_output(move workspaces: Vec<I3TreeNode>, front: Option<i64>, name: str) -> I3TreeNode {
+    let front_focus: Option<Vec<i64>> = match front {
+        .Some(f) => .Some([f])
+        .None => .None
+    }
+    let content = i3_test_con(90, "con", move workspaces, [], "splith", front_focus, .None, .None, .None, .None)
+    let dock_win = i3_test_con(93, "con", [], [], "splith", .None, .None, .Some(93), .None, .None)
+    let dock = i3_test_con(92, "dockarea", [move dock_win], [], "dockarea", .None, .None, .None, .None, .None)
+    i3_test_con(
+        91,
+        "output",
+        [move dock, move content],
+        [],
+        "output",
+        .Some([90, 92]),
+        .None,
+        .None,
+        .None,
+        .Some(name.clone()),
+    )
+}
+
+priv fn i3_test_ev(kind: u32, change: str) -> Vec<u8> {
+    let payload = "{\"change\":\"$change\"}"
+    i3_pack(kind, payload)
+}
+
+priv fn i3_test_recv_exact(fd: std.os.Fd, need: u64) -> Option<std.bytes.Bytes> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(need)
+    while buf.len() < need {
+        let rem = need - buf.len()
+        match (try std.sys.Net.recv_upto(fd, mut buf, rem)) {
+            .Ok(0) => return .None
+            .Ok(_) => {}
+            .Err(_) => return .None
+        }
+    }
+    .Some(move buf)
+}
+
+test "i3ipc: sway tree visibility" {
+    let w4 = i3_test_con(4, "con", [], [], "splith", .None, .Some(10), .None, .Some(true), .None)
+    let w5 = i3_test_con(5, "con", [], [], "splith", .None, .Some(11), .None, .Some(false), .None)
+    let ws3 = i3_test_con(3, "workspace", [move w4, move w5], [], "splith", .None, .None, .None, .None, .None)
+
+    let w7 = i3_test_con(7, "con", [], [], "splith", .None, .Some(12), .None, .Some(false), .None)
+    let w8 = i3_test_con(8, "floating_con", [], [], "splith", .None, .Some(13), .None, .Some(true), .None)
+    let ws6 = i3_test_con(6, "workspace", [move w7], [move w8], "splith", .None, .None, .None, .None, .None)
+
+    let out2 = i3_test_con(2, "output", [move ws3, move ws6], [], "splith", .None, .None, .None, .None, .None)
+    let tree = i3_test_con(1, "root", [move out2], [], "splith", .None, .None, .None, .None, .None)
+
+    let all: Set<i64> = Set.new()
+    for w in i3_windows(tree) {
+        let _ = all.insert(w.id)
+    }
+    assert all == i3_test_set_i64([4, 5, 7, 8])
+    assert i3_test_seen(tree) == i3_test_set_i64([4, 8])
+}
+
+test "i3ipc: i3 tree focus, tabs, floating, and scratchpad" {
+    // Front workspace
+    let ws10 = i3_test_con(
+        10, "workspace",
+        [i3_test_con(11, "con", [], [], "splith", .None, .None, .Some(1), .None, .None)],
+        [], "splith", .None, .None, .None, .None, .None,
+    )
+    let ws20 = i3_test_con(
+        20, "workspace",
+        [i3_test_con(21, "con", [], [], "splith", .None, .None, .Some(2), .None, .None)],
+        [], "splith", .None, .None, .None, .None, .None,
+    )
+    let out1 = i3_test_output([move ws10, move ws20], .Some(20), "eDP-1")
+    let root1 = i3_test_con(1, "root", [move out1], [], "splith", .None, .None, .None, .None, .None)
+    assert i3_test_seen(root1) == i3_test_set_i64([93, 21])
+
+    // Tabs and stacking
+    let layouts: Vec<str> = ["tabbed", "stacked"]
+    for layout in layouts {
+        let c15 = i3_test_con(15, "con", [], [], "splith", .None, .None, .Some(5), .None, .None)
+        let c16 = i3_test_con(16, "con", [], [], "splith", .None, .None, .Some(6), .None, .None)
+        let c14 = i3_test_con(14, "con", [move c15, move c16], [], "splith", .None, .None, .None, .None, .None)
+        let c13 = i3_test_con(13, "con", [], [], "splith", .None, .None, .Some(3), .None, .None)
+        let c12 = i3_test_con(12, "con", [move c13, move c14], [], layout, .Some([14, 13]), .None, .None, .None, .None)
+        let c11 = i3_test_con(11, "con", [], [], "splith", .None, .None, .Some(1), .None, .None)
+        let ws = i3_test_con(10, "workspace", [move c11, move c12], [], "splith", .None, .None, .None, .None, .None)
+        let out_tab = i3_test_output([move ws], .None, "eDP-1")
+        let root_tab = i3_test_con(1, "root", [move out_tab], [], "splith", .None, .None, .None, .None, .None)
+        assert i3_test_seen(root_tab) == i3_test_set_i64([93, 11, 15, 16])
+    }
+
+    // Focus on a floating window hides no tab
+    let f11 = i3_test_con(11, "con", [], [], "splith", .None, .None, .Some(1), .None, .None)
+    let f12 = i3_test_con(12, "con", [], [], "splith", .None, .None, .Some(2), .None, .None)
+    let f14 = i3_test_con(14, "con", [], [], "splith", .None, .None, .Some(4), .None, .None)
+    let f13 = i3_test_con(13, "floating_con", [move f14], [], "splith", .None, .None, .None, .None, .None)
+    let ws_fl = i3_test_con(10, "workspace", [move f11, move f12], [move f13], "tabbed", .Some([13, 12, 11]), .None, .None, .None, .None)
+    let out_fl = i3_test_output([move ws_fl], .None, "eDP-1")
+    let root_fl = i3_test_con(1, "root", [move out_fl], [], "splith", .None, .None, .None, .None, .None)
+    assert i3_test_seen(root_fl) == i3_test_set_i64([93, 11, 12, 14])
+
+    // Scratchpad (__i3) is never visible
+    let s12 = i3_test_con(12, "con", [], [], "splith", .None, .None, .Some(2), .None, .None)
+    let s11 = i3_test_con(11, "floating_con", [move s12], [], "splith", .None, .None, .None, .None, .None)
+    let ws_sc = i3_test_con(10, "workspace", [], [move s11], "splith", .None, .None, .None, .None, .None)
+    let out_sc = i3_test_output([move ws_sc], .None, "__i3")
+    let root_sc = i3_test_con(1, "root", [move out_sc], [], "splith", .None, .None, .None, .None, .None)
+    assert i3_test_seen(root_sc).is_empty()
+}
+
+test "i3ipc: framing, chunking, and event classification" {
+    let empty_payload: [u8; 0] = []
+    let hdr = i3_pack(I3_GET_TREE, empty_payload)
+    let expected = std.bytes.Bytes.new()
+    expected.push_bytes(I3_MAGIC)
+    expected.push_u32_le(0)
+    expected.push_u32_le(4)
+    assert hdr.view_of().eq(expected.view_of())
+
+    let cases: Vec<(u32, str, BackendChange)> = [
+        (I3_WINDOW, "new", .Rescan),
+        (I3_WINDOW, "close", .Rescan),
+        (I3_WINDOW, "move", .Refresh),
+        (I3_WINDOW, "focus", .Refresh),
+        (I3_WINDOW, "fullscreen_mode", .Refresh),
+        (I3_WINDOW, "floating", .Refresh),
+        (I3_WINDOW, "title", .None),
+        (I3_WINDOW, "urgent", .None),
+        (I3_WINDOW, "mark", .None),
+        (I3_WORKSPACE, "focus", .Refresh),
+        (I3_WORKSPACE, "move", .Refresh),
+        (I3_WORKSPACE, "rename", .None),
+        (I3_OUTPUT, "unspecified", .Refresh),
+        (I3_BINDING, "run", .Refresh),
+    ]
+    let sway = sway_new_unconnected()
+    for c in cases {
+        let frame = i3_test_ev(c.0, c.1)
+        assert sway_feed(mut sway, frame.view_of()) == .Ok(c.2)
+    }
+
+    // Strongest wins within one read
+    let batch = std.bytes.Bytes.new()
+    batch.push_bytes(i3_test_ev(I3_WINDOW, "move").view_of())
+    batch.push_bytes(i3_test_ev(I3_WINDOW, "title").view_of())
+    assert sway_feed(mut sway, batch.view_of()) == .Ok(.Refresh)
+
+    let msgs = std.bytes.Bytes.new()
+    msgs.push_bytes(i3_test_ev(I3_WINDOW, "title").view_of())
+    msgs.push_bytes(i3_test_ev(I3_WORKSPACE, "focus").view_of())
+    msgs.push_bytes(i3_test_ev(I3_WINDOW, "new").view_of())
+    msgs.push_bytes(i3_test_ev(I3_WINDOW, "title").view_of())
+    assert sway_feed(mut sway, msgs.view_of()) == .Ok(.Rescan)
+
+    // Split across arbitrary chunk sizes (1..=19 bytes)
+    for step in 1u64..=19u64 {
+        let b = sway_new_unconnected()
+        let strongest: BackendChange = .None
+        let pos: u64 = 0
+        while pos < msgs.len() {
+            let end = if pos + step < msgs.len() { pos + step } else { msgs.len() }
+            let ch_res = sway_feed(mut b, msgs.view_range(pos, end))
+            let ch = match ch_res {
+                .Ok(v) => v
+                .Err(_) => {
+                    assert false
+                    BackendChange.None
+                }
+            }
+            strongest = stronger_change(strongest, ch)
+            pos = end
+        }
+        assert strongest == .Rescan
+        assert sway_buffered_len(b) == 0
+    }
+
+    // Realistic Sway window event with nested container payload
+    let full_window_ev = i3_pack(
+        I3_WINDOW,
+        "{\"change\":\"new\",\"container\":{\"id\":42,\"name\":\"foot\",\"pid\":1234,\"nodes\":[],\"rect\":{\"x\":0,\"y\":0}}}",
+    )
+    assert sway_feed(mut sway, full_window_ev.view_of()) == .Ok(.Rescan)
+
+    // Garbage magic
+    let bad = sway_new_unconnected()
+    assert sway_feed(mut bad, b"HTTP/1.1 400 Bad Request").is_err()
+}
+
+test "i3ipc: fake sway socket roundtrip and garbage" {
+    provide { std.sys.Host, AfSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "afsw")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let runtime = tmp.path()
+        let sock_path = std.path.join(runtime, "sway-ipc.1001.77.sock")
+        let lraw = std.os.into_raw(std.sys.Unix.listen(sock_path, 8)?)
+        let garbage = std.sync.Atomic.new(false)
+        let sub_ok = std.sync.Atomic.new(false)
+
+        scope {
+            let srv = fork {
+                let listener = std.os.from_raw(lraw)
+                defer std.sys.Net.close_quiet(move listener)
+                let ev_raw: i32 = -1
+
+                loop {
+                    let conn = match (try std.sys.Net.accept(listener)) {
+                        .Ok(c) => c
+                        .Err(_) => break
+                    }
+                    let .Some(hdr) = i3_test_recv_exact(conn, I3_HEADER_SIZE) else {
+                        std.sys.Net.close_quiet(move conn)
+                        break
+                    }
+                    let parsed = match i3_unpack_header(hdr.view_of()) {
+                        .Ok(v) => v
+                        .Err(_) => {
+                            std.sys.Net.close_quiet(move conn)
+                            break
+                        }
+                    }
+                    let size = parsed.0
+                    let kind = parsed.1
+                    let body = if size > 0 {
+                        match i3_test_recv_exact(conn, size) {
+                            .Some(b) => b
+                            .None => {
+                                std.sys.Net.close_quiet(move conn)
+                                break
+                            }
+                        }
+                    } else {
+                        std.bytes.Bytes.new()
+                    }
+
+                    if kind == I3_SUBSCRIBE {
+                        if body.view_of().eq(b"[\"window\",\"workspace\",\"output\",\"binding\"]") {
+                            sub_ok.store(true, .SeqCst)
+                        }
+                        let ok_rep = i3_pack(I3_SUBSCRIBE, "{\"success\":true}")
+                        let _ = try std.sys.Net.send(conn, ok_rep.view_of())
+                        let frame = i3_pack(I3_WORKSPACE, "{\"change\":\"focus\"}")
+                        let pos: u64 = 0
+                        while pos < frame.len() {
+                            let end = if pos + 5 < frame.len() { pos + 5 } else { frame.len() }
+                            let _ = try std.sys.Net.send(conn, frame.view_of()[pos..end])
+                            pos = end
+                        }
+                        ev_raw = std.os.into_raw(move conn)
+                    } else if kind == I3_GET_TREE {
+                        if garbage.load(.SeqCst) {
+                            let _ = try std.sys.Net.send(conn, b"garbage-garbage")
+                        } else {
+                            let tree = "{\"id\":1,\"type\":\"root\",\"nodes\":[{\"id\":2,\"type\":\"output\",\"nodes\":[{\"id\":3,\"type\":\"workspace\",\"nodes\":[{\"id\":4,\"type\":\"con\",\"pid\":100,\"visible\":true},{\"id\":7,\"type\":\"con\",\"pid\":200,\"visible\":false}]}]}]}"
+                            let rep = i3_pack(I3_GET_TREE, tree)
+                            let _ = try std.sys.Net.send(conn, rep.view_of())
+                        }
+                        std.sys.Net.close_quiet(move conn)
+                    } else {
+                        std.sys.Net.close_quiet(move conn)
+                    }
+
+                    if garbage.load(.SeqCst) && ev_raw >= 0 {
+                        let ec = std.os.from_raw(ev_raw)
+                        ev_raw = -1
+                        let _ = try std.sys.Net.send(ec, b"this is not i3 IPC at all")
+                        std.sys.Net.close_quiet(move ec)
+                        break
+                    }
+                }
+
+                if ev_raw >= 0 {
+                    std.sys.Net.close_quiet(std.os.from_raw(ev_raw))
+                }
+            }
+
+            let conn_res = sway_connect_with_socket(runtime, .None)
+            let backend = match move conn_res {
+                .Ok(.Some(b)) => b
+                _ => {
+                    srv.join_ok()
+                    assert false
+                    return
+                }
+            }
+            assert sway_name(backend) == "sway"
+            assert sway_raw_fd(backend).is_some()
+            assert sub_ok.load(.SeqCst)
+
+            let snap_res = sway_snapshot(mut backend)
+            let snap = match move snap_res {
+                .Ok(.Some(s)) => s
+                _ => {
+                    sway_close(mut backend)
+                    srv.join_ok()
+                    assert false
+                    return
+                }
+            }
+            assert snap.window_pids == i3_test_set_i32([100, 200])
+            assert snap.visible_pids == i3_test_set_i32([100])
+            assert snap.visible_ids == i3_test_set_str(["4"])
+
+            // Chunked workspace focus event -> Refresh
+            let fd: i32 = match sway_raw_fd(backend) {
+                .Some(f) => f
+                .None => {
+                    assert false
+                    -1
+                }
+            }
+            let saw_refresh: bool = false
+            for _ in 0..16 {
+                assert AfSys.fd_poll_read(fd, 2000) > 0
+                if sway_on_readable(mut backend) == .Refresh {
+                    saw_refresh = true
+                    break
+                }
+            }
+            assert saw_refresh
+
+            // Trigger garbage GET_TREE + garbage event stream
+            garbage.store(true, .SeqCst)
+            assert sway_snapshot(mut backend).is_err()
+
+            let saw_lost: bool = false
+            for _ in 0..16 {
+                assert AfSys.fd_poll_read(fd, 2000) > 0
+                if sway_on_readable(mut backend) == .Lost {
+                    saw_lost = true
+                    break
+                }
+            }
+            assert saw_lost
+            assert sway_raw_fd(backend).is_none()
+
+            srv.join_ok()
+        }
+    }
+}
+
+test "i3ipc: i3 discovers i3 subdirectory socket" {
+    provide { std.sys.Host, AfSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "afi3")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let runtime = tmp.path()
+        let i3_dir = std.path.join(runtime, "i3")
+        std.sys.Fs.make_dir_all(i3_dir)?
+        let sock_path = std.path.join(i3_dir, "ipc-socket.77")
+        let lraw = std.os.into_raw(std.sys.Unix.listen(sock_path, 8)?)
+        let done_flag = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move done_flag)
+
+        scope {
+            let srv = fork {
+                let listener = std.os.from_raw(lraw)
+                defer std.sys.Net.close_quiet(move listener)
+                if (try std.sys.Net.accept(listener)) is .Ok(conn) {
+                    if i3_test_recv_exact(conn, I3_HEADER_SIZE) is .Some(hdr) {
+                        if i3_unpack_header(hdr.view_of()) is .Ok(parsed) {
+                            if parsed.0 > 0 {
+                                let _ = i3_test_recv_exact(conn, parsed.0)
+                            }
+                            let rep = i3_pack(I3_SUBSCRIBE, "{\"success\":true}")
+                            let _ = try std.sys.Net.send(conn, rep.view_of())
+                            let _ = done_flag.wait_timeout(2_000_000_000)
+                        }
+                    }
+                    std.sys.Net.close_quiet(move conn)
+                }
+            }
+
+            let conn_res = i3_connect_with_socket(runtime, .None)
+            let backend = match move conn_res {
+                .Ok(.Some(b)) => b
+                _ => {
+                    done_flag.notify_all()
+                    srv.join_ok()
+                    assert false
+                    return
+                }
+            }
+            assert i3_name(backend) == "i3"
+            assert i3_raw_fd(backend).is_some()
+            i3_close(mut backend)
+            assert i3_raw_fd(backend).is_none()
+            done_flag.notify_all()
+
+            srv.join_ok()
+        }
+    }
+}
+
+test "i3ipc: i3 resolves x11 pids via display" {
+    provide { std.sys.Host, AfSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "afi3x")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let runtime = tmp.path()
+        let i3_dir = std.path.join(runtime, "i3")
+        std.sys.Fs.make_dir_all(i3_dir)?
+        let i3_sock = std.path.join(i3_dir, "ipc-socket.77")
+        let x11_sock = std.path.join(runtime, "X99")
+
+        let i3_lraw = std.os.into_raw(std.sys.Unix.listen(i3_sock, 8)?)
+        let x11_lraw = std.os.into_raw(std.sys.Unix.listen(x11_sock, 8)?)
+
+        scope {
+            let i3_srv = fork {
+                let listener = std.os.from_raw(i3_lraw)
+                defer std.sys.Net.close_quiet(move listener)
+                let ev_raw: i32 = -1
+                loop {
+                    let conn = match (try std.sys.Net.accept(listener)) {
+                        .Ok(c) => c
+                        .Err(_) => break
+                    }
+                    let .Some(hdr) = i3_test_recv_exact(conn, I3_HEADER_SIZE) else {
+                        std.sys.Net.close_quiet(move conn)
+                        break
+                    }
+                    let parsed = match i3_unpack_header(hdr.view_of()) {
+                        .Ok(v) => v
+                        .Err(_) => {
+                            std.sys.Net.close_quiet(move conn)
+                            break
+                        }
+                    }
+                    if parsed.0 > 0 {
+                        let _ = i3_test_recv_exact(conn, parsed.0)
+                    }
+                    if parsed.1 == I3_SUBSCRIBE {
+                        let rep = i3_pack(I3_SUBSCRIBE, "{\"success\":true}")
+                        let _ = try std.sys.Net.send(conn, rep.view_of())
+                        ev_raw = std.os.into_raw(move conn)
+                    } else if parsed.1 == I3_GET_TREE {
+                        let tree = "{\"id\":1,\"type\":\"root\",\"nodes\":[{\"id\":2,\"type\":\"output\",\"name\":\"eDP-1\",\"nodes\":[{\"id\":3,\"type\":\"con\",\"focus\":[4,6],\"nodes\":[{\"id\":4,\"type\":\"workspace\",\"nodes\":[{\"id\":5,\"type\":\"con\",\"window\":1001}]},{\"id\":6,\"type\":\"workspace\",\"nodes\":[{\"id\":7,\"type\":\"con\",\"window\":1002}]}]}]}]}"
+                        let rep = i3_pack(I3_GET_TREE, tree)
+                        let _ = try std.sys.Net.send(conn, rep.view_of())
+                        std.sys.Net.close_quiet(move conn)
+                        break
+                    } else {
+                        std.sys.Net.close_quiet(move conn)
+                    }
+                }
+                if ev_raw >= 0 {
+                    std.sys.Net.close_quiet(std.os.from_raw(ev_raw))
+                }
+            }
+
+            let x11_srv = fork {
+                let listener = std.os.from_raw(x11_lraw)
+                defer std.sys.Net.close_quiet(move listener)
+                if (try std.sys.Net.accept(listener)) is .Ok(conn) {
+                    if i3_test_recv_exact(conn, 12).is_some() {
+                        let info = std.bytes.Bytes.zeroed(36)
+                        info.put_u32_le(32, 0x100)
+                        let setup = std.bytes.Bytes.with_capacity(44)
+                        setup.push_byte(1)
+                        setup.push_byte(0)
+                        setup.push_u16_le(11)
+                        setup.push_u16_le(0)
+                        setup.push_u16_le(9)
+                        setup.push_bytes(info.view_of())
+                        let _ = try std.sys.Net.send(conn, setup.view_of())
+
+                        loop {
+                            let .Some(hdr) = i3_test_recv_exact(conn, 4) else { break }
+                            let opcode = hdr.byte(0)
+                            let minor = hdr.byte(1)
+                            let len_words: u64 = std.bytes.load_u16_le(hdr.view_of(), 2).to_u64()
+                            let .Some(body) = i3_test_recv_exact(conn, (len_words - 1) * 4) else { break }
+
+                            if opcode == X11_QUERY_EXTENSION {
+                                let nlen: u64 = std.bytes.load_u16_le(body.view_of(), 0).to_u64()
+                                let name = std.text.from_utf8_slice(body.view_range(4, 4 + nlen)) ?? ""
+                                let r = std.bytes.Bytes.zeroed(32)
+                                r.set(0, X11_REPLY)
+                                if name == "X-Resource" {
+                                    r.set(8, 1)
+                                    r.set(9, 140)
+                                }
+                                let _ = try std.sys.Net.send(conn, r.view_of())
+                            } else if opcode == X11_INTERN_ATOM {
+                                let r = std.bytes.Bytes.zeroed(32)
+                                r.set(0, X11_REPLY)
+                                r.put_u32_le(8, 1)
+                                let _ = try std.sys.Net.send(conn, r.view_of())
+                            } else if opcode == 140 && minor == X11_XRES_QUERY_VERSION {
+                                let r = std.bytes.Bytes.zeroed(32)
+                                r.set(0, X11_REPLY)
+                                r.put_u16_le(8, 1)
+                                r.put_u16_le(10, 2)
+                                let _ = try std.sys.Net.send(conn, r.view_of())
+                            } else if opcode == 140 && minor == X11_XRES_QUERY_CLIENT_IDS {
+                                let win = std.bytes.load_u32_le(body.view_of(), 4)
+                                let pid: u32 = if win == 1001 { 501 } else { 502 }
+                                let r = std.bytes.Bytes.zeroed(48)
+                                r.set(0, X11_REPLY)
+                                r.put_u32_le(4, 4)
+                                r.put_u32_le(44, pid)
+                                let _ = try std.sys.Net.send(conn, r.view_of())
+                            } else {
+                                break
+                            }
+                        }
+                    }
+                    std.sys.Net.close_quiet(move conn)
+                }
+            }
+
+            let conn_res = i3_connect_with_socket(runtime, .None)
+            let backend = match move conn_res {
+                .Ok(.Some(b)) => b
+                _ => {
+                    i3_srv.join_ok()
+                    x11_srv.join_ok()
+                    assert false
+                    return
+                }
+            }
+            i3_set_x11_socket_override(mut backend, x11_sock)
+
+            let snap_res = i3_snapshot(mut backend)
+            let snap = match move snap_res {
+                .Ok(.Some(s)) => s
+                _ => {
+                    i3_close(mut backend)
+                    i3_srv.join_ok()
+                    x11_srv.join_ok()
+                    assert false
+                    return
+                }
+            }
+            assert snap.window_pids == i3_test_set_i32([501, 502])
+            assert snap.visible_pids == i3_test_set_i32([501])
+            assert snap.visible_ids == i3_test_set_str(["5"])
+
+            i3_close(mut backend)
+            i3_srv.join_ok()
+            x11_srv.join_ok()
+        }
+    }
+}

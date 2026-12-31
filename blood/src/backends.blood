@@ -1,0 +1,249 @@
+// Compositor backend registry wrapper and uniform dispatch over all 7 backends.
+
+/// Sum type over every supported compositor backend.
+pub enum AnyBackend {
+    Hyprland(HyprBackend)
+    Niri(NiriBackend)
+    Sway(SwayBackend)
+    I3(I3Backend)
+    KWin(KWinBackend)
+    Gnome(GnomeBackend)
+    X11(X11Backend)
+}
+
+/// Outcome of probing candidate backends.
+pub struct BackendConnectResult {
+    pub backend: Option<AnyBackend>
+    pub reasons: Vec<str>
+}
+
+/// Connect to the first available compositor backend matching `choice`.
+///
+/// Returns `.Some(backend)` on success alongside any non-fatal failure reasons from
+/// earlier candidates, or `.None` with all collected failure reasons.
+pub fn backend_connect(
+    choice: str,
+    runtime_dir: str,
+) -> BackendConnectResult needs { AfSys, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let desktop = std.sys.Env.var("XDG_CURRENT_DESKTOP")
+    let order = reg_candidates(choice, desktop)
+    let reasons: Vec<str> = []
+
+    for name in order {
+        if name == "hyprland" {
+            match hypr_connect(runtime_dir) {
+                .Ok(.Some(b)) => return BackendConnectResult { backend: .Some(.Hyprland(move b)), reasons: move reasons }
+                .Ok(.None) => {}
+                .Err(e) => reasons.push("$name: $e")
+            }
+        } else if name == "niri" {
+            match niri_connect(runtime_dir) {
+                .Ok(.Some(b)) => return BackendConnectResult { backend: .Some(.Niri(move b)), reasons: move reasons }
+                .Ok(.None) => {}
+                .Err(e) => reasons.push("$name: $e")
+            }
+        } else if name == "sway" {
+            match sway_connect(runtime_dir) {
+                .Ok(.Some(b)) => return BackendConnectResult { backend: .Some(.Sway(move b)), reasons: move reasons }
+                .Ok(.None) => {}
+                .Err(e) => reasons.push("$name: $e")
+            }
+        } else if name == "i3" {
+            match i3_connect(runtime_dir) {
+                .Ok(.Some(b)) => return BackendConnectResult { backend: .Some(.I3(move b)), reasons: move reasons }
+                .Ok(.None) => {}
+                .Err(e) => reasons.push("$name: $e")
+            }
+        } else if name == "kwin" {
+            match try KWinBackend.connect_new(runtime_dir) {
+                .Ok(.Some(b)) => return BackendConnectResult { backend: .Some(.KWin(move b)), reasons: move reasons }
+                .Ok(.None) => {}
+                .Err(e) => reasons.push("$name: ${e.display()}")
+            }
+        } else if name == "gnome" {
+            match try GnomeBackend.connect_new(runtime_dir) {
+                .Ok(.Some(b)) => return BackendConnectResult { backend: .Some(.Gnome(move b)), reasons: move reasons }
+                .Ok(.None) => {}
+                .Err(e) => reasons.push("$name: ${e.display()}")
+            }
+        } else if name == "x11" {
+            match x11_connect(runtime_dir) {
+                .Ok(.Some(b)) => return BackendConnectResult { backend: .Some(.X11(move b)), reasons: move reasons }
+                .Ok(.None) => {}
+                .Err(e) => reasons.push("$name: $e")
+            }
+        } else {
+            reasons.push("$name: unknown backend '$name'")
+        }
+    }
+
+    BackendConnectResult { backend: .None, reasons: move reasons }
+}
+
+/// Short lowercase name of the active backend.
+pub fn backend_name(b: AnyBackend) -> str {
+    match b {
+        .Hyprland(h) => hypr_name(h)
+        .Niri(n) => niri_name(n)
+        .Sway(s) => sway_name(s)
+        .I3(i) => i3_name(i)
+        .KWin(k) => k.name()
+        .Gnome(g) => g.name()
+        .X11(x) => x11_name(x)
+    }
+}
+
+/// Non-blocking file descriptor to monitor in `epoll`, if connected.
+pub fn backend_raw_fd(b: AnyBackend) -> Option<i32> {
+    match b {
+        .Hyprland(h) => hypr_raw_fd(h)
+        .Niri(n) => niri_raw_fd(n)
+        .Sway(s) => sway_raw_fd(s)
+        .I3(i) => i3_raw_fd(i)
+        .KWin(k) => k.raw_fd()
+        .Gnome(g) => g.raw_fd()
+        .X11(x) => x11_raw_fd(x)
+    }
+}
+
+/// Drain pending events from the backend without blocking.
+pub fn backend_on_readable(mut b: AnyBackend) -> BackendChange needs { AfSys, std.sys.Stdio } {
+    match move b {
+        .Hyprland(h) => {
+            let x = move h
+            let ch = hypr_on_readable(mut x)
+            b = .Hyprland(move x)
+            ch
+        }
+        .Niri(n) => {
+            let x = move n
+            let ch = niri_on_readable(mut x)
+            b = .Niri(move x)
+            ch
+        }
+        .Sway(s) => {
+            let x = move s
+            let ch = sway_on_readable(mut x)
+            b = .Sway(move x)
+            ch
+        }
+        .I3(i) => {
+            let x = move i
+            let ch = i3_on_readable(mut x)
+            b = .I3(move x)
+            ch
+        }
+        .KWin(k) => {
+            let x = move k
+            let ch = x.on_readable()
+            b = .KWin(move x)
+            ch
+        }
+        .Gnome(g) => {
+            let x = move g
+            let ch = x.on_readable()
+            b = .Gnome(move x)
+            ch
+        }
+        .X11(x0) => {
+            let x = move x0
+            let ch = x11_on_readable(mut x)
+            b = .X11(move x)
+            ch
+        }
+    }
+}
+
+/// Query or read the current window visibility snapshot.
+pub fn backend_snapshot(mut b: AnyBackend) -> Result<Option<Snapshot>, str> needs { AfSys, std.sys.Fs, std.sys.Env } {
+    match move b {
+        .Hyprland(h) => {
+            let x = move h
+            let res = hypr_snapshot(mut x)
+            b = .Hyprland(move x)
+            res
+        }
+        .Niri(n) => {
+            let x = move n
+            let res = niri_snapshot(x)
+            b = .Niri(move x)
+            res
+        }
+        .Sway(s) => {
+            let x = move s
+            let res = sway_snapshot(mut x)
+            b = .Sway(move x)
+            res
+        }
+        .I3(i) => {
+            let x = move i
+            let res = i3_snapshot(mut x)
+            b = .I3(move x)
+            res
+        }
+        .KWin(k) => {
+            let x = move k
+            let res = x.snapshot()
+            b = .KWin(move x)
+            .Ok(move res)
+        }
+        .Gnome(g) => {
+            let x = move g
+            let res = x.snapshot()
+            b = .Gnome(move x)
+            .Ok(move res)
+        }
+        .X11(x0) => {
+            let x = move x0
+            let res = x11_snapshot(mut x)
+            b = .X11(move x)
+            res
+        }
+    }
+}
+
+/// Close the backend and clean up any compositor-side state. Idempotent.
+pub fn backend_close(mut b: AnyBackend) needs { AfSys } {
+    match move b {
+        .Hyprland(h) => {
+            let x = move h
+            hypr_close(mut x)
+            b = .Hyprland(move x)
+        }
+        .Niri(n) => {
+            let x = move n
+            niri_close(mut x)
+            b = .Niri(move x)
+        }
+        .Sway(s) => {
+            let x = move s
+            sway_close(mut x)
+            b = .Sway(move x)
+        }
+        .I3(i) => {
+            let x = move i
+            i3_close(mut x)
+            b = .I3(move x)
+        }
+        .KWin(k) => {
+            let x = move k
+            x.close()
+            b = .KWin(move x)
+        }
+        .Gnome(g) => {
+            let x = move g
+            x.close()
+            b = .Gnome(move x)
+        }
+        .X11(x0) => {
+            let x = move x0
+            x11_close(mut x)
+            b = .X11(move x)
+        }
+    }
+}
+
+/// Remove any compositor-side state left behind by a killed daemon instance.
+pub fn backend_clean_up(runtime_dir: str) needs { AfSys, std.sys.Env, std.sys.Fs } {
+    kwin_clean_up(runtime_dir)
+}

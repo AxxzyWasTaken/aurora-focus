@@ -1,0 +1,949 @@
+// Sway and i3 backends: the binary `i3-ipc` protocol.
+
+priv const I3_CONNECT_TIMEOUT_MS: i64 = 1000
+priv const I3_MAX_IPC_PAYLOAD: u64 = 67_108_864
+priv const I3_SUBSCRIBE_PAYLOAD: str = "[\"window\",\"workspace\",\"output\",\"binding\"]"
+
+pub const I3_MAGIC: [u8; 6] = b"i3-ipc"
+pub const I3_HEADER_SIZE: u64 = 14
+pub const I3_SUBSCRIBE: u32 = 2
+pub const I3_GET_TREE: u32 = 4
+pub const I3_EVENT: u32 = 2_147_483_648
+pub const I3_WORKSPACE: u32 = 2_147_483_648
+pub const I3_OUTPUT: u32 = 2_147_483_649
+pub const I3_WINDOW: u32 = 2_147_483_651
+pub const I3_BINDING: u32 = 2_147_483_653
+
+/// Events subscribed on both Sway and i3.
+pub fn i3_events() -> Vec<str> {
+    ["window", "workspace", "output", "binding"]
+}
+
+/// Pack an i3-ipc binary frame: `"i3-ipc"` + u32 length + u32 type + payload.
+pub fn i3_pack(kind: u32, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(I3_HEADER_SIZE + payload.len())
+    out.push_bytes(I3_MAGIC)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_u32_le(kind)
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Unpack a 14-byte i3-ipc header into `(payload_size, message_kind)`.
+pub fn i3_unpack_header(data: [u8]) -> Result<(u64, u32), str> {
+    if data.len() < I3_HEADER_SIZE {
+        return .Err("truncated i3 IPC header")
+    }
+    if !std.bytes.starts_with(data, I3_MAGIC) {
+        return .Err("not an i3 IPC message")
+    }
+    let size: u64 = std.bytes.load_u32_le(data, 6).to_u64()
+    let kind: u32 = std.bytes.load_u32_le(data, 10)
+    .Ok((size, kind))
+}
+
+/// Container node in a Sway / i3 `GET_TREE` reply.
+pub struct I3TreeNode {
+    pub id: i64
+    pub kind: Option<str> = .None
+    pub layout: Option<str> = .None
+    pub name: Option<str> = .None
+    pub pid: Option<i32> = .None
+    pub window: Option<u32> = .None
+    pub visible: Option<bool> = .None
+    pub focus: Vec<i64> = []
+    pub nodes: Vec<I3TreeNode> = []
+    pub floating_nodes: Vec<I3TreeNode> = []
+}
+
+/// Window extracted from a Sway / i3 tree along with its visibility.
+@derive(Copy, Eq)
+pub struct I3TreeWindow {
+    pub id: i64
+    pub pid: Option<i32>
+    pub window: Option<u32>
+    pub visible: bool
+}
+
+priv fn i3_walk_tree(node: I3TreeNode, shown: bool, mut out: Vec<I3TreeWindow>) {
+    let has_pid = if node.pid is .Some(p) { p != 0 } else { false }
+    let has_win = if node.window is .Some(w) { w != 0 } else { false }
+    if has_pid || has_win {
+        out.push(I3TreeWindow {
+            id: node.id
+            pid: node.pid
+            window: node.window
+            visible: node.visible ?? shown
+        })
+    }
+
+    let is_tab_or_stack = if node.layout is .Some(l) {
+        l == "tabbed" || l == "stacked"
+    } else {
+        false
+    }
+    let is_con = if node.kind is .Some(k) { k == "con" } else { false }
+    let has_ws_child: bool = false
+    if is_con {
+        for kid in node.nodes {
+            if kid.kind is .Some(kk) && kk == "workspace" {
+                has_ws_child = true
+                break
+            }
+        }
+    }
+    let one = is_tab_or_stack || has_ws_child
+
+    let front: Option<i64> = if node.focus.len() > 0 {
+        .Some(node.focus[0])
+    } else {
+        .None
+    }
+
+    let next_shown = if (node.kind is .Some(k) && k == "output")
+        && (node.name is .Some(n) && n.starts_with("__"))
+    {
+        false // the scratchpad
+    } else {
+        shown
+    }
+
+    // The focus may be on a floating window; then every tab counts.
+    let front_in_kids: bool = false
+    if one {
+        if front is .Some(f) {
+            for kid in node.nodes {
+                if kid.id == f {
+                    front_in_kids = true
+                    break
+                }
+            }
+        }
+    }
+
+    for kid in node.nodes {
+        let tucked = front_in_kids && (front != .Some(kid.id))
+        i3_walk_tree(kid, next_shown && !tucked, mut out)
+    }
+    for kid in node.floating_nodes {
+        i3_walk_tree(kid, next_shown, mut out)
+    }
+}
+
+/// Extract every window from a Sway or i3 `GET_TREE` tree with visibility.
+///
+/// Sway reports `visible` directly on nodes. i3 omits it, so visibility is
+/// inferred by following focus order: each output shows its first workspace in
+/// focus order, and a tabbed or stacked container shows its focused child
+/// (unless focus is currently on a floating window).
+pub fn i3_windows(tree: I3TreeNode) -> Vec<I3TreeWindow> {
+    let out: Vec<I3TreeWindow> = []
+    i3_walk_tree(tree, true, mut out)
+    out
+}
+
+// --- JSON parsing helpers ----------------------------------------------------
+
+priv fn i3_parse_opt_str(c: std.json.Cursor, field: str) -> Result<Option<str>, str> {
+    let kind = match (try c.kind()) {
+        .Ok(k) => k
+        .Err(e) => return .Err("invalid json: ${e.format()}")
+    }
+    match kind {
+        .Null => .Ok(.None)
+        .Str => match (try c.as_str()) {
+            .Ok(s) => .Ok(.Some(move s))
+            .Err(e) => .Err("invalid $field: ${e.format()}")
+        }
+        _ => .Err("expected string or null for $field")
+    }
+}
+
+priv fn i3_parse_opt_bool(c: std.json.Cursor, field: str) -> Result<Option<bool>, str> {
+    let kind = match (try c.kind()) {
+        .Ok(k) => k
+        .Err(e) => return .Err("invalid json: ${e.format()}")
+    }
+    match kind {
+        .Null => .Ok(.None)
+        .Bool => match (try c.as_bool()) {
+            .Ok(b) => .Ok(.Some(b))
+            .Err(e) => .Err("invalid $field: ${e.format()}")
+        }
+        _ => .Err("expected bool or null for $field")
+    }
+}
+
+priv fn i3_parse_opt_i32(c: std.json.Cursor, field: str) -> Result<Option<i32>, str> {
+    let kind = match (try c.kind()) {
+        .Ok(k) => k
+        .Err(e) => return .Err("invalid json: ${e.format()}")
+    }
+    match kind {
+        .Null => .Ok(.None)
+        .Number => match (try c.as_i64()) {
+            .Ok(v) => {
+                if v >= std.i32.MIN.to_i64() && v <= std.i32.MAX.to_i64() {
+                    .Ok(.Some(v.to_i32()))
+                } else {
+                    .Err("integer out of i32 range for $field")
+                }
+            }
+            .Err(e) => .Err("invalid $field: ${e.format()}")
+        }
+        _ => .Err("expected integer or null for $field")
+    }
+}
+
+priv fn i3_parse_opt_u32(c: std.json.Cursor, field: str) -> Result<Option<u32>, str> {
+    let kind = match (try c.kind()) {
+        .Ok(k) => k
+        .Err(e) => return .Err("invalid json: ${e.format()}")
+    }
+    match kind {
+        .Null => .Ok(.None)
+        .Number => match (try c.as_u64()) {
+            .Ok(v) => {
+                if v <= std.u32.MAX.to_u64() {
+                    .Ok(.Some(v.to_u32()))
+                } else {
+                    .Err("integer out of u32 range for $field")
+                }
+            }
+            .Err(e) => .Err("invalid $field: ${e.format()}")
+        }
+        _ => .Err("expected unsigned integer or null for $field")
+    }
+}
+
+priv fn i3_parse_focus_vec(c: std.json.Cursor) -> Result<Vec<i64>, str> {
+    let kind = match (try c.kind()) {
+        .Ok(k) => k
+        .Err(e) => return .Err("invalid json: ${e.format()}")
+    }
+    match kind {
+        .Null => .Ok([])
+        .Array => {
+            let cur = c
+            let out: Vec<i64> = []
+            loop {
+                let elem_opt = match (try cur.next_elem()) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err("invalid focus array: ${e.format()}")
+                }
+                let .Some(elem) = elem_opt else { break }
+                match (try elem.as_i64()) {
+                    .Ok(v) => out.push(v)
+                    .Err(e) => return .Err("invalid focus id: ${e.format()}")
+                }
+            }
+            .Ok(move out)
+        }
+        _ => .Err("expected array or null for focus")
+    }
+}
+
+priv fn i3_parse_node_vec(c: std.json.Cursor) -> Result<Vec<I3TreeNode>, str> {
+    let kind = match (try c.kind()) {
+        .Ok(k) => k
+        .Err(e) => return .Err("invalid json: ${e.format()}")
+    }
+    match kind {
+        .Null => .Ok([])
+        .Array => {
+            let cur = c
+            let out: Vec<I3TreeNode> = []
+            loop {
+                let elem_opt = match (try cur.next_elem()) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err("invalid node array: ${e.format()}")
+                }
+                let .Some(elem) = elem_opt else { break }
+                out.push(i3_parse_tree_node(elem)?)
+            }
+            .Ok(move out)
+        }
+        _ => .Err("expected array or null for child nodes")
+    }
+}
+
+priv fn i3_parse_tree_node(c: std.json.Cursor) -> Result<I3TreeNode, str> {
+    let kind = match (try c.kind()) {
+        .Ok(k) => k
+        .Err(e) => return .Err("invalid json: ${e.format()}")
+    }
+    if !(kind is .Object) {
+        return .Err("expected tree node object")
+    }
+    let cur = c
+    let has_id: bool = false
+    let id: i64 = 0
+    let node_kind: Option<str> = .None
+    let layout: Option<str> = .None
+    let name: Option<str> = .None
+    let pid: Option<i32> = .None
+    let window: Option<u32> = .None
+    let visible: Option<bool> = .None
+    let focus: Vec<i64> = []
+    let nodes: Vec<I3TreeNode> = []
+    let floating_nodes: Vec<I3TreeNode> = []
+
+    loop {
+        let f_opt = match (try cur.next_field()) {
+            .Ok(v) => v
+            .Err(e) => return .Err("invalid json: ${e.format()}")
+        }
+        let .Some(f) = f_opt else { break }
+        if f.key_eq("id") {
+            match (try f.value.as_i64()) {
+                .Ok(v) => {
+                    id = v
+                    has_id = true
+                }
+                .Err(e) => return .Err("invalid node id: ${e.format()}")
+            }
+        } else if f.key_eq("type") {
+            node_kind = i3_parse_opt_str(f.value, "type")?
+        } else if f.key_eq("layout") {
+            layout = i3_parse_opt_str(f.value, "layout")?
+        } else if f.key_eq("name") {
+            name = i3_parse_opt_str(f.value, "name")?
+        } else if f.key_eq("pid") {
+            pid = i3_parse_opt_i32(f.value, "pid")?
+        } else if f.key_eq("window") {
+            window = i3_parse_opt_u32(f.value, "window")?
+        } else if f.key_eq("visible") {
+            visible = i3_parse_opt_bool(f.value, "visible")?
+        } else if f.key_eq("focus") {
+            focus = i3_parse_focus_vec(f.value)?
+        } else if f.key_eq("nodes") {
+            nodes = i3_parse_node_vec(f.value)?
+        } else if f.key_eq("floating_nodes") {
+            floating_nodes = i3_parse_node_vec(f.value)?
+        }
+    }
+
+    if !has_id {
+        return .Err("missing required field `id` on tree node")
+    }
+
+    .Ok(I3TreeNode {
+        id
+        kind: move node_kind
+        layout: move layout
+        name: move name
+        pid
+        window
+        visible
+        focus: move focus
+        nodes: move nodes
+        floating_nodes: move floating_nodes
+    })
+}
+
+priv fn i3_parse_tree_slice(bytes: [u8]) -> Result<I3TreeNode, str> {
+    let root = std.json.Cursor.new(bytes)
+    let doc_opt = match (try root.next_doc()) {
+        .Ok(v) => v
+        .Err(e) => return .Err("invalid GET_TREE json: ${e.format()}")
+    }
+    let .Some(doc) = doc_opt else {
+        return .Err("invalid GET_TREE json: empty payload")
+    }
+    if !root.at_end() {
+        return .Err("invalid GET_TREE json: trailing data")
+    }
+    match i3_parse_tree_node(doc) {
+        .Ok(node) => .Ok(move node)
+        .Err(e) => .Err("invalid GET_TREE json: $e")
+    }
+}
+
+/// Parse a `GET_TREE` JSON payload into an `I3TreeNode` (tolerant of invalid UTF-8).
+pub fn i3_parse_tree_json(data: [u8]) -> Result<I3TreeNode, str> {
+    if std.bytes.is_valid_utf8(data) {
+        i3_parse_tree_slice(data)
+    } else {
+        let lossy = std.text.from_utf8_lossy(data)
+        i3_parse_tree_slice(lossy)
+    }
+}
+
+priv fn i3_parse_subscribe_reply(data: [u8]) -> Result<bool, str> {
+    let root = std.json.Cursor.new(data)
+    let doc_opt = match (try root.next_doc()) {
+        .Ok(v) => v
+        .Err(e) => return .Err("invalid subscribe reply: ${e.format()}")
+    }
+    let .Some(doc) = doc_opt else {
+        return .Err("invalid subscribe reply: empty payload")
+    }
+    if !root.at_end() {
+        return .Err("invalid subscribe reply: trailing data")
+    }
+    let kind = match (try doc.kind()) {
+        .Ok(k) => k
+        .Err(e) => return .Err("invalid subscribe reply: ${e.format()}")
+    }
+    if !(kind is .Object) {
+        return .Err("invalid subscribe reply: expected object")
+    }
+    let success: bool = false
+    loop {
+        let f_opt = match (try doc.next_field()) {
+            .Ok(v) => v
+            .Err(e) => return .Err("invalid subscribe reply: ${e.format()}")
+        }
+        let .Some(f) = f_opt else { break }
+        if f.key_eq("success") {
+            match (try f.value.as_bool()) {
+                .Ok(b) => success = b
+                .Err(e) => return .Err("invalid subscribe reply: ${e.format()}")
+            }
+        }
+    }
+    .Ok(success)
+}
+
+priv fn i3_parse_event_change(data: [u8]) -> Result<Option<str>, str> {
+    let root = std.json.Cursor.new(data)
+    let doc_opt = match (try root.next_doc()) {
+        .Ok(v) => v
+        .Err(e) => return .Err("invalid i3 IPC event json: ${e.format()}")
+    }
+    let .Some(doc) = doc_opt else {
+        return .Err("invalid i3 IPC event json: empty payload")
+    }
+    if !root.at_end() {
+        return .Err("invalid i3 IPC event json: trailing data")
+    }
+    let kind = match (try doc.kind()) {
+        .Ok(k) => k
+        .Err(e) => return .Err("invalid i3 IPC event json: ${e.format()}")
+    }
+    if !(kind is .Object) {
+        return .Err("invalid i3 IPC event json: expected object")
+    }
+    let change: Option<str> = .None
+    loop {
+        let f_opt = match (try doc.next_field()) {
+            .Ok(v) => v
+            .Err(e) => return .Err("invalid i3 IPC event json: ${e.format()}")
+        }
+        let .Some(f) = f_opt else { break }
+        if f.key_eq("change") {
+            match i3_parse_opt_str(f.value, "change") {
+                .Ok(v) => change = move v
+                .Err(e) => return .Err("invalid i3 IPC event json: $e")
+            }
+        }
+    }
+    .Ok(move change)
+}
+
+priv fn i3_judge_event(kind: u32, change: Option<str>) -> BackendChange {
+    if kind == I3_WINDOW {
+        if change is .Some(c) {
+            if c == "new" || c == "close" {
+                return .Rescan
+            }
+            if c == "title" || c == "urgent" || c == "mark" {
+                return .None
+            }
+        }
+    }
+    if kind == I3_WORKSPACE {
+        if change is .Some(c) {
+            if c == "rename" || c == "urgent" {
+                return .None
+            }
+        }
+    }
+    .Refresh
+}
+
+// --- Socket I/O and discovery ------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum I3IpcKind {
+    Sway
+    I3
+}
+
+priv struct I3SockCandidate {
+    mtime: i64
+    path: str
+}
+
+priv fn i3_kind_name(kind: I3IpcKind) -> str {
+    match kind {
+        .Sway => "sway"
+        .I3 => "i3"
+    }
+}
+
+priv fn i3_kind_env_var(kind: I3IpcKind) -> str {
+    match kind {
+        .Sway => "SWAYSOCK"
+        .I3 => "I3SOCK"
+    }
+}
+
+priv fn i3_candidate_sockets(
+    kind: I3IpcKind,
+    runtime_dir: str,
+    socket_override: Option<str>,
+) -> Vec<str> needs { AfSys, std.sys.Fs } {
+    let scan_dir: str = match kind {
+        .Sway => runtime_dir.clone()
+        .I3 => std.path.join(runtime_dir, "i3")
+    }
+    let prefix: str = match kind {
+        .Sway => "sway-ipc."
+        .I3 => "ipc-socket."
+    }
+    let suffix: str = match kind {
+        .Sway => ".sock"
+        .I3 => ""
+    }
+    let min_len = prefix.len() + suffix.len()
+
+    let found: Vec<I3SockCandidate> = []
+    if (try std.sys.Fs.list(scan_dir)) is .Ok(entries) {
+        for entry in entries {
+            if entry.name.len() >= min_len
+                && entry.name.starts_with(prefix)
+                && entry.name.ends_with(suffix)
+            {
+                let path = std.path.join(scan_dir, entry.name)
+                let mtime = AfSys.stat_mtime_ns(path)
+                if mtime >= 0 {
+                    found.push(I3SockCandidate { mtime, path: move path })
+                }
+            }
+        }
+    }
+    found.sort_by { a, b => b.mtime.cmp(a.mtime) }
+
+    let out: Vec<str> = Vec.with_capacity(found.len() + 1)
+    if socket_override is .Some(s) && !s.is_empty() {
+        out.push(s.clone())
+    }
+    for item in move found {
+        out.push(move item.path)
+    }
+    out
+}
+
+priv fn i3_write_all(fd: i32, data: [u8]) -> Result<(), str> needs { AfSys } {
+    let sent: u64 = 0
+    while sent < data.len() {
+        let n = AfSys.fd_write(fd, data[sent..])
+        if n == 0 {
+            return .Err("connection closed")
+        }
+        if n < 0 {
+            return .Err("errno ${-n}")
+        }
+        sent += n.to_u64()
+    }
+    .Ok(())
+}
+
+priv fn i3_recv_exact(fd: i32, mut dst: [u8]) -> Result<(), str> needs { AfSys } {
+    let got: u64 = 0
+    while got < dst.len() {
+        let n = AfSys.fd_read(fd, mut dst[got..])
+        if n == 0 {
+            return .Err("connection closed")
+        }
+        if n < 0 {
+            return .Err("errno ${-n}")
+        }
+        got += n.to_u64()
+    }
+    .Ok(())
+}
+
+priv fn i3_read_frame_into(fd: i32, mut buf: std.bytes.Bytes) -> Result<u32, str> needs { AfSys } {
+    let hdr: [u8; 14] = [0; 14]
+    if i3_recv_exact(fd, mut hdr) is .Err(e) {
+        return .Err("i3 IPC read header failed: $e")
+    }
+    let parsed = i3_unpack_header(hdr)?
+    let size = parsed.0
+    let kind = parsed.1
+    if size > I3_MAX_IPC_PAYLOAD {
+        return .Err("i3 IPC payload too large")
+    }
+    buf.clear()
+    if size > 0 {
+        buf.resize(size, 0)
+        let dst = buf.slice_mut(0, size)
+        if i3_recv_exact(fd, mut dst) is .Err(e) {
+            return .Err("i3 IPC read payload failed: $e")
+        }
+    }
+    .Ok(kind)
+}
+
+priv struct I3IpcInner {
+    kind: I3IpcKind
+    path: str
+    fd: i32
+    rest: std.bytes.Bytes
+    read_buf: std.bytes.Bytes
+    query_buf: std.bytes.Bytes
+    display: Option<X11Display>
+    x11_socket_override: Option<str>
+}
+
+priv fn i3_inner_new_unconnected(kind: I3IpcKind) -> I3IpcInner {
+    I3IpcInner {
+        kind
+        path: ""
+        fd: -1
+        rest: std.bytes.Bytes.with_capacity(4096)
+        read_buf: std.bytes.Bytes.with_capacity(8192)
+        query_buf: std.bytes.Bytes.with_capacity(16384)
+        display: .None
+        x11_socket_override: .None
+    }
+}
+
+priv fn i3_inner_connect(
+    kind: I3IpcKind,
+    runtime_dir: str,
+    socket_override: Option<str>,
+) -> Result<Option<I3IpcInner>, str> needs { AfSys, std.sys.Fs } {
+    let candidates = i3_candidate_sockets(kind, runtime_dir, socket_override)
+    for path in move candidates {
+        let fd = AfSys.unix_connect_path(path, I3_CONNECT_TIMEOUT_MS)
+        if fd < 0 {
+            continue
+        }
+
+        let sub = i3_pack(I3_SUBSCRIBE, I3_SUBSCRIBE_PAYLOAD)
+        if i3_write_all(fd, sub.view_of()) is .Err(e) {
+            let _ = AfSys.fd_close(fd)
+            return .Err("i3 IPC subscribe write failed: $e")
+        }
+
+        let reply_buf = std.bytes.Bytes.with_capacity(64)
+        if i3_read_frame_into(fd, mut reply_buf) is .Err(e) {
+            let _ = AfSys.fd_close(fd)
+            return .Err(move e)
+        }
+        let ok = match i3_parse_subscribe_reply(reply_buf.view_of()) {
+            .Ok(v) => v
+            .Err(e) => {
+                let _ = AfSys.fd_close(fd)
+                return .Err(move e)
+            }
+        }
+        if !ok {
+            let _ = AfSys.fd_close(fd)
+            return .Err("subscription refused")
+        }
+
+        let nb = AfSys.fd_set_nonblock(fd, 1)
+        if nb < 0 {
+            let _ = AfSys.fd_close(fd)
+            return .Err("failed to set non-blocking mode: errno ${-nb}")
+        }
+
+        return .Ok(.Some(I3IpcInner {
+            kind
+            path: move path
+            fd
+            rest: std.bytes.Bytes.with_capacity(4096)
+            read_buf: std.bytes.Bytes.with_capacity(8192)
+            query_buf: std.bytes.Bytes.with_capacity(16384)
+            display: .None
+            x11_socket_override: .None
+        }))
+    }
+    .Ok(.None)
+}
+
+priv fn i3_inner_feed(mut inner: I3IpcInner, data: [u8]) -> Result<BackendChange, str> {
+    inner.rest.push_bytes(data)
+    let need: BackendChange = .None
+    let offset: u64 = 0
+
+    while inner.rest.len() - offset >= I3_HEADER_SIZE {
+        let hdr_parsed = match i3_unpack_header(inner.rest.view_range(offset, offset + I3_HEADER_SIZE)) {
+            .Ok(v) => v
+            .Err(e) => {
+                inner.rest.clear()
+                return .Err(move e)
+            }
+        }
+        let size = hdr_parsed.0
+        let kind = hdr_parsed.1
+        if size > I3_MAX_IPC_PAYLOAD {
+            inner.rest.clear()
+            return .Err("i3 IPC payload too large")
+        }
+        let end = offset + I3_HEADER_SIZE + size
+        if inner.rest.len() < end {
+            break
+        }
+        let payload = inner.rest.view_range(offset + I3_HEADER_SIZE, end)
+        let change = match i3_parse_event_change(payload) {
+            .Ok(v) => v
+            .Err(e) => {
+                inner.rest.clear()
+                return .Err(move e)
+            }
+        }
+        need = stronger_change(need, i3_judge_event(kind, change))
+        offset = end
+    }
+
+    if offset > 0 {
+        inner.rest.consume(offset)
+    }
+    .Ok(need)
+}
+
+priv fn i3_inner_close(mut inner: I3IpcInner) needs { AfSys } {
+    if inner.fd >= 0 {
+        let _ = AfSys.fd_close(inner.fd)
+        inner.fd = -1
+    }
+    let old_disp = std.mem.replace(mut inner.display, .None)
+    if old_disp is .Some(d) {
+        x11_display_close(mut d)
+    }
+}
+
+priv fn i3_inner_on_readable(mut inner: I3IpcInner) -> BackendChange needs { AfSys, std.sys.Stdio } {
+    if inner.fd < 0 {
+        return .Lost
+    }
+
+    inner.read_buf.clear()
+    let tmp: [u8; 8192] = [0; 8192]
+    let eof: bool = false
+    let eagain: i64 = -std.os.EAGAIN.to_i64()
+
+    loop {
+        let n = AfSys.fd_read(inner.fd, mut tmp)
+        if n == 0 {
+            eof = true
+            break
+        }
+        if n > 0 {
+            inner.read_buf.push_bytes(tmp[0..n.to_u64()])
+        } else if n == eagain {
+            break
+        } else {
+            eof = true
+            break
+        }
+    }
+
+    if eof {
+        i3_inner_close(mut inner)
+        return .Lost
+    }
+
+    let buf = std.mem.replace(mut inner.read_buf, std.bytes.Bytes.new())
+    let res = i3_inner_feed(mut inner, buf.view_of())
+    inner.read_buf = move buf
+
+    match res {
+        .Ok(change) => change
+        .Err(e) => {
+            let name = i3_kind_name(inner.kind)
+            std.sys.Stdio.eprintln("$name: bad event stream ($e)")
+            i3_inner_close(mut inner)
+            .Lost
+        }
+    }
+}
+
+priv fn i3_inner_x11_pids(
+    mut inner: I3IpcInner,
+    xids: [u32],
+) -> Result<Map<u32, Option<i32>>, str> needs { AfSys, std.sys.Fs, std.sys.Env } {
+    if xids.len() == 0 {
+        return .Ok(Map.new())
+    }
+    let disp: X11Display = match std.mem.replace(mut inner.display, .None) {
+        .Some(d) => d
+        .None => match inner.x11_socket_override {
+            .Some(p) => x11_display_with_socket_path(p)
+            .None => x11_display_new()
+        }
+    }
+    let res = x11_display_pids(mut disp, xids)
+    inner.display = .Some(move disp)
+    res
+}
+
+priv fn i3_inner_snapshot(mut inner: I3IpcInner) -> Result<Option<Snapshot>, str> needs { AfSys, std.sys.Fs, std.sys.Env } {
+    let fd = AfSys.unix_connect_path(inner.path, I3_CONNECT_TIMEOUT_MS)
+    if fd < 0 {
+        return .Err("${inner.path}: errno ${-fd}")
+    }
+    defer {
+        let _ = AfSys.fd_close(fd)
+    }
+
+    let empty_payload: [u8; 0] = []
+    let req = i3_pack(I3_GET_TREE, empty_payload)
+    if i3_write_all(fd, req.view_of()) is .Err(e) {
+        return .Err("GET_TREE write failed: $e")
+    }
+
+    inner.query_buf.clear()
+    let _ = i3_read_frame_into(fd, mut inner.query_buf)?
+    let tree = i3_parse_tree_json(inner.query_buf.view_of())?
+
+    let found = i3_windows(tree)
+    let xids: Vec<u32> = []
+    for w in found {
+        let p = w.pid ?? 0
+        if p == 0 {
+            if w.window is .Some(x) && x != 0 {
+                xids.push(x)
+            }
+        }
+    }
+
+    let pids = i3_inner_x11_pids(mut inner, xids.view_of())?
+
+    let entries: Vec<WindowEntry> = Vec.with_capacity(found.len())
+    for w in found {
+        let direct_pid: i32 = w.pid ?? 0
+        let pid: i32 = if direct_pid != 0 {
+            direct_pid
+        } else if w.window is .Some(x) {
+            match pids.lookup(x) {
+                .Some(.Some(xp)) => xp
+                _ => 0
+            }
+        } else {
+            0
+        }
+        entries.push(WindowEntry {
+            wid: "${w.id}"
+            pid
+            visible: w.visible
+        })
+    }
+
+    .Ok(.Some(make_snapshot(entries.view_of())))
+}
+
+// --- SwayBackend -------------------------------------------------------------
+
+/// Sway compositor backend (`$SWAYSOCK` / `<runtime_dir>/sway-ipc.*.sock`).
+pub struct SwayBackend {
+    priv inner: I3IpcInner
+}
+
+priv fn sway_new_unconnected() -> SwayBackend {
+    SwayBackend { inner: i3_inner_new_unconnected(.Sway) }
+}
+
+pub fn sway_connect(runtime_dir: str) -> Result<Option<SwayBackend>, str> needs { AfSys, std.sys.Fs, std.sys.Env } {
+    let env_sock = std.sys.Env.var_non_empty(i3_kind_env_var(.Sway))
+    sway_connect_with_socket(runtime_dir, env_sock)
+}
+
+pub fn sway_connect_with_socket(
+    runtime_dir: str,
+    socket_override: Option<str>,
+) -> Result<Option<SwayBackend>, str> needs { AfSys, std.sys.Fs } {
+    match i3_inner_connect(.Sway, runtime_dir, socket_override) {
+        .Ok(.Some(inner)) => .Ok(.Some(SwayBackend { inner: move inner }))
+        .Ok(.None) => .Ok(.None)
+        .Err(e) => .Err(move e)
+    }
+}
+
+pub fn sway_name(_b: SwayBackend) -> str { "sway" }
+
+pub fn sway_raw_fd(b: SwayBackend) -> Option<i32> {
+    if b.inner.fd >= 0 { .Some(b.inner.fd) } else { .None }
+}
+
+priv fn sway_buffered_len(b: SwayBackend) -> u64 {
+    b.inner.rest.len()
+}
+
+priv fn sway_feed(mut b: SwayBackend, data: [u8]) -> Result<BackendChange, str> {
+    i3_inner_feed(mut b.inner, data)
+}
+
+pub fn sway_on_readable(mut b: SwayBackend) -> BackendChange needs { AfSys, std.sys.Stdio } {
+    i3_inner_on_readable(mut b.inner)
+}
+
+pub fn sway_snapshot(mut b: SwayBackend) -> Result<Option<Snapshot>, str> needs { AfSys, std.sys.Fs, std.sys.Env } {
+    i3_inner_snapshot(mut b.inner)
+}
+
+pub fn sway_close(mut b: SwayBackend) needs { AfSys } {
+    i3_inner_close(mut b.inner)
+}
+
+// --- I3Backend ---------------------------------------------------------------
+
+/// i3 window manager backend (`$I3SOCK` / `<runtime_dir>/i3/ipc-socket.*`).
+pub struct I3Backend {
+    priv inner: I3IpcInner
+}
+
+pub fn i3_new_unconnected() -> I3Backend {
+    I3Backend { inner: i3_inner_new_unconnected(.I3) }
+}
+
+pub fn i3_connect(runtime_dir: str) -> Result<Option<I3Backend>, str> needs { AfSys, std.sys.Fs, std.sys.Env } {
+    let env_sock = std.sys.Env.var_non_empty(i3_kind_env_var(.I3))
+    i3_connect_with_socket(runtime_dir, env_sock)
+}
+
+pub fn i3_connect_with_socket(
+    runtime_dir: str,
+    socket_override: Option<str>,
+) -> Result<Option<I3Backend>, str> needs { AfSys, std.sys.Fs } {
+    match i3_inner_connect(.I3, runtime_dir, socket_override) {
+        .Ok(.Some(inner)) => .Ok(.Some(I3Backend { inner: move inner }))
+        .Ok(.None) => .Ok(.None)
+        .Err(e) => .Err(move e)
+    }
+}
+
+pub fn i3_name(_b: I3Backend) -> str { "i3" }
+
+pub fn i3_raw_fd(b: I3Backend) -> Option<i32> {
+    if b.inner.fd >= 0 { .Some(b.inner.fd) } else { .None }
+}
+
+pub fn i3_buffered_len(b: I3Backend) -> u64 {
+    b.inner.rest.len()
+}
+
+pub fn i3_feed(mut b: I3Backend, data: [u8]) -> Result<BackendChange, str> {
+    i3_inner_feed(mut b.inner, data)
+}
+
+pub fn i3_on_readable(mut b: I3Backend) -> BackendChange needs { AfSys, std.sys.Stdio } {
+    i3_inner_on_readable(mut b.inner)
+}
+
+pub fn i3_snapshot(mut b: I3Backend) -> Result<Option<Snapshot>, str> needs { AfSys, std.sys.Fs, std.sys.Env } {
+    i3_inner_snapshot(mut b.inner)
+}
+
+pub fn i3_close(mut b: I3Backend) needs { AfSys } {
+    i3_inner_close(mut b.inner)
+}
+
+priv fn i3_set_x11_socket_override(mut b: I3Backend, path: str) {
+    b.inner.x11_socket_override = .Some(path.clone())
+}

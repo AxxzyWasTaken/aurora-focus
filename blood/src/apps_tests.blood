@@ -1,0 +1,69 @@
+// Unit tests for apps.blood.
+
+priv fn apps_test_write_proc(proc_root: str, pid: i32, ppid: i32, cgroup: str, start: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let zeros = std.text.repeat("0 ", 17)
+    std.sys.Fs.make_dir_all("$proc_root/$pid")?
+    std.sys.write_text("$proc_root/$pid/stat", "$pid (proc) S $ppid ${zeros}$start 0 0\n")?
+    std.sys.write_text("$proc_root/$pid/cgroup", "0::$cgroup\n")?
+}
+
+test "apps rescan maps home and child descendant units and detects staleness" {
+    provide { std.sys.MemFs() } {
+        let prefix = "/user.slice/user-1001.slice/user@1001.service/app.slice"
+        let cg_root = "/cg"
+        let proc_root = "/proc"
+        let u_main = "app-org.chromium.Chromium-7059.scope"
+        let u_kids = "app-launcher-gio-1797980601266569484.service"
+        let u_other = "app-launcher-gio-1797980892399466527.service"
+
+        std.sys.Fs.make_dir_all("$cg_root/$u_main")?
+        std.sys.Fs.make_dir_all("$cg_root/$u_kids")?
+        std.sys.Fs.make_dir_all("$cg_root/$u_other")?
+        std.sys.write_text("$cg_root/$u_main/cgroup.procs", "200\n")?
+        std.sys.write_text("$cg_root/$u_kids/cgroup.procs", "210\n211\n")?
+        std.sys.write_text("$cg_root/$u_other/cgroup.procs", "300\n")?
+
+        apps_test_write_proc(proc_root, 200, 1, "$prefix/$u_main", 200)?
+        apps_test_write_proc(proc_root, 210, 200, "$prefix/$u_kids", 210)?
+        apps_test_write_proc(proc_root, 211, 210, "$prefix/$u_kids", 211)?
+        apps_test_write_proc(proc_root, 300, 200, "$prefix/$u_other", 300)?
+
+        let cg = cg_new(cg_root, prefix)
+        let pr = proc_new(proc_root)
+        let apps = apps_new(cg, pr)
+
+        let wins: Set<i32> = Set.new()
+        wins.insert(200)
+        wins.insert(300)
+
+        assert apps_is_stale(apps, wins)
+        apps_rescan(mut apps, wins)
+        assert !apps_is_stale(apps, wins)
+
+        // PID 200 owns u_main and u_kids (via 210 -> 211), NOT u_other (which belongs to window PID 300).
+        let .Some(app200) = apps.apps.get_view(200) else { assert false; return }
+        assert app200.home == .Some(u_main.clone())
+        assert app200.units.contains(u_main)
+        assert app200.units.contains(u_kids)
+        assert !app200.units.contains(u_other)
+
+        let .Some(app300) = apps.apps.get_view(300) else { assert false; return }
+        assert app300.home == .Some(u_other.clone())
+        assert app300.units.contains(u_other)
+        assert apps_owner_of_app(apps, 211) == .Some(200)
+        assert apps_owner_of_app(apps, 300) == .Some(300)
+        assert apps_owner_of(apps, 211, wins) == .Some(200)
+
+        // PID reuse: PID 200 dies (leaves u_main/cgroup.procs) and new PID 200 (starttime 9999) starts in u_other.
+        std.sys.write_text("$cg_root/$u_main/cgroup.procs", "")?
+        std.sys.write_text("$cg_root/$u_other/cgroup.procs", "300\n200\n")?
+        apps_test_write_proc(proc_root, 200, 1, "$prefix/$u_other", 9999)?
+        assert apps_is_stale(apps, wins)
+        let empty_wins: Set<i32> = Set.new()
+        apps_rescan(mut apps, empty_wins)
+        let .Some(reused) = apps.apps.get_view(200) else { assert false; return }
+        assert reused.start == 9999
+        assert !reused.units.contains(u_main)
+        assert reused.units.contains(u_other)
+    }
+}

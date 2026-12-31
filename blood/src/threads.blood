@@ -1,0 +1,2559 @@
+// Thread-level CPU affinity and uclamp.min enforcement for asymmetric (P-core / E-core)
+// and multi-P-cluster systems (e.g. Apple M4 Max J616C: E=1-4, P0=0,5-8, P1=9-13):
+//
+// - Strict game/3D window eligibility: Dual-Cluster Isolation, GameWorkers, FlatWorkerBoost,
+//   and GameCritical activate ONLY on genuine focused game/3D client windows (Cordial/Roblox,
+//   Steam/Wine/Proton/FEX/DXVK/VKD3D, UE4/UE5, Unity, Vulkan/3D emulators & clients) and are
+//   hard-denied on browsers, compilers/build tools, IDEs/editors/terminals, compositors,
+//   audio daemons (`pipewire`/`speakerguardd`), media players, and random CPU spikes.
+// - Tier 1 (DominantMain): Isolates ONLY the single hottest dominant thread `T_dom`
+//   of an eligible visible game onto `P_primary` (P0) + high `uclamp.min` (1024 on AC,
+//   worker floor on battery; disabled in power-saver) after 2 consecutive sweeps (4s
+//   hysteresis), eliminating P0 <-> P1 L2-wiping migrations and sibling turbo droop.
+// - Tier 2 (GameWorkers): Pins active `nice == 0` (`SCHED_NORMAL`) sibling workers
+//   (leading-space-trimmed `comm` starting with `RBX Worker` at `>= 1%` CPU, frame-
+//   critical siblings, or generic siblings `>= 2%` CPU) to `P_worker` (P1) +
+//   `uclamp.min >= 420` (cleanly above E-core capacity, 447 on M4 Max) so EAS never
+//   herds them onto E-cores.
+// - Tier 2b (FlatWorkerBoost): Outside Dual-Cluster Isolation (single-P-cluster chips,
+//   pre-hysteresis, or after contrasting-workload release), applies `uclamp.min >= 420`
+//   without sub-cluster affinity restriction on active focused game workers while leaving
+//   all non-game apps completely untouched.
+// - Tier 3 (BgShaderReopt): Confines Mesa background shader recompiler/recovery threads
+//   (`*hk:reopt*`, `*hk:recover*`) to E-cores (+ `nice >= 10`).
+// - Hard protections: NEVER touches `nice < 0`, RT (`priority < 0`), `SCHED_IDLE`, or
+//   `SCHED_BATCH` threads (audio/RTC/PipeWire/`speakerguardd`), never matches `comm == "Main"`
+//   blindly, releases dual-cluster split when total non-`T_dom` load exceeds `0.80 * |P_worker|`
+//   for 2 sweeps (or immediately on 1 sweep when `> 1.20 * |P_worker|`), and restores
+//   original CPU masks + `uclamp.min` (`UCLAMP_NONE`) on cooldown (`T_dom < 20%` for 3
+//   sweeps), `power-saver`, unfocus, suspend/resume, or exit.
+
+/// Minimum nice value applied to background shader recompiler threads (never lowers nice).
+pub const THREAD_REOPT_MIN_NICE: i32 = 10
+
+priv const THREAD_MAX_TREE_DEPTH: u64 = 6
+priv const THREAD_MAX_SCAN_PIDS: u64 = 256
+priv const THREAD_AFF_BUF_CAP: u64 = 1024
+
+priv const THREAD_ESRCH: i32 = 3
+priv const THREAD_EINVAL: i32 = 22
+priv const THREAD_ERANGE: i32 = 34
+
+priv const THREAD_POLICY_NORMAL: u32 = 0
+
+// Sampling window guards: normal daemon sweep cadence is 2,000 ms.
+priv const THREAD_MIN_SAMPLE_DT_NS: u64 = 1_000_000_000
+priv const THREAD_MAX_SAMPLE_DT_NS: u64 = 10_000_000_000
+
+// Dual-Cluster Isolation thresholds and hysteresis.
+priv const THREAD_DOM_ENTER_CPU: f64 = 0.45
+priv const THREAD_DOM_RATIO: f64 = 1.35
+priv const THREAD_SOLE_MAIN_OTHER_RATIO: f64 = 1.15
+priv const THREAD_DOM_EXIT_CPU: f64 = 0.20
+priv const THREAD_MIN_OTHER_GAME_ISOL: f64 = 0.15
+priv const THREAD_OTHER_ENTER_FRAC: f64 = 0.70
+priv const THREAD_OTHER_RELEASE_FRAC: f64 = 0.80
+priv const THREAD_OTHER_FAST_RELEASE_FRAC: f64 = 1.20
+priv const THREAD_WINNER_SWITCH_RATIO: f64 = 1.25
+priv const THREAD_ENTER_SWEEPS: u32 = 2
+priv const THREAD_RELEASE_SWEEPS: u32 = 2
+priv const THREAD_IDLE_SWEEPS: u32 = 3
+
+// Worker activity & flat boost thresholds.
+priv const THREAD_WORKER_ACTIVE_CPU: f64 = 0.02
+priv const THREAD_RBX_ACTIVE_CPU: f64 = 0.01
+priv const THREAD_FLAT_GAME_MIN_CPU: f64 = 0.25
+priv const THREAD_FLAT_GAME_BAT_MIN_CPU: f64 = 0.40
+
+// uclamp.min floor for Tier 1 DominantMain on AC; battery uses worker floor above E-core capacity.
+priv const THREAD_DOM_UCLAMP_AC: u32 = 1024
+
+// Keep per-group clone-sanitization history for a short grace window after last pin leaves.
+priv const THREAD_HISTORY_EXPIRE_SWEEPS: u32 = 3
+
+/// Scheduling role assigned to an individual OS thread.
+@derive(Copy, Eq, Show)
+pub enum ThreadRole {
+    /// Tier 3: Background Mesa Tier-1 shader reoptimizer/recovery worker -> E-cores.
+    BgShaderReopt
+    /// Flat P-core pinning for frame-critical foreground game threads when unsplit.
+    GameCritical
+    /// Tier 1: Single hottest dominant thread -> solo `P_primary` (P0) + high `uclamp.min`.
+    DominantMain
+    /// Tier 2: Active `nice == 0` sibling workers during Dual-Cluster Isolation -> `P_worker` (P1) + `uclamp.min`.
+    GameWorkers
+    /// Flat active game worker boost (no sub-cluster affinity restriction, `uclamp.min >= 420`).
+    FlatWorkerBoost
+    /// All other threads (protected audio/RTC, foreground compiles, desktop/browser apps).
+    Untouched
+}
+
+@derive(Copy, Eq, Show)
+priv enum MainFamily {
+    None
+    Main
+    GameThread
+    RenderThread
+}
+
+/// Classify a Linux thread `comm` (up to 15 bytes, `PR_GET_NAME`) into its static scheduling role.
+///
+/// Mesa's `util_queue_init()` preserves the full queue name (`hk:reopt` = 8 chars,
+/// `hk:recover` = 10 chars) and truncates only the process prefix, so every worker
+/// `comm` (e.g. `wine:hk:reopt0`, `wi:hk:recover0`, `stea:hk:reopt0`, `hk:reopt0`)
+/// contains `"hk:reopt"` or `"hk:recover"`.
+///
+/// Frame-critical UE5 game thread names use exact `starts_with` prefixes so unrelated
+/// desktop threads like `QSGRenderThread` never match.
+pub fn thread_classify_comm(comm: str) -> ThreadRole {
+    if comm.is_empty() {
+        return .Untouched
+    }
+    if comm.contains("hk:reopt") || comm.contains("hk:recover") {
+        return .BgShaderReopt
+    }
+    if comm.starts_with("RenderThread")
+        || comm.starts_with("RHIThread")
+        || comm.starts_with("RHIInterrupt")
+        || comm.starts_with("GameThread")
+    {
+        return .GameCritical
+    }
+    .Untouched
+}
+
+priv fn thread_is_rbx_worker(comm: str) -> bool {
+    comm.trim_start().starts_with("RBX Worker")
+}
+
+priv fn thread_has_game_comm(comm: str, static_role: ThreadRole) -> bool {
+    static_role == .GameCritical
+        || thread_is_rbx_worker(comm)
+        || comm.starts_with("UnityMain")
+        || comm.starts_with("UnityGfxDevice")
+        || comm.starts_with("Job.Worker")
+        || comm.starts_with("dxvk-")
+        || comm.starts_with("vkd3d_")
+        || comm.starts_with("wine_rpcrt4")
+        || comm == "wineserver"
+}
+
+priv fn thread_strip_exe_suffix(c: str) -> str {
+    if c.ends_with(".exe") && c.len() > 4 {
+        let s: view str = c[0..c.len() - 4]
+        return s.to_owned()
+    }
+    c.clone()
+}
+
+/// Return `true` if `proc_name` (from `/proc/<pid>/exe`, `/proc/<pid>/cmdline`, or
+/// `/proc/<pid>/comm`) identifies a non-game process that must NEVER receive Dual-Cluster
+/// Isolation, `GameWorkers`, `FlatWorkerBoost`, or `GameCritical` pinning: browsers,
+/// compilers/build tools, IDEs/editors/terminals, compositors, audio/system daemons,
+/// media players, non-game launchers, and Windows/Wine system utilities.
+pub fn thread_is_denied_process(proc_name: str) -> bool {
+    let raw = proc_name.trim()
+    if raw.is_empty() {
+        return false
+    }
+    let c = thread_strip_exe_suffix(std.text.ascii_lower_str(raw))
+
+    // Browsers & web engines
+    if c == "firefox" || c.starts_with("firefox-")
+        || c == "chromium" || c.starts_with("chromium-")
+        || c == "chrome" || c.starts_with("google-chrome")
+        || c == "helium" || c.starts_with("helium-")
+        || c == "zen" || c.starts_with("zen-")
+        || c == "brave" || c.starts_with("brave-")
+        || c == "vivaldi" || c.starts_with("vivaldi-")
+        || c == "opera" || c == "msedge" || c.starts_with("microsoft-edge")
+        || c == "qutebrowser" || c == "waterfox"
+        || c == "librewolf" || c == "floorp" || c == "epiphany"
+        || c == "electron" || c == "steamwebhelper"
+        || c.starts_with("webkitwebproces")
+        || c.starts_with("webextensions")
+        || c.starts_with("isolated web co")
+    {
+        return true
+    }
+
+    // Compilers, linkers, build tools, cross-toolchains, language servers & scripting runtimes
+    if c == "rustc" || c == "cargo" || c == "rust-analyzer" || c == "rustdoc"
+        || c == "clang" || c == "clang++" || c.starts_with("clang-") || c == "clangd"
+        || c == "gcc" || c == "g++" || c.starts_with("gcc-") || c.starts_with("g++-")
+        || c == "cc" || c == "c++" || c == "cc1" || c == "cc1plus" || c == "lto1"
+        || c == "ld" || c == "ld.bfd" || c == "ld.gold" || c == "ld.lld"
+        || c == "lld" || c == "mold" || c == "gold" || c == "ar" || c == "as" || c == "ranlib"
+        || c == "ninja" || c == "make" || c == "gmake" || c == "cmake" || c == "meson"
+        || c == "blood" || c == "go" || c == "javac" || c == "zig" || c == "dotnet" || c == "swiftc"
+        || c == "scons" || c == "bazel" || c == "gradle" || c == "mvn"
+        || c == "npm" || c == "pnpm" || c == "yarn"
+        || c == "node" || c == "bun" || c == "deno" || c == "esbuild" || c == "webpack"
+        || c == "vite" || c == "tsc" || c == "bindgen" || c == "ccache" || c == "sccache"
+        || c == "python" || c == "python3" || c.starts_with("python3.")
+        || c == "perl" || c == "ruby" || c == "git" || c == "tar" || c == "gzip"
+        || c == "zstd" || c == "xz" || c == "bzip2" || c == "rsync"
+        || c.starts_with("aarch64-linux-") || c.starts_with("x86_64-linux-")
+        || c.starts_with("arm-linux-") || c.starts_with("riscv64-linux-")
+        || c.starts_with("i686-linux-")
+    {
+        return true
+    }
+
+    // IDEs, editors, terminals & shells
+    if c == "code" || c == "code-oss" || c == "code-insiders" || c == "codium" || c == "cursor"
+        || c == "zed" || c == "zed-editor" || c == "obsidian"
+        || c == "nvim" || c == "vim" || c == "gvim" || c == "emacs"
+        || c == "hx" || c == "helix" || c == "subl" || c == "sublime_text"
+        || c == "kate" || c == "gedit" || c == "nano" || c == "micro"
+        || c == "idea" || c == "clion" || c == "pycharm" || c == "goland" || c == "webstorm"
+        || c == "kitty" || c == "alacritty" || c == "foot" || c == "footclient"
+        || c == "wezterm" || c == "wezterm-gui" || c == "ghostty" || c == "konsole"
+        || c.starts_with("gnome-terminal") || c == "xfce4-terminal"
+        || c == "xterm" || c == "urxvt" || c == "st" || c == "tilix" || c == "terminator"
+        || c == "rio" || c == "tmux" || c == "screen"
+        || c == "bash" || c == "zsh" || c == "fish" || c == "sh" || c == "dash" || c == "nu"
+        || c == "ssh" || c == "sshd" || c == "claude" || c == "codex" || c == "antigravity"
+    {
+        return true
+    }
+
+    // Compositors, desktop shells, audio daemons & system services
+    if c == "hyprland" || c == "kwin_wayland" || c == "kwin_x11" || c == "sway"
+        || c == "mutter" || c == "gnome-shell" || c == "plasmashell" || c == "waybar"
+        || c == "niri" || c == "i3" || c == "weston" || c == "river" || c == "labwc" || c == "quickshell"
+        || c == "mako" || c == "dunst" || c == "swaync" || c == "rofi" || c == "wofi" || c == "fuzzel"
+        || c.starts_with("xdg-desktop-por")
+        || c == "pipewire" || c.starts_with("pipewire-")
+        || c == "wireplumber" || c == "pulseaudio" || c == "speakerguardd"
+        || c == "easyeffects" || c == "jackd" || c == "audacity" || c == "ardour"
+        || c == "systemd" || c == "dbus-daemon" || c == "dbus-broker"
+        || c == "aurora-focus" || c == "polkitd" || c == "upowerd"
+        || c.starts_with("power-profiles-") || c == "xwayland" || c == "xorg"
+    {
+        return true
+    }
+
+    // Media players, creative apps, comms, launchers & Windows/Wine system utilities
+    if c == "mpv" || c == "vlc" || c == "celluloid" || c == "totem"
+        || c == "haruna" || c == "clapper" || c == "elisa"
+        || c == "ffmpeg" || c == "ffplay" || c == "ffprobe"
+        || c == "obs" || c == "obs-studio" || c == "kdenlive" || c == "handbrake" || c == "ghb"
+        || c == "davinci" || c == "resolve" || c == "blender"
+        || c == "spotify" || c == "discord" || c == "vesktop"
+        || c.starts_with("telegram-deskto") || c == "slack"
+        || c == "element-desktop" || c == "signal-desktop" || c == "thunderbird"
+        || c == "nautilus" || c == "dolphin" || c == "thunar" || c == "pcmanfm"
+        || c == "evince" || c == "okular" || c == "zathura"
+        || c == "libreoffice" || c == "soffice.bin" || c == "gimp" || c == "inkscape" || c == "krita"
+        || c == "heroic" || c == "lutris" || c == "bottles" || c == "prismlauncher" || c == "steam"
+        || c == "setup" || c == "unins000" || c == "msiexec" || c == "explorer"
+        || c == "cmd" || c == "powershell" || c == "conhost" || c == "regedit"
+        || c == "winecfg" || c == "wineboot" || c == "services" || c == "svchost"
+        || c == "winedevice" || c == "plugplay" || c == "rpcss" || c == "tabtip"
+        || c == "crashhandler" || c == "unitycrashhandler64" || c == "steamerrorreporter"
+        || c == "epicwebhelper" || c == "eadesktop" || c == "upc"
+        || c == "battle.net" || c == "riotclientux" || c == "riotclientservices"
+    {
+        return true
+    }
+
+    false
+}
+
+priv fn thread_is_game_name(name: str, is_steam_context: bool) -> bool {
+    if thread_is_denied_process(name) {
+        return false
+    }
+    let c = std.text.ascii_lower_str(name.trim())
+    if c.is_empty() {
+        return false
+    }
+    c == "cordial" || c == "sober" || c.starts_with("roblox")
+        || c == "wine" || c == "wine64" || c == "wine-preloader"
+        || c == "wine64-preloader" || c == "wine64-preloade" || c == "wineserver"
+        || c == "fexinterpreter" || c == "fexloader"
+        || c == "gamescope" || c == "pressure-vessel"
+        || (c == "reaper" && is_steam_context)
+        || c == "dolphin-emu" || c.starts_with("pcsx2") || c == "rpcs3"
+        || c == "ryujinx" || c == "yuzu" || c == "eden" || c == "cemu" || c == "retroarch"
+        || c == "factorio" || c == "cs2" || c == "dota2" || c == "hl2_linux"
+        || c == "vkcube" || c == "vkmark" || c == "glmark2" || c.starts_with("osu!")
+        || c.ends_with(".exe")
+}
+
+priv fn thread_is_game_unit(unit_opt: Option<str>) -> bool {
+    if unit_opt is .Some(unit_raw) {
+        let u = std.text.ascii_lower_str(unit_raw.trim())
+        if u.contains("cordial") || u.contains("roblox") || u.contains("sober")
+            || u.contains("steam_app_") || u.contains("gamescope")
+            || u.contains("dolphin-emu") || u.contains("pcsx2")
+            || u.contains("rpcs3") || u.contains("ryujinx")
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Return `true` if `proc_comm` or cgroup `unit_opt` matches an explicit genuine game/3D client
+/// runtime (Cordial/Roblox, Wine/Proton/FEX, Steam game wrappers, native 3D games/emulators).
+/// Never matches denied processes, REAPER DAW outside Steam, or non-game launcher UIs.
+pub fn thread_is_game_process(proc_comm: str, unit_opt: Option<str>) -> bool {
+    if thread_is_denied_process(proc_comm) {
+        return false
+    }
+    let is_steam_unit = match unit_opt {
+        .Some(u) => std.text.ascii_lower_str(u.trim()).contains("steam")
+        .None => false
+    }
+    if thread_is_game_name(proc_comm, is_steam_unit) {
+        return true
+    }
+    thread_is_game_unit(unit_opt)
+}
+
+priv fn thread_unit_is_delim(b: u8) -> bool {
+    b == '-' || b == '_' || b == '.' || b == '@' || b == '/'
+}
+
+priv fn thread_unit_tokens(unit_lower: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = unit_lower.len()
+    let start: u64 = 0
+    for i in 0..n {
+        if thread_unit_is_delim(unit_lower.byte(i)) {
+            if i > start {
+                let tok: view str = unit_lower[start..i]
+                out.push(tok.to_owned())
+            }
+            start = i + 1
+        }
+    }
+    if n > start {
+        let tok: view str = unit_lower[start..n]
+        out.push(tok.to_owned())
+    }
+    out
+}
+
+/// Return `true` if a systemd `app.slice` unit belongs to a shared non-game host
+/// (terminal, browser, IDE, media player, or launcher UI) whose sibling `cgroup.procs`
+/// must NOT be pulled into a child game launched from it (e.g. `cordial` from `kitty`).
+/// Uses token-delimited matching so game names like `efootball` or `zenless-zone-zero`
+/// are never falsely matched by `foot` or `zen`.
+pub fn thread_unit_is_shared_non_game(unit: str) -> bool {
+    let u = std.text.ascii_lower_str(unit.trim())
+    if u.is_empty() {
+        return false
+    }
+    if u.contains("gnome-terminal") || u.contains("xfce4-terminal") {
+        return true
+    }
+    let is_steam_game_scope = u.contains("steam_app_")
+    let tokens = thread_unit_tokens(u)
+    for tok in tokens {
+        if tok == "kitty" || tok == "alacritty" || tok == "foot" || tok == "footclient"
+            || tok == "wezterm" || tok == "ghostty" || tok == "konsole"
+            || tok == "xterm" || tok == "urxvt" || tok == "tilix" || tok == "terminator"
+            || tok == "rio" || tok == "tmux" || tok == "screen" || tok == "ssh"
+            || tok == "firefox" || tok == "chromium" || tok == "chrome"
+            || tok == "helium" || tok == "zen" || tok == "brave"
+            || tok == "vivaldi" || tok == "opera" || tok == "edge" || tok == "msedge"
+            || tok == "qutebrowser" || tok == "waterfox" || tok == "librewolf" || tok == "floorp"
+            || tok == "code" || tok == "vscode" || tok == "codium" || tok == "cursor"
+            || tok == "zed" || tok == "nvim" || tok == "vim" || tok == "emacs"
+            || tok == "subl" || tok == "idea" || tok == "clion" || tok == "pycharm"
+            || tok == "goland" || tok == "webstorm" || tok == "obsidian"
+            || tok == "claude" || tok == "codex" || tok == "antigravity"
+            || tok == "discord" || tok == "vesktop" || tok == "spotify"
+            || tok == "mpv" || tok == "vlc" || tok == "obs" || tok == "obsproject"
+            || tok == "heroic" || tok == "heroicgameslauncher"
+            || tok == "lutris" || tok == "bottles" || tok == "prismlauncher"
+            || (tok == "steam" && !is_steam_game_scope)
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn thread_proc_comm_for_pid(proc: Proc, pid: i32) -> str needs { std.sys.Fs } {
+    if proc_comm(proc, pid) is .Some(c) && !c.is_empty() {
+        return c
+    }
+    if proc_task_comm(proc, pid, pid) is .Some(c) && !c.is_empty() {
+        return c
+    }
+    ""
+}
+
+@derive(Copy, Eq, Show)
+priv struct PidIdentity {
+    denied: bool
+    is_game: bool
+}
+
+priv fn thread_cmdline_has_steam_reaper(cmdline: [str]) -> bool {
+    for arg in cmdline {
+        if arg == "SteamLaunch" || arg.starts_with("AppId=") {
+            return true
+        }
+    }
+    false
+}
+
+/// Inspect `/proc/<pid>/exe`, `/proc/<pid>/cmdline`, `/proc/<pid>/comm`, and cgroup `unit_opt`
+/// to classify a process reliably even under 15-byte `comm` truncation or `PR_SET_NAME` renaming.
+/// Deny ALWAYS wins over allow across all identity sources.
+priv fn thread_pid_identity(proc: Proc, pid: i32, unit_opt: Option<str>) -> PidIdentity needs { std.sys.Fs } {
+    let exe_opt = proc_exe_basename(proc, pid)
+    let cmdline = proc_cmdline(proc, pid)
+    let comm = thread_proc_comm_for_pid(proc, pid)
+
+    let argv0_opt: Option<str> = if !cmdline.is_empty() {
+        let base = proc_path_basename(cmdline[0])
+        if base.is_empty() { .None } else { .Some(move base) }
+    } else {
+        .None
+    }
+
+    // Collect wrapped Windows `.exe` basenames from cmdline args (e.g. Wine/Proton/FEX).
+    let wrapped_exes: Vec<str> = []
+    if cmdline.len() > 1 {
+        for i in 1..cmdline.len() {
+            let arg = cmdline[i]
+            if arg.starts_with("-") {
+                continue
+            }
+            let base = proc_path_basename(arg)
+            let low = std.text.ascii_lower_str(base)
+            if low.ends_with(".exe") {
+                wrapped_exes.push(move base)
+            }
+        }
+    }
+
+    // 1. Deny ALWAYS wins across exe, argv[0], wrapped `.exe` targets, and comm.
+    if exe_opt is .Some(e) && thread_is_denied_process(e) {
+        return PidIdentity { denied: true, is_game: false }
+    }
+    if argv0_opt is .Some(a0) && thread_is_denied_process(a0) {
+        return PidIdentity { denied: true, is_game: false }
+    }
+    for wexe in wrapped_exes {
+        if thread_is_denied_process(wexe) {
+            return PidIdentity { denied: true, is_game: false }
+        }
+    }
+    if !comm.is_empty() && thread_is_denied_process(comm) {
+        return PidIdentity { denied: true, is_game: false }
+    }
+
+    // 2. Positive game allowlist check: prefer authoritative exe + cmdline + wrapped `.exe` + unit;
+    //    only consult `comm` when `exe` is unavailable (so `prctl(PR_SET_NAME)` cannot spoof an
+    //    arbitrary unknown binary into the allowlist).
+    let is_steam_cmd = thread_cmdline_has_steam_reaper(cmdline.view_of())
+
+    let is_game = thread_is_game_unit(unit_opt)
+    if !is_game {
+        if exe_opt is .Some(e) {
+            is_game = thread_is_game_process(e, unit_opt) || (is_steam_cmd && thread_is_game_name(e, true))
+        }
+    }
+    if !is_game {
+        if argv0_opt is .Some(a0) {
+            is_game = thread_is_game_process(a0, unit_opt) || (is_steam_cmd && thread_is_game_name(a0, true))
+        }
+    }
+    if !is_game {
+        for wexe in wrapped_exes {
+            if thread_is_game_process(wexe, unit_opt) {
+                is_game = true
+                break
+            }
+        }
+    }
+    if !is_game && exe_opt.is_none() && !comm.is_empty() {
+        is_game = thread_is_game_process(comm, unit_opt) || (is_steam_cmd && thread_is_game_name(comm, true))
+    }
+
+    PidIdentity { denied: false, is_game: is_game }
+}
+
+priv fn thread_main_family(comm: str) -> MainFamily {
+    let t = comm.trim_start()
+    if t == "Main" {
+        return .Main
+    }
+    if t.starts_with("GameThread") {
+        return .GameThread
+    }
+    if t.starts_with("RenderThread") {
+        return .RenderThread
+    }
+    .None
+}
+
+/// Return the target CPU list for `role`, or `.None` when affinity should be left/restored.
+pub fn thread_target_cpus(masks: CpuMasks, role: ThreadRole) -> Option<Vec<u32>> {
+    match role {
+        .BgShaderReopt => if masks.e_cpus.is_empty() { .None } else { .Some(masks.e_cpus.clone()) }
+        .GameCritical => if masks.p_cpus.is_empty() { .None } else { .Some(masks.p_cpus.clone()) }
+        .DominantMain => {
+            let p0 = topo_p_primary_cpus(masks)
+            if p0.is_empty() { .None } else { .Some(move p0) }
+        }
+        .GameWorkers => {
+            let p1 = topo_p_worker_cpus(masks)
+            if p1.is_empty() { .None } else { .Some(move p1) }
+        }
+        .FlatWorkerBoost => .None
+        .Untouched => .None
+    }
+}
+
+/// Return the target `uclamp.min` (0..=1024) for `role`, or `.None` to leave/restore original.
+pub fn thread_target_uclamp_min(
+    masks: CpuMasks,
+    role: ThreadRole,
+    ac_online: bool,
+    profile: str,
+) -> Option<u32> {
+    if profile == TOPO_POWER_SAVER || masks.e_cpus.is_empty() || masks.p_cpus.is_empty() {
+        return .None
+    }
+    let worker_floor = topo_worker_uclamp_min(masks)
+    match role {
+        .DominantMain => .Some(if ac_online { THREAD_DOM_UCLAMP_AC } else { worker_floor })
+        .GameWorkers => .Some(worker_floor)
+        .FlatWorkerBoost => .Some(worker_floor)
+        .GameCritical => .Some(worker_floor)
+        .BgShaderReopt => .None
+        .Untouched => .None
+    }
+}
+
+/// Untracked newly-spawned `SCHED_NORMAL nice == 0` thread candidate to scrub if it
+/// inherited an aurora-focus affinity mask or `uclamp.min` via `clone()`.
+@derive(Eq, Show)
+pub struct ScrubCandidate {
+    pub pid: i32
+    pub tid: i32
+    pub group_key: str
+    pub starttime: u64
+}
+
+/// Desired per-thread affinity and `uclamp.min` plan computed from a window snapshot.
+pub struct ThreadSweepPlan {
+    pub roles: Map<i32, ThreadRole>
+    pub pids: Map<i32, i32>
+    pub groups: Map<i32, str>
+    pub comms: Map<i32, str>
+    pub uclamp_mins: Map<i32, u32>
+    pub starttimes: Map<i32, u64>
+    pub isolated_groups: Set<str>
+    pub group_max_starttimes: Map<str, u64>
+    pub scrub_candidates: Vec<ScrubCandidate>
+}
+
+@derive(Copy, Eq, Show)
+pub struct TidSample {
+    pub ticks: u64
+    pub starttime: u64
+}
+
+/// Per-visible-app-group Dual-Cluster Isolation state machine with hysteresis.
+@derive(Copy, Eq, Show)
+pub struct GroupIsolState {
+    pub active: bool
+    pub dom_tid: i32
+    pub dom_starttime: u64
+    pub enter_streak: u32
+    pub overload_streak: u32
+    pub idle_streak: u32
+    pub dom_switch_tid: i32
+    pub dom_switch_starttime: u64
+    pub dom_switch_streak: u32
+}
+
+priv fn group_isol_empty() -> GroupIsolState {
+    GroupIsolState {
+        active: false
+        dom_tid: 0
+        dom_starttime: 0
+        enter_streak: 0
+        overload_streak: 0
+        idle_streak: 0
+        dom_switch_tid: 0
+        dom_switch_starttime: 0
+        dom_switch_streak: 0
+    }
+}
+
+/// Per-group history of affinity masks and `uclamp.min` values applied by `aurora-focus`.
+/// Scoped strictly to a single app group so clone-inheritance sanitization never touches
+/// unrelated applications or pre-existing user `taskset` masks.
+@derive(Eq, Show)
+pub struct GroupPinHistory {
+    pub pin_epoch_starttime: u64
+    pub applied_masks: Vec<Vec<u32>>
+    pub applied_uclamps: Vec<u32>
+    pub idle_sweeps: u32
+}
+
+priv struct ScannedThread {
+    pid: i32
+    tid: i32
+    comm: str
+    cpu: f64
+    nice: i32
+    priority: i32
+    policy: u32
+    starttime: u64
+}
+
+priv struct VisibleGroup {
+    key: str
+    root_pids: Set<i32>
+    pids: Set<i32>
+    threads: Vec<ScannedThread>
+    is_game_eligible: bool
+    total_active_cpu: f64
+}
+
+@derive(Copy)
+priv enum SampleMode {
+    InitBaseline
+    ComputeDelta(f64)
+    ReuseCached
+    ResetStale
+}
+
+priv fn thread_cached_children(
+    proc: Proc,
+    pid: i32,
+    mut cache: Map<i32, Vec<i32>>,
+) -> Vec<i32> needs { std.sys.Fs } {
+    if cache.get_view(pid) is .Some(existing) {
+        return existing.to_owned()
+    }
+    let kids_set: Set<i32> = Set.new()
+    let tids = proc_task_tids(proc, pid)
+    for tid in tids {
+        let kids = proc_task_children(proc, pid, tid)
+        for child in kids {
+            if child > 1 {
+                kids_set.insert(child)
+            }
+        }
+    }
+    let kids_sorted: Vec<i32> = Vec.with_capacity(kids_set.len())
+    for c in kids_set.items_view() {
+        kids_sorted.push(c)
+    }
+    kids_sorted.sort()
+    cache.insert(pid, kids_sorted.clone())
+    kids_sorted
+}
+
+priv fn thread_expand_pid_tree_cached(
+    proc: Proc,
+    cg: Cgroups,
+    roots: Set<i32>,
+    skip_shared_units: bool,
+    mut out: Set<i32>,
+    mut unit_pids_cache: Map<str, Vec<i32>>,
+    mut children_cache: Map<i32, Vec<i32>>,
+) needs { std.sys.Fs } {
+    let sorted_roots: Vec<i32> = Vec.with_capacity(roots.len())
+    for pid in roots.items_view() {
+        if pid > 1 {
+            sorted_roots.push(pid)
+        }
+    }
+    sorted_roots.sort()
+
+    let queue: Vec<i32> = Vec.with_capacity(sorted_roots.len())
+    let depths: Vec<u64> = Vec.with_capacity(sorted_roots.len())
+
+    // 1. Insert root PIDs first so roots are never dropped by THREAD_MAX_SCAN_PIDS.
+    for pid in sorted_roots {
+        if out.len() < THREAD_MAX_SCAN_PIDS && !out.contains(pid) {
+            out.insert(pid)
+            queue.push(pid)
+            depths.push(0)
+        }
+    }
+
+    // 2. Walk direct descendant tree deterministically (BFS by sorted child PID) before
+    //    broadening to unit siblings so direct game children are prioritized.
+    let head: u64 = 0
+    while head < queue.len() && out.len() < THREAD_MAX_SCAN_PIDS {
+        let pid = queue[head]
+        let depth = depths[head]
+        head += 1
+        if depth >= THREAD_MAX_TREE_DEPTH {
+            continue
+        }
+        let kids = thread_cached_children(proc, pid, mut children_cache)
+        for child in kids {
+            if out.len() < THREAD_MAX_SCAN_PIDS && !out.contains(child) {
+                out.insert(child)
+                queue.push(child)
+                depths.push(depth + 1)
+            }
+        }
+    }
+
+    // 3. Include sibling/helper processes in the same steerable `app.slice` unit
+    //    (sorted ascending for deterministic capping; never scans `session.slice`,
+    //    `never_touched`, or shared non-game host units on visible game groups).
+    let seen_units: Set<str> = Set.new()
+    for pid in sorted_roots {
+        if out.len() >= THREAD_MAX_SCAN_PIDS {
+            break
+        }
+        if proc_pid_unit(proc, pid, cg) is .Some(unit) && !seen_units.contains(unit) {
+            if skip_shared_units && thread_unit_is_shared_non_game(unit) {
+                continue
+            }
+            seen_units.insert(unit.clone())
+            let upids: Vec<i32> = match unit_pids_cache.get_view(unit) {
+                .Some(cached) => cached.to_owned()
+                .None => {
+                    let fetched = cg_pids(cg, unit)
+                    fetched.sort()
+                    unit_pids_cache.insert(unit.clone(), fetched.clone())
+                    move fetched
+                }
+            }
+            for upid in upids {
+                if upid > 1 && out.len() < THREAD_MAX_SCAN_PIDS && !out.contains(upid) {
+                    out.insert(upid)
+                    queue.push(upid)
+                    depths.push(0)
+                }
+            }
+        }
+    }
+
+    // Walk descendants of newly added unit siblings too.
+    while head < queue.len() && out.len() < THREAD_MAX_SCAN_PIDS {
+        let pid = queue[head]
+        let depth = depths[head]
+        head += 1
+        if depth >= THREAD_MAX_TREE_DEPTH {
+            continue
+        }
+        let kids = thread_cached_children(proc, pid, mut children_cache)
+        for child in kids {
+            if out.len() < THREAD_MAX_SCAN_PIDS && !out.contains(child) {
+                out.insert(child)
+                queue.push(child)
+                depths.push(depth + 1)
+            }
+        }
+    }
+}
+
+priv fn thread_sets_overlap(a: Set<i32>, b: Set<i32>) -> bool {
+    for x in a.items_view() {
+        if b.contains(x) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn thread_group_canonical_key(proc: Proc, cg: Cgroups, pids: Set<i32>) -> str needs { std.sys.Fs } {
+    let best_unit: Option<str> = .None
+    let oldest_start: u64 = std.u64.MAX
+    let oldest_pid: i32 = std.i32.MAX
+    let min_pid: i32 = std.i32.MAX
+
+    for pid in pids.items_view() {
+        if pid < min_pid {
+            min_pid = pid
+        }
+        if proc_pid_unit(proc, pid, cg) is .Some(unit) && !thread_unit_is_shared_non_game(unit) {
+            let take = match best_unit {
+                .None => true
+                .Some(prev) => unit < prev
+            }
+            if take {
+                best_unit = .Some(move unit)
+            }
+        } else if best_unit.is_none() {
+            if proc_stat(proc, pid) is .Some(st) {
+                if st.starttime < oldest_start || (st.starttime == oldest_start && pid < oldest_pid) {
+                    oldest_start = st.starttime
+                    oldest_pid = pid
+                }
+            }
+        }
+    }
+    match move best_unit {
+        .Some(u) => "u:$u"
+        .None => if oldest_pid != std.i32.MAX {
+            "r:$oldest_start:$oldest_pid"
+        } else {
+            "p:$min_pid"
+        }
+    }
+}
+
+priv fn thread_build_visible_groups(
+    proc: Proc,
+    cg: Cgroups,
+    visible_roots: Set<i32>,
+    mut unit_pids_cache: Map<str, Vec<i32>>,
+    mut children_cache: Map<i32, Vec<i32>>,
+) -> Vec<VisibleGroup> needs { std.sys.Fs } {
+    let raw_sets: Vec<Set<i32>> = []
+    let sorted_roots: Vec<i32> = Vec.with_capacity(visible_roots.len())
+    for r in visible_roots.items_view() {
+        if r > 1 {
+            sorted_roots.push(r)
+        }
+    }
+    sorted_roots.sort()
+
+    for rpid in sorted_roots {
+        let single: Set<i32> = Set.new()
+        single.insert(rpid)
+        let expanded: Set<i32> = Set.new()
+        thread_expand_pid_tree_cached(proc, cg, single, true, mut expanded, mut unit_pids_cache, mut children_cache)
+        if expanded.is_empty() {
+            continue
+        }
+
+        // Merge with any already-built group sharing at least one PID.
+        let merged_into: Option<u64> = .None
+        for i in 0..raw_sets.len() {
+            if thread_sets_overlap(raw_sets[i], expanded) {
+                merged_into = .Some(i)
+                break
+            }
+        }
+        if merged_into is .Some(idx) {
+            for p in expanded.items_view() {
+                raw_sets[idx].insert(p)
+            }
+        } else {
+            raw_sets.push(move expanded)
+        }
+    }
+
+    // Second-pass transitive merge in case a later root bridged two earlier sets.
+    let changed = true
+    while changed {
+        changed = false
+        let i: u64 = 0
+        while i < raw_sets.len() && !changed {
+            let j: u64 = i + 1
+            while j < raw_sets.len() {
+                if thread_sets_overlap(raw_sets[i], raw_sets[j]) {
+                    let removed = raw_sets.swap_remove(j) catch { NotFound { .. } => Set.new() }
+                    for p in removed.items_view() {
+                        raw_sets[i].insert(p)
+                    }
+                    changed = true
+                    break
+                }
+                j += 1
+            }
+            i += 1
+        }
+    }
+
+    let groups: Vec<VisibleGroup> = Vec.with_capacity(raw_sets.len())
+    for s in move raw_sets {
+        let key = thread_group_canonical_key(proc, cg, s)
+        let g_roots: Set<i32> = Set.new()
+        for r in visible_roots.items_view() {
+            if s.contains(r) {
+                g_roots.insert(r)
+            }
+        }
+        groups.push(VisibleGroup {
+            key: move key
+            root_pids: move g_roots
+            pids: move s
+            threads: []
+            is_game_eligible: false
+            total_active_cpu: 0.0
+        })
+    }
+    groups.sort_by { a, b => a.key.cmp(b.key) }
+    groups
+}
+
+/// Saved original affinity mask and `uclamp.min` for a thread currently managed by `aurora-focus`.
+@derive(Eq, Show)
+pub struct PinnedThread {
+    pub pid: i32
+    pub group_key: str
+    pub role: ThreadRole
+    pub starttime: u64
+    pub affinity_pinned: bool
+    pub user_affinity_preserved: bool
+    pub orig_cpus: Vec<u32>
+    pub applied_cpus: Vec<u32>
+    pub uclamp_pinned: bool
+    pub user_uclamp_preserved: bool
+    pub orig_uclamp_min: u32
+    pub applied_uclamp_min: u32
+}
+
+/// Stateful thread-affinity & `uclamp.min` tracker supporting Dual-Cluster Isolation,
+/// dynamic dominant-thread detection, contrasting-workload release, and clean restoration.
+pub struct ThreadAffTracker {
+    pub masks: CpuMasks
+    pub pinned: Map<i32, PinnedThread>
+    pub last_sample_ns: u64
+    pub prev_samples: Map<i32, TidSample>
+    pub last_cpu: Map<i32, f64>
+    pub isol_states: Map<str, GroupIsolState>
+    pub last_winner_group: Option<str>
+    pub group_history: Map<str, GroupPinHistory>
+    pub clk_tck: u64
+    pub needs_topo_refresh: bool
+    priv user_preserved_tids: Map<i32, u64>
+    priv user_preserved_uclamp_tids: Map<i32, u64>
+    priv last_visible_pids: Set<i32>
+    priv last_window_pids: Set<i32>
+    priv last_profile: str
+    priv last_ac_online: bool
+}
+
+/// Create a new `ThreadAffTracker` using dynamically detected `masks`.
+pub fn thread_aff_new(move masks: CpuMasks) -> ThreadAffTracker {
+    ThreadAffTracker {
+        masks: move masks
+        pinned: Map.new()
+        last_sample_ns: 0
+        prev_samples: Map.new()
+        last_cpu: Map.new()
+        isol_states: Map.new()
+        last_winner_group: .None
+        group_history: Map.new()
+        clk_tck: 100
+        needs_topo_refresh: false
+        user_preserved_tids: Map.new()
+        user_preserved_uclamp_tids: Map.new()
+        last_visible_pids: Set.new()
+        last_window_pids: Set.new()
+        last_profile: ""
+        last_ac_online: true
+    }
+}
+
+/// Set kernel clock ticks per second (`sysconf(_SC_CLK_TCK)`) for CPU-fraction math.
+pub fn thread_aff_set_clk_tck(mut tr: ThreadAffTracker, hz: u64) {
+    if hz > 0 {
+        tr.clk_tck = hz
+    }
+}
+
+priv fn thread_sample_mode(last_sample_ns: u64, now_ns: u64) -> SampleMode {
+    if last_sample_ns == 0 {
+        return .InitBaseline
+    }
+    if now_ns <= last_sample_ns {
+        return .ReuseCached
+    }
+    let dt_ns = now_ns - last_sample_ns
+    if dt_ns < THREAD_MIN_SAMPLE_DT_NS {
+        return .ReuseCached
+    }
+    if dt_ns > THREAD_MAX_SAMPLE_DT_NS {
+        return .ResetStale
+    }
+    .ComputeDelta(dt_ns.to_f64() / 1_000_000_000.0)
+}
+
+priv fn thread_is_normal_unprivileged(t: ScannedThread) -> bool {
+    t.nice == 0 && t.priority >= 0 && t.policy == THREAD_POLICY_NORMAL
+}
+
+priv fn thread_is_dom_candidate(t: ScannedThread) -> bool {
+    thread_is_normal_unprivileged(t) && thread_classify_comm(t.comm) != .BgShaderReopt
+}
+
+priv fn thread_better_dom_candidate(a: ScannedThread, b: ScannedThread, current_dom_tid: i32) -> bool {
+    let diff = a.cpu - b.cpu
+    if diff > 0.005 {
+        return true
+    }
+    if diff < -0.005 {
+        return false
+    }
+    // Near-tie within 0.5% CPU: prefer current isolated dom for hysteresis stability,
+    // then known main-loop thread family, then lowest TID.
+    if a.tid == current_dom_tid && b.tid != current_dom_tid {
+        return true
+    }
+    if b.tid == current_dom_tid && a.tid != current_dom_tid {
+        return false
+    }
+    let a_main = thread_main_family(a.comm) != .None
+    let b_main = thread_main_family(b.comm) != .None
+    if a_main && !b_main {
+        return true
+    }
+    if b_main && !a_main {
+        return false
+    }
+    a.tid < b.tid
+}
+
+/// Sum CPU load of all non-`exclude_tid` threads (excluding only E-core `BgShaderReopt`).
+/// Deliberately INCLUDES `nice < 0` and RT threads for overload release accounting so heavy
+/// audio/RTC threads never silently oversubscribe P-cores while remaining completely untouched.
+priv fn thread_sum_other_cpu(threads: [ScannedThread], exclude_tid: i32) -> f64 {
+    let sum: f64 = 0.0
+    for t in threads {
+        if t.tid == exclude_tid {
+            continue
+        }
+        if thread_classify_comm(t.comm) == .BgShaderReopt {
+            continue
+        }
+        sum += t.cpu
+    }
+    sum
+}
+
+priv fn thread_find_idx_by_tid(threads: [ScannedThread], tid: i32) -> Option<u64> {
+    for i in 0..threads.len() {
+        if threads[i].tid == tid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn thread_advance_group_state(
+    prev: GroupIsolState,
+    threads: [ScannedThread],
+    p_worker_cores: f64,
+    other_groups_cpu: f64,
+    is_game_eligible: bool,
+    group_key: str,
+) -> GroupIsolState needs { std.sys.Stdio } {
+    let state = prev
+    if p_worker_cores < 1.0 || !is_game_eligible {
+        return group_isol_empty()
+    }
+    let enter_other_limit = THREAD_OTHER_ENTER_FRAC * p_worker_cores
+    let release_other_limit = THREAD_OTHER_RELEASE_FRAC * p_worker_cores
+    let fast_release_limit = THREAD_OTHER_FAST_RELEASE_FRAC * p_worker_cores
+
+    // Find top1 eligible dominant-thread candidate (`SCHED_NORMAL`, `nice == 0`, `priority >= 0`).
+    let top1_idx: Option<u64> = .None
+    for i in 0..threads.len() {
+        if !thread_is_dom_candidate(threads[i]) {
+            continue
+        }
+        match top1_idx {
+            .None => top1_idx = .Some(i)
+            .Some(best) => if thread_better_dom_candidate(threads[i], threads[best], state.dom_tid) {
+                top1_idx = .Some(i)
+            }
+        }
+    }
+
+    let top1_qualifies = false
+    let top1_tid: i32 = 0
+    let top1_start: u64 = 0
+    let top1_cpu: f64 = 0.0
+    let top1_comm: str = ""
+
+    if top1_idx is .Some(i1) {
+        let t1 = threads[i1]
+        top1_tid = t1.tid
+        top1_start = t1.starttime
+        top1_cpu = t1.cpu
+        top1_comm = t1.comm.clone()
+
+        let top1_fam = thread_main_family(t1.comm)
+        let top2_cpu: f64 = 0.0
+        let top2_any_main_cpu: f64 = 0.0
+        for i in 0..threads.len() {
+            if i == i1 || !thread_is_dom_candidate(threads[i]) {
+                continue
+            }
+            let c = threads[i].cpu
+            if c > top2_cpu {
+                top2_cpu = c
+            }
+            // Compare against ALL main-loop families (Main, GameThread*, RenderThread*)
+            // so UE5 GameThread=60% vs RenderThread=59% never demotes RenderThread.
+            if thread_main_family(threads[i].comm) != .None && c > top2_any_main_cpu {
+                top2_any_main_cpu = c
+            }
+        }
+
+        if top1_cpu >= THREAD_DOM_ENTER_CPU {
+            let beats_second = top1_cpu >= THREAD_DOM_RATIO * top2_cpu
+            let sole_main = top1_fam != .None
+                && top1_cpu >= THREAD_DOM_RATIO * top2_any_main_cpu
+                && top1_cpu >= THREAD_SOLE_MAIN_OTHER_RATIO * top2_cpu
+            if beats_second || sole_main {
+                top1_qualifies = true
+            }
+        }
+    }
+
+    if !state.active {
+        if top1_qualifies {
+            let group_other = thread_sum_other_cpu(threads, top1_tid)
+            let total_other = group_other + other_groups_cpu
+            if group_other >= THREAD_MIN_OTHER_GAME_ISOL && total_other <= enter_other_limit {
+                if state.dom_tid == top1_tid && state.dom_starttime == top1_start {
+                    state.enter_streak += 1
+                } else {
+                    state.dom_tid = top1_tid
+                    state.dom_starttime = top1_start
+                    state.enter_streak = 1
+                }
+                if state.enter_streak >= THREAD_ENTER_SWEEPS {
+                    state.active = true
+                    state.overload_streak = 0
+                    state.idle_streak = 0
+                    state.dom_switch_tid = 0
+                    state.dom_switch_starttime = 0
+                    state.dom_switch_streak = 0
+                    let pct = (top1_cpu * 100.0).to_u64()
+                    let oth = std.text.fmt_f64_fixed_ties_even(total_other, 2)
+                    daemon_log("dual-cluster enter ($group_key): T_dom=$top1_tid ($top1_comm) ${pct}%, other=${oth}c")
+                }
+                return state
+            }
+        }
+        return group_isol_empty()
+    }
+
+    // Active Dual-Cluster Isolation: verify current dom_tid is still alive and eligible.
+    let dom_idx = thread_find_idx_by_tid(threads, state.dom_tid)
+    let .Some(di) = dom_idx else {
+        daemon_log("dual-cluster release ($group_key): T_dom=${state.dom_tid} exited")
+        return group_isol_empty()
+    }
+    let dom_t = threads[di]
+    if dom_t.starttime != state.dom_starttime || !thread_is_dom_candidate(dom_t) {
+        daemon_log("dual-cluster release ($group_key): T_dom=${state.dom_tid} no longer eligible")
+        return group_isol_empty()
+    }
+
+    let dom_cpu = dom_t.cpu
+    let total_other_cur = thread_sum_other_cpu(threads, state.dom_tid) + other_groups_cpu
+
+    // Mandatory Contrasting-Workload Release Gate:
+    // - Extreme burst (> 1.20 * |P_worker|, e.g. > 6.0c on M4 Max): release immediately on sweep 1.
+    // - Sustained overload (> 0.80 * |P_worker|, e.g. > 4.0c): release after 2 sweeps (with leaky decay in 0.70..=0.80).
+    if total_other_cur > fast_release_limit {
+        let oth = std.text.fmt_f64_fixed_ties_even(total_other_cur, 2)
+        let lim = std.text.fmt_f64_fixed_ties_even(fast_release_limit, 2)
+        daemon_log("dual-cluster fast release ($group_key): other=${oth}c > ${lim}c -> flat P-cores")
+        return group_isol_empty()
+    }
+    if total_other_cur > release_other_limit {
+        state.overload_streak += 1
+    } else if total_other_cur <= enter_other_limit {
+        state.overload_streak = 0
+    } else if state.overload_streak > 0 {
+        state.overload_streak -= 1
+    }
+    if state.overload_streak >= THREAD_RELEASE_SWEEPS {
+        let oth = std.text.fmt_f64_fixed_ties_even(total_other_cur, 2)
+        let lim = std.text.fmt_f64_fixed_ties_even(release_other_limit, 2)
+        daemon_log("dual-cluster release ($group_key): other=${oth}c > ${lim}c -> flat P-cores")
+        return group_isol_empty()
+    }
+
+    // Idle Cooldown Release Gate: T_dom < 20% for 3 consecutive sweeps.
+    if dom_cpu < THREAD_DOM_EXIT_CPU {
+        state.idle_streak += 1
+    } else {
+        state.idle_streak = 0
+    }
+    if state.idle_streak >= THREAD_IDLE_SWEEPS {
+        daemon_log("dual-cluster idle release ($group_key): T_dom=${state.dom_tid} < 20% for 3 sweeps")
+        return group_isol_empty()
+    }
+
+    // Hot-thread handoff if a different thread dominates for 2 consecutive sweeps (verified by starttime).
+    if top1_qualifies && top1_tid != state.dom_tid && top1_cpu >= THREAD_DOM_RATIO * dom_cpu {
+        if state.dom_switch_tid == top1_tid && state.dom_switch_starttime == top1_start {
+            state.dom_switch_streak += 1
+        } else {
+            state.dom_switch_tid = top1_tid
+            state.dom_switch_starttime = top1_start
+            state.dom_switch_streak = 1
+        }
+        if state.dom_switch_streak >= THREAD_ENTER_SWEEPS {
+            state.dom_tid = top1_tid
+            state.dom_starttime = top1_start
+            state.idle_streak = 0
+            state.dom_switch_tid = 0
+            state.dom_switch_starttime = 0
+            state.dom_switch_streak = 0
+            daemon_log("dual-cluster handoff ($group_key): T_dom=$top1_tid ($top1_comm)")
+        }
+    } else {
+        state.dom_switch_tid = 0
+        state.dom_switch_starttime = 0
+        state.dom_switch_streak = 0
+    }
+
+    state
+}
+
+/// Stateful sweep planner: reads `/proc/<pid>/task/<tid>/stat`, updates per-thread CPU deltas
+/// and Dual-Cluster Isolation hysteresis state, and produces a 4-tier `ThreadSweepPlan`.
+pub fn thread_aff_plan_dynamic(
+    mut tr: ThreadAffTracker,
+    proc: Proc,
+    cg: Cgroups,
+    snap: Snapshot,
+    now_ns: u64,
+    profile: str,
+    ac_online: bool,
+) -> ThreadSweepPlan needs { std.sys.Fs, std.sys.Stdio } {
+    let unit_pids_cache: Map<str, Vec<i32>> = Map.new()
+    let children_cache: Map<i32, Vec<i32>> = Map.new()
+
+    let groups = thread_build_visible_groups(proc, cg, snap.visible_pids, mut unit_pids_cache, mut children_cache)
+    let visible_pids: Set<i32> = Set.new()
+    let visible_keys: Set<str> = Set.new()
+    for g in groups {
+        visible_keys.insert(g.key.clone())
+        for p in g.pids.items_view() {
+            visible_pids.insert(p)
+        }
+    }
+
+    // Expand hidden window trees for Tier 3 BgShaderReopt confinement.
+    let hidden_roots: Set<i32> = Set.new()
+    for pid in snap.window_pids.items_view() {
+        if !snap.visible_pids.contains(pid) {
+            hidden_roots.insert(pid)
+        }
+    }
+    let hidden_all: Set<i32> = Set.new()
+    if !hidden_roots.is_empty() {
+        thread_expand_pid_tree_cached(proc, cg, hidden_roots, false, mut hidden_all, mut unit_pids_cache, mut children_cache)
+    }
+
+    let mode = thread_sample_mode(tr.last_sample_ns, now_ns)
+    let update_samples = match mode {
+        .InitBaseline => true
+        .ComputeDelta(_) => true
+        .ResetStale => true
+        .ReuseCached => false
+    }
+    let next_samples: Map<i32, TidSample> = Map.new()
+    let next_cpu: Map<i32, f64> = Map.new()
+    let hz_f = tr.clk_tck.to_f64()
+    let group_max_starttimes: Map<str, u64> = Map.new()
+    let total_visible_cpu: f64 = 0.0
+
+    // Scan threads in every visible group (strictly requires `/proc/<pid>/task/<tid>/stat`).
+    let denied_pids: Set<i32> = Set.new()
+    for gi in 0..groups.len() {
+        let scanned: Vec<ScannedThread> = []
+        let pids_sorted: Vec<i32> = Vec.with_capacity(groups[gi].pids.len())
+        for p in groups[gi].pids.items_view() {
+            pids_sorted.push(p)
+        }
+        pids_sorted.sort()
+
+        // Strict zero-false-positive window root check: at least one visible root PID
+        // in this group must NOT be a denied non-game app (verified via exe, cmdline, and comm).
+        let has_allowed_root = for rpid in groups[gi].root_pids.items_view() {
+            let r_unit = proc_pid_unit(proc, rpid, cg)
+            let r_id = thread_pid_identity(proc, rpid, r_unit)
+            if !r_id.denied {
+                break true
+            }
+        } else {
+            false
+        }
+
+        let has_game_sig = false
+        let group_cpu: f64 = 0.0
+        let max_start: u64 = 0
+
+        for pid in pids_sorted {
+            let p_unit = proc_pid_unit(proc, pid, cg)
+            let p_id = thread_pid_identity(proc, pid, p_unit)
+            let p_denied = p_id.denied
+            if p_denied {
+                denied_pids.insert(pid)
+            } else if p_id.is_game {
+                has_game_sig = true
+            }
+
+            let tids = proc_task_tids(proc, pid)
+            for tid in tids {
+                let .Some(st) = proc_task_stat(proc, pid, tid) else { continue }
+                if st.starttime > max_start {
+                    max_start = st.starttime
+                }
+                let cur_ticks = st.utime + st.stime
+                let cpu: f64 = match mode {
+                    .ComputeDelta(dt_s) => match tr.prev_samples.lookup(tid) {
+                        .Some(prev) if prev.starttime == st.starttime && cur_ticks >= prev.ticks => {
+                            let raw = (cur_ticks - prev.ticks).to_f64() / (hz_f * dt_s)
+                            if raw > 1.0 { 1.0 } else { raw }
+                        }
+                        _ => 0.0
+                    }
+                    .ReuseCached => match tr.prev_samples.lookup(tid) {
+                        .Some(prev) if prev.starttime == st.starttime => tr.last_cpu.lookup(tid) ?? 0.0
+                        _ => 0.0
+                    }
+                    .InitBaseline => 0.0
+                    .ResetStale => 0.0
+                }
+                if update_samples {
+                    next_samples.insert(tid, TidSample { ticks: cur_ticks, starttime: st.starttime })
+                    next_cpu.insert(tid, cpu)
+                }
+
+                let static_role = thread_classify_comm(st.comm)
+                if !p_denied && thread_has_game_comm(st.comm, static_role) {
+                    has_game_sig = true
+                }
+                if static_role != .BgShaderReopt {
+                    group_cpu += cpu
+                }
+
+                scanned.push(ScannedThread {
+                    pid: pid
+                    tid: tid
+                    comm: move st.comm
+                    cpu: cpu
+                    nice: st.nice
+                    priority: st.priority
+                    policy: st.policy
+                    starttime: st.starttime
+                })
+            }
+        }
+        group_max_starttimes.insert(groups[gi].key.clone(), max_start)
+        groups[gi].threads = move scanned
+        groups[gi].is_game_eligible = has_allowed_root && has_game_sig
+        groups[gi].total_active_cpu = group_cpu
+        total_visible_cpu += group_cpu
+    }
+
+    // Immediately drop isolation state for any window/group that lost focus or visibility.
+    let stale_keys: Vec<str> = []
+    for k in tr.isol_states.keys_view() {
+        if !visible_keys.contains(k) {
+            stale_keys.push(k.clone())
+        }
+    }
+    for k in stale_keys {
+        let _ = tr.isol_states.remove(k)
+    }
+
+    // Advance Dual-Cluster Isolation state machines when multi-P-cluster topology is present
+    // and power-saver is NOT active.
+    let multi_p = topo_has_multi_p_clusters(tr.masks)
+    let allow_p_boost = profile != TOPO_POWER_SAVER
+
+    if !multi_p || !allow_p_boost {
+        tr.isol_states = Map.new()
+        tr.last_winner_group = .None
+    } else {
+        match mode {
+            .ComputeDelta(_) => {
+                let p_worker_cores = topo_p_worker_cpus(tr.masks).len().to_f64()
+                for g in groups {
+                    let prev = tr.isol_states.lookup(g.key) ?? group_isol_empty()
+                    let other_groups_cpu = if total_visible_cpu > g.total_active_cpu {
+                        total_visible_cpu - g.total_active_cpu
+                    } else {
+                        0.0
+                    }
+                    let next_st = thread_advance_group_state(
+                        prev,
+                        g.threads.view_of(),
+                        p_worker_cores,
+                        other_groups_cpu,
+                        g.is_game_eligible,
+                        g.key,
+                    )
+                    if next_st.active || next_st.enter_streak > 0 {
+                        tr.isol_states.insert(g.key.clone(), next_st)
+                    } else {
+                        let _ = tr.isol_states.remove(g.key)
+                    }
+                }
+            }
+            .ResetStale => {
+                // After suspend/long pause (dt > 10s), release isolation cleanly instead of
+                // half-unpinning workers while holding P0, and request a topology refresh
+                // in case CPUs changed online status across suspend.
+                tr.isol_states = Map.new()
+                tr.last_winner_group = .None
+                tr.needs_topo_refresh = true
+            }
+            .InitBaseline => {}
+            .ReuseCached => {}
+        }
+    }
+
+    // Enforce single solo P0 owner across all visible groups with sticky winner hysteresis.
+    let winner_group: Option<str> = .None
+    let winner_cpu: f64 = -1.0
+    let winner_tid: i32 = std.i32.MAX
+    if multi_p && allow_p_boost {
+        // First check if the previous winner is still active & eligible.
+        let prev_winner_cpu: Option<f64> = .None
+        if tr.last_winner_group is .Some(pw) {
+            for g in groups {
+                if g.key == pw {
+                    if tr.isol_states.lookup(g.key) is .Some(st) && st.active {
+                        if thread_find_idx_by_tid(g.threads.view_of(), st.dom_tid) is .Some(di) {
+                            let dt = g.threads[di]
+                            if dt.starttime == st.dom_starttime && thread_is_dom_candidate(dt) {
+                                winner_group = .Some(g.key.clone())
+                                winner_cpu = dt.cpu
+                                winner_tid = dt.tid
+                                prev_winner_cpu = .Some(dt.cpu)
+                            }
+                        }
+                    }
+                    break
+                }
+            }
+        }
+
+        for g in groups {
+            if tr.isol_states.lookup(g.key) is .Some(st) && st.active {
+                if thread_find_idx_by_tid(g.threads.view_of(), st.dom_tid) is .Some(di) {
+                    let dt = g.threads[di]
+                    if dt.starttime == st.dom_starttime && thread_is_dom_candidate(dt) {
+                        let better = match prev_winner_cpu {
+                            .Some(pwc) => {
+                                // Challenger must beat sticky winner by >= 1.25x to take over P0.
+                                let is_same = match winner_group {
+                                    .Some(wk) => wk == g.key
+                                    .None => false
+                                }
+                                !is_same && dt.cpu >= THREAD_WINNER_SWITCH_RATIO * pwc && dt.cpu > winner_cpu
+                            }
+                            .None => winner_group.is_none()
+                                || dt.cpu > winner_cpu
+                                || (dt.cpu == winner_cpu && dt.tid < winner_tid)
+                        }
+                        if better {
+                            winner_group = .Some(g.key.clone())
+                            winner_cpu = dt.cpu
+                            winner_tid = dt.tid
+                        }
+                    }
+                }
+            }
+        }
+    }
+    tr.last_winner_group = winner_group.clone()
+
+    let roles: Map<i32, ThreadRole> = Map.new()
+    let pids: Map<i32, i32> = Map.new()
+    let group_map: Map<i32, str> = Map.new()
+    let comms: Map<i32, str> = Map.new()
+    let uclamp_mins: Map<i32, u32> = Map.new()
+    let starttimes: Map<i32, u64> = Map.new()
+    let isolated_groups: Set<str> = Set.new()
+    let scrub_candidates: Vec<ScrubCandidate> = []
+
+    // Emit 4-tier roles for visible groups.
+    for g in groups {
+        let is_isolated = match winner_group {
+            .Some(wk) => wk == g.key
+            .None => false
+        }
+        let dom_tid: i32 = if is_isolated {
+            match tr.isol_states.lookup(g.key) {
+                .Some(st) => st.dom_tid
+                .None => 0
+            }
+        } else {
+            0
+        }
+        if is_isolated {
+            isolated_groups.insert(g.key.clone())
+        }
+
+        // FlatWorkerBoost applies ONLY to eligible game/3D groups outside isolation
+        // (and suppressed while another group owns solo P0 so boosted siblings cannot invade P0).
+        let flat_min_cpu = if ac_online { THREAD_FLAT_GAME_MIN_CPU } else { THREAD_FLAT_GAME_BAT_MIN_CPU }
+        let want_flat_boost = !is_isolated
+            && winner_group.is_none()
+            && allow_p_boost
+            && g.is_game_eligible
+            && g.total_active_cpu >= flat_min_cpu
+
+        let hist_epoch_opt: Option<u64> = match tr.group_history.get_view(g.key) {
+            .Some(h) => .Some(h.pin_epoch_starttime)
+            .None => .None
+        }
+
+        for t in g.threads {
+            starttimes.insert(t.tid, t.starttime)
+            // Hard protection: NEVER touch nice < 0 or RT (priority < 0) threads!
+            if t.nice < 0 || t.priority < 0 {
+                continue
+            }
+
+            let static_role = thread_classify_comm(t.comm)
+            if static_role == .BgShaderReopt {
+                roles.insert(t.tid, .BgShaderReopt)
+                pids.insert(t.tid, t.pid)
+                group_map.insert(t.tid, g.key.clone())
+                comms.insert(t.tid, t.comm.clone())
+                continue
+            }
+
+            // Never pin or boost threads belonging to an ineligible group or a denied process!
+            if !g.is_game_eligible || denied_pids.contains(t.pid) {
+                continue
+            }
+
+            let assigned = false
+            if allow_p_boost && thread_is_normal_unprivileged(t) {
+                let is_active_worker = (thread_is_rbx_worker(t.comm) && t.cpu >= THREAD_RBX_ACTIVE_CPU)
+                    || t.cpu >= THREAD_WORKER_ACTIVE_CPU
+                if is_isolated {
+                    if t.tid == dom_tid {
+                        roles.insert(t.tid, .DominantMain)
+                        pids.insert(t.tid, t.pid)
+                        group_map.insert(t.tid, g.key.clone())
+                        comms.insert(t.tid, t.comm.clone())
+                        if thread_target_uclamp_min(tr.masks, .DominantMain, ac_online, profile) is .Some(u) {
+                            uclamp_mins.insert(t.tid, u)
+                        }
+                        assigned = true
+                    } else if static_role == .GameCritical || is_active_worker {
+                        roles.insert(t.tid, .GameWorkers)
+                        pids.insert(t.tid, t.pid)
+                        group_map.insert(t.tid, g.key.clone())
+                        comms.insert(t.tid, t.comm.clone())
+                        if thread_target_uclamp_min(tr.masks, .GameWorkers, ac_online, profile) is .Some(u) {
+                            uclamp_mins.insert(t.tid, u)
+                        }
+                        assigned = true
+                    }
+                } else if static_role == .GameCritical && winner_group.is_none() {
+                    roles.insert(t.tid, .GameCritical)
+                    pids.insert(t.tid, t.pid)
+                    group_map.insert(t.tid, g.key.clone())
+                    comms.insert(t.tid, t.comm.clone())
+                    if want_flat_boost {
+                        if thread_target_uclamp_min(tr.masks, .GameCritical, ac_online, profile) is .Some(u) {
+                            uclamp_mins.insert(t.tid, u)
+                        }
+                    }
+                    assigned = true
+                } else if want_flat_boost && is_active_worker {
+                    roles.insert(t.tid, .FlatWorkerBoost)
+                    pids.insert(t.tid, t.pid)
+                    group_map.insert(t.tid, g.key.clone())
+                    comms.insert(t.tid, t.comm.clone())
+                    if thread_target_uclamp_min(tr.masks, .FlatWorkerBoost, ac_online, profile) is .Some(u) {
+                        uclamp_mins.insert(t.tid, u)
+                    }
+                    assigned = true
+                }
+            }
+
+            // If this SCHED_NORMAL nice==0 thread was newly spawned in an active/recently-pinned
+            // group and did not receive a role (e.g. idle cloned sibling), queue it for clone scrubbing.
+            if !assigned && thread_is_normal_unprivileged(t) {
+                if hist_epoch_opt is .Some(epoch) && t.starttime > epoch && !tr.pinned.contains(t.tid) {
+                    scrub_candidates.push(ScrubCandidate {
+                        pid: t.pid
+                        tid: t.tid
+                        group_key: g.key.clone()
+                        starttime: t.starttime
+                    })
+                }
+            }
+        }
+    }
+
+    // Hidden windows: ONLY confine BgShaderReopt to E-cores (read `comm` first; read `stat` only on match).
+    for pid in hidden_all.items_view() {
+        if visible_pids.contains(pid) {
+            continue
+        }
+        let tids = proc_task_tids(proc, pid)
+        for tid in tids {
+            let .Some(c) = proc_task_comm(proc, pid, tid) else { continue }
+            if thread_classify_comm(c) != .BgShaderReopt {
+                continue
+            }
+            let .Some(st) = proc_task_stat(proc, pid, tid) else { continue }
+            if st.nice < 0 || st.priority < 0 {
+                continue
+            }
+            starttimes.insert(tid, st.starttime)
+            roles.insert(tid, .BgShaderReopt)
+            pids.insert(tid, pid)
+            group_map.insert(tid, "h:$pid")
+            comms.insert(tid, move st.comm)
+        }
+    }
+
+    // Commit updated CPU samples and last sweep inputs.
+    if update_samples {
+        tr.last_sample_ns = now_ns
+        tr.prev_samples = move next_samples
+        match mode {
+            .ComputeDelta(_) => tr.last_cpu = move next_cpu
+            _ => tr.last_cpu = Map.new()
+        }
+    }
+    tr.last_visible_pids = snap.visible_pids.clone()
+    tr.last_window_pids = snap.window_pids.clone()
+    tr.last_profile = profile.clone()
+    tr.last_ac_online = ac_online
+
+    ThreadSweepPlan {
+        roles: move roles
+        pids: move pids
+        groups: move group_map
+        comms: move comms
+        uclamp_mins: move uclamp_mins
+        starttimes: move starttimes
+        isolated_groups: move isolated_groups
+        group_max_starttimes: move group_max_starttimes
+        scrub_candidates: move scrub_candidates
+    }
+}
+
+priv fn thread_read_affinity(tid: i32) -> Result<Vec<u32>, i32> needs { AfSys } {
+    let buf: [u32; 1024] = [0u32; 1024]
+    let n = AfSys.sched_getaffinity(tid, mut buf)
+    if n < 0 {
+        return .Err((-n).to_i32())
+    }
+    if n == 0 {
+        return .Err(THREAD_EINVAL)
+    }
+    let count: u64 = if n.to_u64() > THREAD_AFF_BUF_CAP { THREAD_AFF_BUF_CAP } else { n.to_u64() }
+    let out: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(buf[i])
+    }
+    .Ok(move out)
+}
+
+@derive(Copy)
+priv struct UclampInfo {
+    util_min: u32
+    util_max: u32
+}
+
+priv fn thread_read_uclamp(tid: i32) -> Result<UclampInfo, i32> needs { AfSys } {
+    let umin: u32 = 0
+    let umax: u32 = 1024
+    let flags: u64 = 0
+    let rc = AfSys.sched_get_uclamp(tid, mut umin, mut umax, mut flags)
+    if rc < 0 {
+        return .Err(-rc)
+    }
+    .Ok(UclampInfo { util_min: umin, util_max: umax })
+}
+
+priv fn thread_uclamp_restore_arg(orig_uclamp_min: u32) -> u32 {
+    if orig_uclamp_min == 0 {
+        std.u32.MAX
+    } else {
+        orig_uclamp_min
+    }
+}
+
+priv fn thread_cpus_equal(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn thread_role_label(role: ThreadRole) -> str {
+    match role {
+        .BgShaderReopt => "E-cores"
+        .GameCritical => "P-cores"
+        .DominantMain => "P0-solo"
+        .GameWorkers => "P1-workers"
+        .FlatWorkerBoost => "P-uclamp"
+        .Untouched => "untouched"
+    }
+}
+
+priv fn thread_history_record_mask(mut hist: GroupPinHistory, mask: [u32]) {
+    if mask.is_empty() {
+        return
+    }
+    let exists = for m in hist.applied_masks {
+        if thread_cpus_equal(m.view_of(), mask) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !exists {
+        let copy: Vec<u32> = Vec.with_capacity(mask.len())
+        for c in mask {
+            copy.push(c)
+        }
+        hist.applied_masks.push(move copy)
+    }
+}
+
+priv fn thread_history_record_uclamp(mut hist: GroupPinHistory, u: u32) {
+    if u == 0 {
+        return
+    }
+    if !hist.applied_uclamps.contains(u) {
+        hist.applied_uclamps.push(u)
+    }
+}
+
+priv fn thread_history_matches_mask(hist: GroupPinHistory, mask: [u32]) -> bool {
+    for m in hist.applied_masks {
+        if thread_cpus_equal(m.view_of(), mask) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn thread_record_group_pin(
+    mut tr: ThreadAffTracker,
+    group_key: str,
+    group_max_start: u64,
+    mask_opt: Option<Vec<u32>>,
+    uclamp_opt: Option<u32>,
+) {
+    if group_key.is_empty() {
+        return
+    }
+    let hist = match tr.group_history.remove(group_key) {
+        .Some(existing) => move existing
+        .None => GroupPinHistory {
+            pin_epoch_starttime: group_max_start
+            applied_masks: []
+            applied_uclamps: []
+            idle_sweeps: 0
+        }
+    }
+    hist.idle_sweeps = 0
+    if mask_opt is .Some(m) {
+        thread_history_record_mask(mut hist, m.view_of())
+    }
+    if uclamp_opt is .Some(u) {
+        thread_history_record_uclamp(mut hist, u)
+    }
+    tr.group_history.insert(group_key.clone(), move hist)
+}
+
+/// Sanitize a newly observed affinity mask strictly within `group_key` using the pre-mutation
+/// per-group history so a child spawned via `clone()` after pinning started (`cur_start > epoch`)
+/// does not snapshot our own P0/P1/E subset as its permanent original mask, while unrelated apps'
+/// and pre-existing threads' user `taskset` masks are NEVER modified.
+priv fn thread_sanitize_orig_cpus(
+    tr: ThreadAffTracker,
+    group_key: str,
+    cur_start: u64,
+    move orig: Vec<u32>,
+) -> Vec<u32> {
+    if tr.masks.all_cpus.is_empty() || group_key.is_empty() {
+        return orig
+    }
+    if tr.group_history.get_view(group_key) is .Some(hist) {
+        if cur_start != 0 && hist.pin_epoch_starttime != 0 && cur_start <= hist.pin_epoch_starttime {
+            return orig
+        }
+        if thread_history_matches_mask(hist, orig.view_of()) {
+            return tr.masks.all_cpus.clone()
+        }
+    }
+    orig
+}
+
+/// Sanitize a newly observed `uclamp.min` inherited via `clone()` within `group_key`.
+priv fn thread_sanitize_orig_uclamp(
+    tr: ThreadAffTracker,
+    group_key: str,
+    cur_start: u64,
+    cur_u: u32,
+) -> u32 {
+    if cur_u == 0 || group_key.is_empty() {
+        return cur_u
+    }
+    if tr.group_history.get_view(group_key) is .Some(hist) {
+        if cur_start != 0 && hist.pin_epoch_starttime != 0 && cur_start <= hist.pin_epoch_starttime {
+            return cur_u
+        }
+        if hist.applied_uclamps.contains(cur_u) {
+            return 0
+        }
+    }
+    cur_u
+}
+
+priv fn thread_tid_preserved(m: Map<i32, u64>, tid: i32, starttime: u64) -> bool {
+    if m.lookup(tid) is .Some(ps) {
+        return ps == 0 || starttime == 0 || ps == starttime
+    }
+    false
+}
+
+/// Attempt to restore original affinity & `uclamp.min` for `tid`, verifying `starttime`,
+/// live PID/TID ownership, RT/`nice < 0`/policy changes, and external app overrides via
+/// `/proc/<pid>/task/<tid>/stat`.
+/// Returns `true` if cleanup is complete (restored, dead `-ESRCH`, `-ERANGE`, or safely
+/// skipped due to TID reuse / external app override) and `false` if a transient syscall
+/// error occurred so the caller can retain `prev` and retry on the next sweep.
+priv fn thread_restore_pinned(
+    proc: Proc,
+    all_cpus: [u32],
+    tid: i32,
+    mut prev: PinnedThread,
+    mut needs_topo_refresh: bool,
+    mut user_preserved_tids: Map<i32, u64>,
+    mut user_preserved_uclamp_tids: Map<i32, u64>,
+) -> bool needs { AfSys, std.sys.Fs } {
+    let skip_aff_override = false
+    let skip_uclamp_override = false
+
+    if prev.pid > 0 {
+        let .Some(st) = proc_task_stat(proc, prev.pid, tid) else {
+            // Original process/thread no longer exists under prev.pid -> NEVER call
+            // sched_setaffinity/sched_setattr on `tid` because another process may have
+            // recycled this TID!
+            prev.affinity_pinned = false
+            prev.uclamp_pinned = false
+            return true
+        }
+        if prev.starttime != 0 && st.starttime != prev.starttime {
+            // TID was recycled by a different thread -> drop without touching it!
+            prev.affinity_pinned = false
+            prev.uclamp_pinned = false
+            return true
+        }
+        let policy_changed = st.nice < 0 || st.priority < 0 || st.policy != THREAD_POLICY_NORMAL
+        // Only restore fields that still match what aurora-focus applied (never clobber an
+        // app's own affinity or uclamp.min change, especially after RT/nice<0 promotion).
+        if prev.affinity_pinned {
+            match thread_read_affinity(tid) {
+                .Ok(cur) => if !prev.applied_cpus.is_empty() && !thread_cpus_equal(cur.view_of(), prev.applied_cpus.view_of()) {
+                    skip_aff_override = true
+                }
+                .Err(e) if e == THREAD_ESRCH => {
+                    prev.affinity_pinned = false
+                    prev.uclamp_pinned = false
+                    return true
+                }
+                .Err(_) => if policy_changed {
+                    skip_aff_override = true
+                }
+            }
+        }
+        if prev.uclamp_pinned {
+            match thread_read_uclamp(tid) {
+                .Ok(info) => if info.util_min != prev.applied_uclamp_min {
+                    skip_uclamp_override = true
+                }
+                .Err(e) if e == THREAD_ESRCH => {
+                    prev.affinity_pinned = false
+                    prev.uclamp_pinned = false
+                    return true
+                }
+                .Err(_) => if policy_changed {
+                    skip_uclamp_override = true
+                }
+            }
+        }
+    }
+
+    if prev.affinity_pinned {
+        if skip_aff_override {
+            prev.affinity_pinned = false
+            user_preserved_tids.insert(tid, prev.starttime)
+        } else if prev.orig_cpus.is_empty() {
+            prev.affinity_pinned = false
+        } else {
+            let rc = AfSys.sched_setaffinity(tid, prev.orig_cpus.view_of())
+            if rc == 0 || -rc == THREAD_ESRCH {
+                prev.affinity_pinned = false
+            } else if -rc == THREAD_EINVAL {
+                needs_topo_refresh = true
+                if !all_cpus.is_empty() {
+                    // Fallback if every CPU in orig_cpus went offline during hotplug.
+                    let rc2 = AfSys.sched_setaffinity(tid, all_cpus)
+                    if rc2 == 0 || -rc2 == THREAD_ESRCH {
+                        prev.affinity_pinned = false
+                    }
+                }
+            }
+        }
+    }
+
+    if prev.uclamp_pinned {
+        if skip_uclamp_override {
+            prev.uclamp_pinned = false
+            user_preserved_uclamp_tids.insert(tid, prev.starttime)
+        } else {
+            let rc = AfSys.sched_set_uclamp_min(tid, thread_uclamp_restore_arg(prev.orig_uclamp_min))
+            if rc == 0 || -rc == THREAD_ESRCH || -rc == THREAD_ERANGE {
+                prev.uclamp_pinned = false
+            }
+        }
+    }
+
+    !prev.affinity_pinned && !prev.uclamp_pinned
+}
+
+/// Apply `plan` to live threads via `sched_setaffinity`, `sched_setattr(uclamp.min)`, and
+/// `setpriority`, cleanly restoring any previously managed threads that left `plan`.
+pub fn thread_aff_apply_plan(
+    mut tr: ThreadAffTracker,
+    proc: Proc,
+    plan: ThreadSweepPlan,
+) needs { AfSys, std.sys.Fs, std.sys.Stdio } {
+    // 0. Snapshot all currently-applied per-group masks & uclamps BEFORE Step 1/Step 2 mutations
+    //    so newly cloned children are still sanitized even if their parent exits or transitions.
+    let snap_entries: Vec<PinnedThread> = []
+    for pt in tr.pinned.values_view() {
+        snap_entries.push(PinnedThread {
+            pid: pt.pid
+            group_key: pt.group_key.clone()
+            role: pt.role
+            starttime: pt.starttime
+            affinity_pinned: pt.affinity_pinned
+            user_affinity_preserved: pt.user_affinity_preserved
+            orig_cpus: pt.orig_cpus.clone()
+            applied_cpus: pt.applied_cpus.clone()
+            uclamp_pinned: pt.uclamp_pinned
+            user_uclamp_preserved: pt.user_uclamp_preserved
+            orig_uclamp_min: pt.orig_uclamp_min
+            applied_uclamp_min: pt.applied_uclamp_min
+        })
+    }
+    for pt in move snap_entries {
+        let gmax = plan.group_max_starttimes.lookup(pt.group_key) ?? pt.starttime
+        let m_opt: Option<Vec<u32>> = if pt.affinity_pinned && !pt.applied_cpus.is_empty() {
+            .Some(move pt.applied_cpus)
+        } else {
+            .None
+        }
+        let u_opt: Option<u32> = if pt.uclamp_pinned && pt.applied_uclamp_min > 0 {
+            .Some(pt.applied_uclamp_min)
+        } else {
+            .None
+        }
+        if m_opt.is_some() || u_opt.is_some() {
+            thread_record_group_pin(mut tr, pt.group_key, gmax, m_opt, u_opt)
+        }
+    }
+
+    // 1. Restore and remove any previously pinned TIDs that are no longer in `plan`.
+    let to_restore: Vec<i32> = []
+    for tid in tr.pinned.keys_view() {
+        if !plan.roles.contains(tid) {
+            to_restore.push(tid)
+        }
+    }
+    for tid in to_restore {
+        if tr.pinned.remove(tid) is .Some(prev0) {
+            let prev = move prev0
+            // Fast TID-reuse check from current sweep snapshot before procfs read.
+            let recycled = match plan.starttimes.lookup(tid) {
+                .Some(st) if prev.starttime != 0 && st != prev.starttime => true
+                _ => false
+            }
+            if !recycled {
+                let done = thread_restore_pinned(
+                    proc,
+                    tr.masks.all_cpus.view_of(),
+                    tid,
+                    mut prev,
+                    mut tr.needs_topo_refresh,
+                    mut tr.user_preserved_tids,
+                    mut tr.user_preserved_uclamp_tids,
+                )
+                if !done {
+                    // Retain on transient non-ESRCH error so next sweep retries restore!
+                    tr.pinned.insert(tid, move prev)
+                }
+            }
+        }
+    }
+
+    // 2. Apply desired affinity masks and uclamp.min floors to matched threads (sorted TID order).
+    let plan_tids: Vec<i32> = Vec.with_capacity(plan.roles.len())
+    for tid in plan.roles.keys_view() {
+        plan_tids.push(tid)
+    }
+    plan_tids.sort()
+
+    for tid in plan_tids {
+        let .Some(role) = plan.roles.lookup(tid) else { continue }
+        let target_cpus = thread_target_cpus(tr.masks, role)
+        let target_uclamp = plan.uclamp_mins.lookup(tid)
+        if target_cpus.is_none() && target_uclamp.is_none() && role != .BgShaderReopt {
+            continue
+        }
+        let comm: str = match plan.comms.get_view(tid) {
+            .Some(c) => c.to_owned()
+            .None => "?"
+        }
+        let cur_pid: i32 = plan.pids.lookup(tid) ?? 0
+        let cur_group: str = match plan.groups.get_view(tid) {
+            .Some(gk) => gk.to_owned()
+            .None => ""
+        }
+        let cur_start: u64 = plan.starttimes.lookup(tid) ?? 0
+        let gmax = plan.group_max_starttimes.lookup(cur_group) ?? cur_start
+
+        // Detect TID reuse on existing entry and drop stale record without restoring onto new thread.
+        let recycled_existing = match tr.pinned.get_view(tid) {
+            .Some(p) if cur_start != 0 && p.starttime != 0 && p.starttime != cur_start => true
+            _ => false
+        }
+        if recycled_existing {
+            let _ = tr.pinned.remove(tid)
+        }
+
+        let existing_opt = tr.pinned.remove(tid)
+        match move existing_opt {
+            .None => {
+                let aff_pinned = false
+                let user_aff_preserved = thread_tid_preserved(tr.user_preserved_tids, tid, cur_start)
+                let orig_cpus: Vec<u32> = []
+                let applied_cpus: Vec<u32> = []
+                let dead = false
+
+                if !user_aff_preserved && target_cpus is .Some(tcpus) {
+                    match thread_read_affinity(tid) {
+                        .Err(e) => {
+                            if e == THREAD_ESRCH {
+                                dead = true
+                            }
+                        }
+                        .Ok(raw_orig) => {
+                            let need_set = !thread_cpus_equal(raw_orig.view_of(), tcpus.view_of())
+                            let saved_orig = thread_sanitize_orig_cpus(tr, cur_group, cur_start, move raw_orig)
+                            if need_set {
+                                let rc = AfSys.sched_setaffinity(tid, tcpus.view_of())
+                                if rc == 0 {
+                                    aff_pinned = true
+                                    orig_cpus = move saved_orig
+                                    applied_cpus = tcpus.clone()
+                                } else if -rc == THREAD_ESRCH {
+                                    dead = true
+                                } else if -rc == THREAD_EINVAL {
+                                    tr.needs_topo_refresh = true
+                                }
+                            } else if !thread_cpus_equal(saved_orig.view_of(), tcpus.view_of()) {
+                                // Inherited our own mask via clone(): track so release restores all_cpus.
+                                aff_pinned = true
+                                orig_cpus = move saved_orig
+                                applied_cpus = tcpus.clone()
+                            } else {
+                                // Already matched target without our history -> pre-existing user taskset!
+                                user_aff_preserved = true
+                                tr.user_preserved_tids.insert(tid, cur_start)
+                                orig_cpus = move saved_orig
+                            }
+                        }
+                    }
+                }
+                if dead {
+                    continue
+                }
+
+                let uclamp_pinned = false
+                let user_uclamp_preserved = thread_tid_preserved(tr.user_preserved_uclamp_tids, tid, cur_start)
+                let orig_u: u32 = 0
+                let applied_u: u32 = 0
+                if !user_uclamp_preserved && target_uclamp is .Some(tu) {
+                    match thread_read_uclamp(tid) {
+                        .Err(e) => {
+                            if e == THREAD_ESRCH {
+                                dead = true
+                            }
+                        }
+                        .Ok(info) => {
+                            let cur_u = info.util_min
+                            let saved_u = thread_sanitize_orig_uclamp(tr, cur_group, cur_start, cur_u)
+                            let eff_u = if tu > saved_u { tu } else { saved_u }
+                            // Never fight an intentional uclamp.max cap below eff_u!
+                            if eff_u <= info.util_max {
+                                if cur_u != eff_u {
+                                    let rc = AfSys.sched_set_uclamp_min(tid, eff_u)
+                                    if rc == 0 {
+                                        uclamp_pinned = true
+                                        orig_u = saved_u
+                                        applied_u = eff_u
+                                    } else if -rc == THREAD_ESRCH {
+                                        dead = true
+                                    }
+                                } else if saved_u != eff_u {
+                                    uclamp_pinned = true
+                                    orig_u = saved_u
+                                    applied_u = eff_u
+                                }
+                            }
+                        }
+                    }
+                }
+                if dead {
+                    continue
+                }
+
+                if role == .BgShaderReopt {
+                    let _ = AfSys.raise_tid_nice(tid, THREAD_REOPT_MIN_NICE)
+                }
+
+                if aff_pinned || uclamp_pinned {
+                    let m_hist: Option<Vec<u32>> = if aff_pinned { .Some(applied_cpus.clone()) } else { .None }
+                    let u_hist: Option<u32> = if uclamp_pinned { .Some(applied_u) } else { .None }
+                    thread_record_group_pin(mut tr, cur_group, gmax, m_hist, u_hist)
+                }
+
+                if aff_pinned || uclamp_pinned || user_aff_preserved || user_uclamp_preserved || role == .BgShaderReopt {
+                    tr.pinned.insert(tid, PinnedThread {
+                        pid: cur_pid
+                        group_key: cur_group.clone()
+                        role: role
+                        starttime: cur_start
+                        affinity_pinned: aff_pinned
+                        user_affinity_preserved: user_aff_preserved
+                        orig_cpus: move orig_cpus
+                        applied_cpus: move applied_cpus
+                        uclamp_pinned: uclamp_pinned
+                        user_uclamp_preserved: user_uclamp_preserved
+                        orig_uclamp_min: orig_u
+                        applied_uclamp_min: applied_u
+                    })
+                    if uclamp_pinned {
+                        daemon_log("thread $tid ($comm) -> ${thread_role_label(role)} (uclamp.min=$applied_u)")
+                    } else if aff_pinned || role == .BgShaderReopt {
+                        daemon_log("thread $tid ($comm) -> ${thread_role_label(role)}")
+                    }
+                }
+            }
+            .Some(prev) => {
+                let st = move prev
+                let old_role = st.role
+                let old_u = st.applied_uclamp_min
+                if cur_pid > 0 {
+                    st.pid = cur_pid
+                }
+                if !cur_group.is_empty() {
+                    st.group_key = cur_group.clone()
+                }
+                if cur_start != 0 {
+                    st.starttime = cur_start
+                }
+
+                let dead = false
+
+                // Reconcile CPU affinity (apply, update, or release back to orig_cpus).
+                // On non-ESRCH error, NEVER drop `st` from `tr.pinned`!
+                match target_cpus {
+                    .Some(tcpus) => {
+                        match thread_read_affinity(tid) {
+                            .Err(e) => {
+                                if e == THREAD_ESRCH {
+                                    dead = true
+                                }
+                            }
+                            .Ok(cur) => {
+                                if !st.affinity_pinned {
+                                    if !st.user_affinity_preserved {
+                                        let need_set = !thread_cpus_equal(cur.view_of(), tcpus.view_of())
+                                        let saved_orig = thread_sanitize_orig_cpus(tr, cur_group, cur_start, move cur)
+                                        if need_set {
+                                            let rc = AfSys.sched_setaffinity(tid, tcpus.view_of())
+                                            if rc == 0 {
+                                                st.affinity_pinned = true
+                                                st.orig_cpus = move saved_orig
+                                                st.applied_cpus = tcpus.clone()
+                                            } else if -rc == THREAD_ESRCH {
+                                                dead = true
+                                            } else if -rc == THREAD_EINVAL {
+                                                tr.needs_topo_refresh = true
+                                            }
+                                        } else if !thread_cpus_equal(saved_orig.view_of(), tcpus.view_of()) {
+                                            st.affinity_pinned = true
+                                            st.orig_cpus = move saved_orig
+                                            st.applied_cpus = tcpus.clone()
+                                        } else {
+                                            st.user_affinity_preserved = true
+                                            tr.user_preserved_tids.insert(tid, cur_start)
+                                            st.orig_cpus = move saved_orig
+                                        }
+                                    }
+                                } else if !thread_cpus_equal(cur.view_of(), tcpus.view_of()) {
+                                    // Respect external app affinity overrides if cur no longer matches our last applied mask.
+                                    if !st.applied_cpus.is_empty() && !thread_cpus_equal(cur.view_of(), st.applied_cpus.view_of()) {
+                                        st.affinity_pinned = false
+                                        st.user_affinity_preserved = true
+                                        tr.user_preserved_tids.insert(tid, cur_start)
+                                        st.orig_cpus = move cur
+                                        st.applied_cpus = []
+                                    } else {
+                                        let rc = AfSys.sched_setaffinity(tid, tcpus.view_of())
+                                        if rc == 0 {
+                                            st.applied_cpus = tcpus.clone()
+                                        } else if -rc == THREAD_ESRCH {
+                                            dead = true
+                                        } else if -rc == THREAD_EINVAL {
+                                            tr.needs_topo_refresh = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .None => {
+                        if st.affinity_pinned && !st.orig_cpus.is_empty() {
+                            let app_overrode = match thread_read_affinity(tid) {
+                                .Ok(cur) => !st.applied_cpus.is_empty() && !thread_cpus_equal(cur.view_of(), st.applied_cpus.view_of())
+                                .Err(e) if e == THREAD_ESRCH => {
+                                    dead = true
+                                    true
+                                }
+                                .Err(_) => false
+                            }
+                            if !dead {
+                                if app_overrode {
+                                    st.affinity_pinned = false
+                                    st.user_affinity_preserved = true
+                                    tr.user_preserved_tids.insert(tid, cur_start)
+                                    st.orig_cpus = []
+                                    st.applied_cpus = []
+                                } else {
+                                    let rc = AfSys.sched_setaffinity(tid, st.orig_cpus.view_of())
+                                    if rc == 0 {
+                                        st.affinity_pinned = false
+                                        st.orig_cpus = []
+                                        st.applied_cpus = []
+                                    } else if -rc == THREAD_ESRCH {
+                                        dead = true
+                                    } else if -rc == THREAD_EINVAL {
+                                        tr.needs_topo_refresh = true
+                                        if !tr.masks.all_cpus.is_empty() {
+                                            let rc2 = AfSys.sched_setaffinity(tid, tr.masks.all_cpus.view_of())
+                                            if rc2 == 0 {
+                                                st.affinity_pinned = false
+                                                st.orig_cpus = []
+                                                st.applied_cpus = []
+                                            } else if -rc2 == THREAD_ESRCH {
+                                                dead = true
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if dead {
+                    continue
+                }
+
+                // Reconcile uclamp.min (apply, update, or restore to orig_uclamp_min / UCLAMP_NONE).
+                match target_uclamp {
+                    .Some(tu) => {
+                        match thread_read_uclamp(tid) {
+                            .Err(e) => {
+                                if e == THREAD_ESRCH {
+                                    dead = true
+                                }
+                            }
+                            .Ok(info) => {
+                                let cur_u = info.util_min
+                                if !st.uclamp_pinned {
+                                    if !st.user_uclamp_preserved {
+                                        let saved_u = thread_sanitize_orig_uclamp(tr, cur_group, cur_start, cur_u)
+                                        let eff_u = if tu > saved_u { tu } else { saved_u }
+                                        if eff_u <= info.util_max {
+                                            if cur_u != eff_u {
+                                                let rc = AfSys.sched_set_uclamp_min(tid, eff_u)
+                                                if rc == 0 {
+                                                    st.uclamp_pinned = true
+                                                    st.orig_uclamp_min = saved_u
+                                                    st.applied_uclamp_min = eff_u
+                                                } else if -rc == THREAD_ESRCH {
+                                                    dead = true
+                                                }
+                                            } else if saved_u != eff_u {
+                                                st.uclamp_pinned = true
+                                                st.orig_uclamp_min = saved_u
+                                                st.applied_uclamp_min = eff_u
+                                            }
+                                        }
+                                    }
+                                } else if cur_u != st.applied_uclamp_min {
+                                    // App externally modified uclamp.min -> respect override permanently for this thread.
+                                    st.uclamp_pinned = false
+                                    st.user_uclamp_preserved = true
+                                    tr.user_preserved_uclamp_tids.insert(tid, cur_start)
+                                    st.applied_uclamp_min = cur_u
+                                } else {
+                                    let eff_u = if tu > st.orig_uclamp_min { tu } else { st.orig_uclamp_min }
+                                    if eff_u <= info.util_max {
+                                        if cur_u != eff_u {
+                                            let rc = AfSys.sched_set_uclamp_min(tid, eff_u)
+                                            if rc == 0 {
+                                                st.applied_uclamp_min = eff_u
+                                            } else if -rc == THREAD_ESRCH {
+                                                dead = true
+                                            }
+                                        } else {
+                                            st.applied_uclamp_min = eff_u
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .None => {
+                        if st.uclamp_pinned {
+                            let app_overrode_u = match thread_read_uclamp(tid) {
+                                .Ok(info) => info.util_min != st.applied_uclamp_min
+                                .Err(e) if e == THREAD_ESRCH => {
+                                    dead = true
+                                    true
+                                }
+                                .Err(_) => false
+                            }
+                            if !dead {
+                                if app_overrode_u {
+                                    st.uclamp_pinned = false
+                                    st.user_uclamp_preserved = true
+                                    tr.user_preserved_uclamp_tids.insert(tid, cur_start)
+                                } else {
+                                    let rc = AfSys.sched_set_uclamp_min(tid, thread_uclamp_restore_arg(st.orig_uclamp_min))
+                                    if rc == 0 || -rc == THREAD_ERANGE {
+                                        st.uclamp_pinned = false
+                                        st.applied_uclamp_min = st.orig_uclamp_min
+                                    } else if -rc == THREAD_ESRCH {
+                                        dead = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if dead {
+                    continue
+                }
+
+                if role == .BgShaderReopt {
+                    let _ = AfSys.raise_tid_nice(tid, THREAD_REOPT_MIN_NICE)
+                }
+
+                if st.affinity_pinned || st.uclamp_pinned {
+                    let m_hist: Option<Vec<u32>> = if st.affinity_pinned && !st.applied_cpus.is_empty() {
+                        .Some(st.applied_cpus.clone())
+                    } else {
+                        .None
+                    }
+                    let u_hist: Option<u32> = if st.uclamp_pinned { .Some(st.applied_uclamp_min) } else { .None }
+                    thread_record_group_pin(mut tr, cur_group, gmax, m_hist, u_hist)
+                }
+
+                st.role = role
+                let changed_log = old_role != role || (st.uclamp_pinned && st.applied_uclamp_min != old_u)
+                let log_u = st.applied_uclamp_min
+                let log_up = st.uclamp_pinned
+                let keep = st.affinity_pinned
+                    || st.uclamp_pinned
+                    || st.user_affinity_preserved
+                    || st.user_uclamp_preserved
+                    || role == .BgShaderReopt
+                if keep {
+                    tr.pinned.insert(tid, move st)
+                    if changed_log {
+                        if log_up {
+                            daemon_log("thread $tid ($comm) -> ${thread_role_label(role)} (uclamp.min=$log_u)")
+                        } else {
+                            daemon_log("thread $tid ($comm) -> ${thread_role_label(role)}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Scrub newly-cloned untracked `SCHED_NORMAL nice==0` children that inherited an
+    //    aurora-focus mask or uclamp.min from a pinned parent in the same group.
+    for cand in plan.scrub_candidates {
+        if tr.pinned.contains(cand.tid) || plan.roles.contains(cand.tid) {
+            continue
+        }
+        let aff_preserved = thread_tid_preserved(tr.user_preserved_tids, cand.tid, cand.starttime)
+        let uclamp_preserved = thread_tid_preserved(tr.user_preserved_uclamp_tids, cand.tid, cand.starttime)
+        if aff_preserved && uclamp_preserved {
+            continue
+        }
+        let .Some(hist) = tr.group_history.get_view(cand.group_key) else { continue }
+        // Live re-verification before mutating: guard against TID reuse or RT/nice<0 promotion
+        // between planning and Step 3 execution.
+        let .Some(live_st) = proc_task_stat(proc, cand.pid, cand.tid) else { continue }
+        if (cand.starttime != 0 && live_st.starttime != cand.starttime)
+            || live_st.nice != 0
+            || live_st.priority < 0
+            || live_st.policy != THREAD_POLICY_NORMAL
+        {
+            continue
+        }
+        if !aff_preserved && !tr.masks.all_cpus.is_empty() {
+            if thread_read_affinity(cand.tid) is .Ok(cur_mask) {
+                if thread_history_matches_mask(hist, cur_mask.view_of()) {
+                    let _ = AfSys.sched_setaffinity(cand.tid, tr.masks.all_cpus.view_of())
+                }
+            }
+        }
+        if !uclamp_preserved {
+            if thread_read_uclamp(cand.tid) is .Ok(info) {
+                if info.util_min > 0 && hist.applied_uclamps.contains(info.util_min) {
+                    let _ = AfSys.sched_set_uclamp_min(cand.tid, std.u32.MAX)
+                }
+            }
+        }
+    }
+
+    // 4. Expire per-group clone-sanitization history once a group has zero active pins
+    //    for THREAD_HISTORY_EXPIRE_SWEEPS sweeps.
+    let active_groups: Set<str> = Set.new()
+    for pt in tr.pinned.values_view() {
+        if (pt.affinity_pinned || pt.uclamp_pinned) && !pt.group_key.is_empty() {
+            active_groups.insert(pt.group_key.clone())
+        }
+    }
+    let hist_keys: Vec<str> = []
+    for k in tr.group_history.keys_view() {
+        hist_keys.push(k.clone())
+    }
+    for k in hist_keys {
+        if active_groups.contains(k) {
+            continue
+        }
+        if tr.group_history.remove(k) is .Some(h0) {
+            let h = move h0
+            h.idle_sweeps += 1
+            if h.idle_sweeps < THREAD_HISTORY_EXPIRE_SWEEPS {
+                tr.group_history.insert(k.clone(), move h)
+            }
+        }
+    }
+    if tr.group_history.is_empty() {
+        if !tr.user_preserved_tids.is_empty() {
+            tr.user_preserved_tids = Map.new()
+        }
+        if !tr.user_preserved_uclamp_tids.is_empty() {
+            tr.user_preserved_uclamp_tids = Map.new()
+        }
+    }
+}
+
+priv fn thread_sets_equal(a: Set<i32>, b: Set<i32>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for x in a.items_view() {
+        if !b.contains(x) {
+            return false
+        }
+    }
+    true
+}
+
+/// Sweep `snap` using current boot time (`CLOCK_BOOTTIME`), AC status, and active power profile,
+/// applying 4-tier thread placement and `uclamp.min` enforcement.
+/// Skips redundant `/proc` scans during rapid `< 1s` compositor events when inputs are unchanged.
+pub fn thread_aff_sweep(
+    mut tr: ThreadAffTracker,
+    proc: Proc,
+    cg: Cgroups,
+    snap: Snapshot,
+    profile: str,
+    ac_online: bool,
+) needs { std.sys.Fs, std.sys.Stdio, AfSys } {
+    let now_ns = AfSys.boottime_ns()
+    if thread_sample_mode(tr.last_sample_ns, now_ns) is .ReuseCached
+        && !tr.needs_topo_refresh
+        && profile == tr.last_profile
+        && ac_online == tr.last_ac_online
+        && thread_sets_equal(snap.visible_pids, tr.last_visible_pids)
+        && thread_sets_equal(snap.window_pids, tr.last_window_pids)
+    {
+        return
+    }
+    let plan = thread_aff_plan_dynamic(mut tr, proc, cg, snap, now_ns, profile, ac_online)
+    thread_aff_apply_plan(mut tr, proc, plan)
+}
+
+/// Restore original CPU affinity masks and `uclamp.min` (`UCLAMP_NONE`) for every thread
+/// managed by this tracker (verifying `starttime` / PID ownership / RT promotion via `proc`),
+/// and reset dynamic sampling and isolation state.
+/// When `force_drop` is `false`, any thread whose restore hit a transient non-ESRCH error is
+/// retained in `tr.pinned` so the daemon's periodic sweep retries restoration.
+pub fn thread_aff_release_all(
+    mut tr: ThreadAffTracker,
+    proc: Proc,
+    force_drop: bool,
+) needs { AfSys, std.sys.Fs } {
+    let tids: Vec<i32> = Vec.with_capacity(tr.pinned.len())
+    for tid in tr.pinned.keys_view() {
+        tids.push(tid)
+    }
+    for tid in tids {
+        if tr.pinned.remove(tid) is .Some(prev0) {
+            let prev = move prev0
+            let done = thread_restore_pinned(
+                proc,
+                tr.masks.all_cpus.view_of(),
+                tid,
+                mut prev,
+                mut tr.needs_topo_refresh,
+                mut tr.user_preserved_tids,
+                mut tr.user_preserved_uclamp_tids,
+            )
+            if !done && !force_drop {
+                tr.pinned.insert(tid, move prev)
+            }
+        }
+    }
+    tr.last_sample_ns = 0
+    tr.prev_samples = Map.new()
+    tr.last_cpu = Map.new()
+    tr.isol_states = Map.new()
+    tr.last_winner_group = .None
+    if force_drop || tr.pinned.is_empty() {
+        tr.group_history = Map.new()
+        tr.user_preserved_tids = Map.new()
+        tr.user_preserved_uclamp_tids = Map.new()
+    }
+    tr.last_visible_pids = Set.new()
+    tr.last_window_pids = Set.new()
+}

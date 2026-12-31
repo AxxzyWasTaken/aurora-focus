@@ -1,0 +1,449 @@
+// GNOME Shell compositor push backend (via the `aurora-focus` GNOME Shell extension).
+//
+// Subscribes to `Changed(s)` signals and `NameOwnerChanged` for both the extension
+// and `org.gnome.Shell`, fetches initial state via `Get()` whenever the extension
+// appears, clears its snapshot when the extension disappears, and falls back to X11
+// if the extension is not enabled in an X11 session.
+
+pub const GNOME_SHELL_BUS_NAME: str = "org.gnome.Shell"
+pub const GNOME_EXTENSION_BUS_NAME: str = "io.github.axxzywastaken.AuroraFocus.GnomeShell"
+pub const GNOME_PATH: str = "/io/github/axxzywastaken/AuroraFocus"
+pub const GNOME_INTERFACE: str = "io.github.axxzywastaken.AuroraFocus.GnomeShell"
+
+/// Error returned by `GnomeBackend` setup or operations.
+@derive(Eq, Show)
+pub struct GnomeError {
+    pub detail: str
+}
+
+pub fn GnomeError.display(e: GnomeError) -> str {
+    e.detail.clone()
+}
+
+@derive(Eq, Hash)
+priv struct GnomeWindowKey {
+    wid: str
+    has_pid: bool
+    pid: i64
+}
+
+priv struct GnomeParsedPayload {
+    ids: Set<GnomeWindowKey>
+    snap: Snapshot
+}
+
+priv fn gnome_key_sets_eq(a: Set<GnomeWindowKey>, b: Set<GnomeWindowKey>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for k in a.items_view() {
+        if !b.contains(k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn gnome_opt_key_sets_eq(a: Option<Set<GnomeWindowKey>>, b: Option<Set<GnomeWindowKey>>) -> bool {
+    match a {
+        .None => b.is_none()
+        .Some(sa) => match b {
+            .None => false
+            .Some(sb) => gnome_key_sets_eq(sa, sb)
+        }
+    }
+}
+
+priv fn gnome_parse_window_payload(payload: str) -> GnomeParsedPayload fails { GnomeError } {
+    let c = std.json.Cursor.new(payload)
+    let root_kind = c.kind() catch {
+        std.json.Bad { .. } => fail GnomeError { detail: "invalid JSON" }
+    }
+    if root_kind != .Array {
+        fail GnomeError { detail: "window payload is not a JSON array" }
+    }
+
+    let ids: Set<GnomeWindowKey> = Set.new()
+    let rows: Vec<WindowEntry> = []
+
+    while true {
+        let next_opt = c.next_elem() catch {
+            std.json.Bad { .. } => fail GnomeError { detail: "invalid JSON array element" }
+        }
+        let .Some(elem) = next_opt else {
+            break
+        }
+        let ekind = elem.kind() catch {
+            std.json.Bad { .. } => fail GnomeError { detail: "invalid JSON window entry" }
+        }
+        if ekind != .Array {
+            fail GnomeError { detail: "window entry is not a JSON array" }
+        }
+
+        let e0_opt = elem.next_elem() catch {
+            std.json.Bad { .. } => fail GnomeError { detail: "invalid JSON window id" }
+        }
+        let .Some(e0) = e0_opt else {
+            fail GnomeError { detail: "window entry has fewer than 3 elements" }
+        }
+        let e1_opt = elem.next_elem() catch {
+            std.json.Bad { .. } => fail GnomeError { detail: "invalid JSON window pid" }
+        }
+        let .Some(e1) = e1_opt else {
+            fail GnomeError { detail: "window entry has fewer than 3 elements" }
+        }
+        let e2_opt = elem.next_elem() catch {
+            std.json.Bad { .. } => fail GnomeError { detail: "invalid JSON window visible flag" }
+        }
+        let .Some(e2) = e2_opt else {
+            fail GnomeError { detail: "window entry has fewer than 3 elements" }
+        }
+        while true {
+            let extra = elem.next_elem() catch {
+                std.json.Bad { .. } => fail GnomeError { detail: "invalid JSON trailing entry element" }
+            }
+            if extra.is_none() {
+                break
+            }
+        }
+
+        let e0_kind = e0.kind() catch {
+            std.json.Bad { .. } => fail GnomeError { detail: "invalid window id" }
+        }
+        let wid: str = if e0_kind == .Str {
+            e0.as_str() catch {
+                std.json.Bad { .. } => fail GnomeError { detail: "invalid window id string" }
+            }
+        } else {
+            let raw = e0.raw() catch {
+                std.json.Bad { .. } => fail GnomeError { detail: "invalid window id value" }
+            }
+            std.text.from_utf8_slice(raw) catch {
+                std.Malformed { .. } => fail GnomeError { detail: "non-UTF-8 window id" }
+            }
+        }
+
+        let has_pid = false
+        let pid_i64: i64 = 0
+        let pid_i32: i32 = 0
+        let pid_res = try e1.as_i64()
+        if pid_res is .Ok(v) {
+            has_pid = true
+            pid_i64 = v
+            if v >= -2_147_483_648 && v <= 2_147_483_647 {
+                pid_i32 = v.to_i32()
+            }
+        }
+
+        let visible = e2.as_bool() catch {
+            std.json.Bad { .. } => fail GnomeError { detail: "window visible flag is not a boolean" }
+        }
+
+        ids.insert(GnomeWindowKey { wid: wid.clone(), has_pid, pid: pid_i64 })
+        rows.push(WindowEntry { wid: move wid, pid: pid_i32, visible })
+    }
+
+    if !c.at_end() {
+        fail GnomeError { detail: "invalid JSON: trailing characters" }
+    }
+
+    GnomeParsedPayload {
+        ids: move ids
+        snap: make_snapshot(rows.view_of())
+    }
+}
+
+priv fn gnome_match_rule_changed() -> str {
+    "type='signal',sender='$GNOME_EXTENSION_BUS_NAME',interface='$GNOME_INTERFACE',member='Changed',path='$GNOME_PATH'"
+}
+
+/// GNOME Shell D-Bus push backend.
+pub struct GnomeBackend {
+    priv bus: Option<DbusConn>
+    priv shell_owner: str
+    priv ext_owner: Option<str>
+    priv ids: Option<Set<GnomeWindowKey>>
+    priv snap: Option<Snapshot>
+}
+
+/// Connect to GNOME Shell via the session bus.
+///
+/// Returns `.None` if `org.gnome.Shell` is not running, or if the extension is
+/// not enabled under an X11 session (`XDG_SESSION_TYPE == "x11"`).
+pub fn GnomeBackend.connect_new(_runtime_dir: str) -> Option<GnomeBackend> needs { AfSys, std.sys.Env, std.sys.Stdio } fails { GnomeError } {
+    let bus = DbusConn.connect_session() catch {
+        e => fail GnomeError { detail: "no session bus (${e.display()})" }
+    }
+    let session_type = std.sys.Env.var("XDG_SESSION_TYPE")
+    gnome_connect_with_bus(move bus, session_type)?
+}
+
+/// Connect against an explicit D-Bus address and session type (primarily for tests).
+priv fn gnome_connect_on_address(
+    _runtime_dir: str,
+    bus_address: str,
+    session_type: Option<str>,
+) -> Option<GnomeBackend> needs { AfSys, std.sys.Stdio } fails { GnomeError } {
+    let bus = DbusConn.connect_address(bus_address) catch {
+        e => fail GnomeError { detail: "no session bus (${e.display()})" }
+    }
+    gnome_connect_with_bus(move bus, session_type)?
+}
+
+priv fn gnome_connect_with_bus(
+    move bus_in: DbusConn,
+    session_type: Option<str>,
+) -> Option<GnomeBackend> needs { AfSys, std.sys.Stdio } fails { GnomeError } {
+    let bus = move bus_in
+    // Subscribe BEFORE querying current owners so restarts in between cannot
+    // leave stale owner names.
+    let rules: [str; 3] = [
+        gnome_match_rule_changed(),
+        dbus_match_rule_name_owner_changed(GNOME_EXTENSION_BUS_NAME),
+        dbus_match_rule_name_owner_changed(GNOME_SHELL_BUS_NAME),
+    ]
+    for rule in rules {
+        let mres = try bus.add_match(rule)
+        if mres is .Err(e) {
+            bus.close()
+            fail GnomeError { detail: e.display() }
+        }
+    }
+
+    let shell_res = try bus.get_name_owner(GNOME_SHELL_BUS_NAME)
+    let shell_opt = match move shell_res {
+        .Ok(o) => move o
+        .Err(e) => {
+            bus.close()
+            fail GnomeError { detail: e.display() }
+        }
+    }
+    let .Some(shell_owner) = move shell_opt else {
+        bus.close()
+        return .None
+    }
+
+    let ext_res = try bus.get_name_owner(GNOME_EXTENSION_BUS_NAME)
+    let ext_owner = match move ext_res {
+        .Ok(o) => move o
+        .Err(e) => {
+            bus.close()
+            fail GnomeError { detail: e.display() }
+        }
+    }
+
+    if ext_owner.is_none() {
+        if session_type == .Some("x11") {
+            bus.close()
+            return .None
+        }
+        std.sys.Stdio.eprintln("gnome: the aurora-focus extension is not enabled; waiting for it")
+    }
+
+    let ext_present = ext_owner.is_some()
+    let backend = GnomeBackend {
+        bus: .Some(move bus)
+        shell_owner: move shell_owner
+        ext_owner: move ext_owner
+        ids: .None
+        snap: .None
+    }
+
+    if ext_present {
+        let _ = gnome_fetch_extension(mut backend)
+    }
+
+    // Drain any signals buffered during AddMatch/Get so nothing is stranded before epoll_wait.
+    if backend.on_readable() == .Lost {
+        return .None
+    }
+
+    .Some(move backend)
+}
+
+priv fn gnome_fetch_extension(mut b: GnomeBackend) -> BackendChange needs { AfSys, std.sys.Stdio } {
+    let .Some(bus) = std.mem.take(mut b.bus) else {
+        return .Lost
+    }
+    let empty: [u8; 0] = []
+    let call_res = try bus.call_blocking(
+        GNOME_EXTENSION_BUS_NAME,
+        GNOME_PATH,
+        GNOME_INTERFACE,
+        "Get",
+        "",
+        empty,
+        DBUS_DEFAULT_TIMEOUT_MS,
+    )
+    b.bus = .Some(move bus)
+
+    match move call_res {
+        .Ok(msg) => {
+            let dec_res = try msg.decode_string()
+            match move dec_res {
+                .Ok(payload) => gnome_received(mut b, .Some(move payload))
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("gnome: ${e.display()}")
+                    gnome_received(mut b, .None)
+                }
+            }
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("gnome: ${e.display()}")
+            gnome_received(mut b, .None)
+        }
+    }
+}
+
+priv fn gnome_received(mut b: GnomeBackend, payload: Option<str>) -> BackendChange needs { std.sys.Stdio } {
+    let before = std.mem.take(mut b.ids)
+    match payload {
+        .None => {
+            b.ids = .None
+            b.snap = .None
+        }
+        .Some(text) => {
+            let parsed_res = try gnome_parse_window_payload(text)
+            match move parsed_res {
+                .Ok(parsed) => {
+                    b.ids = .Some(move parsed.ids)
+                    b.snap = .Some(move parsed.snap)
+                }
+                .Err(e) => {
+                    b.ids = move before
+                    std.sys.Stdio.eprintln("gnome: bad payload (${e.detail})")
+                    return .None
+                }
+            }
+        }
+    }
+    if !gnome_opt_key_sets_eq(b.ids, before) {
+        .Rescan
+    } else {
+        .Refresh
+    }
+}
+
+priv fn gnome_handle_message(mut b: GnomeBackend, msg: DbusMessage) -> BackendChange needs { AfSys, std.sys.Stdio } {
+    if msg.msg_type != .Signal {
+        return .None
+    }
+    if msg.interface == .Some(GNOME_INTERFACE)
+        && msg.member == .Some("Changed")
+        && msg.path == .Some(GNOME_PATH)
+    {
+        let .Some(expected_owner) = b.ext_owner else {
+            return .None
+        }
+        if msg.sender != .Some(expected_owner.clone()) {
+            return .None
+        }
+        let dec_res = try msg.decode_string()
+        return match move dec_res {
+            .Ok(payload) => gnome_received(mut b, .Some(move payload))
+            .Err(e) => {
+                std.sys.Stdio.eprintln("gnome: bad Changed signal (${e.display()})")
+                .None
+            }
+        }
+    }
+
+    if dbus_decode_authentic_name_owner_changed(msg) is .Some(noc) {
+        if noc.name == GNOME_SHELL_BUS_NAME {
+            if noc.new_owner.is_empty()
+                || noc.old_owner == b.shell_owner
+                || noc.new_owner != b.shell_owner
+            {
+                b.close()
+                return .Lost
+            }
+        } else if noc.name == GNOME_EXTENSION_BUS_NAME {
+            if noc.new_owner.is_empty() {
+                b.ext_owner = .None
+                return gnome_received(mut b, .None)
+            }
+            b.ext_owner = .Some(move noc.new_owner)
+            return gnome_fetch_extension(mut b)
+        }
+    }
+
+    .None
+}
+
+/// Short lowercase backend name (`"gnome"`).
+pub fn GnomeBackend.name(_b: GnomeBackend) -> str {
+    "gnome"
+}
+
+/// Non-blocking file descriptor to monitor in `epoll`, or `.None` if closed.
+pub fn GnomeBackend.raw_fd(b: GnomeBackend) -> Option<i32> {
+    match b.bus {
+        .Some(bus) => {
+            let fd = bus.raw_fd()
+            if fd >= 0 { .Some(fd) } else { .None }
+        }
+        .None => .None
+    }
+}
+
+/// Unique D-Bus name of the backend connection, or `.None` if closed.
+priv fn gnome_unique_name(b: GnomeBackend) -> Option<str> {
+    match b.bus {
+        .Some(bus) => .Some(bus.unique_name())
+        .None => .None
+    }
+}
+
+/// Drain all currently available D-Bus messages without blocking.
+/// Closes the backend before returning `.Lost`.
+pub fn GnomeBackend.on_readable(mut b: GnomeBackend) -> BackendChange needs { AfSys, std.sys.Stdio } {
+    let change: BackendChange = .None
+    while true {
+        let .Some(bus) = std.mem.take(mut b.bus) else {
+            return .Lost
+        }
+        let drain_res = try bus.drain_incoming()
+        b.bus = .Some(move bus)
+        let msgs = match move drain_res {
+            .Ok(m) => move m
+            .Err(_) => {
+                b.close()
+                return .Lost
+            }
+        }
+
+        for msg in move msgs {
+            let c = gnome_handle_message(mut b, msg)
+            change = stronger_change(change, c)
+            if change == .Lost {
+                return .Lost
+            }
+        }
+
+        match b.bus {
+            .None => return .Lost
+            .Some(cur_bus) => {
+                if cur_bus.is_eof() {
+                    b.close()
+                    return .Lost
+                }
+                if !cur_bus.has_pending() {
+                    break
+                }
+            }
+        }
+    }
+    change
+}
+
+/// Return the current window visibility snapshot, or `.None` when unknown.
+pub fn GnomeBackend.snapshot(b: GnomeBackend) -> Option<Snapshot> {
+    b.snap.clone()
+}
+
+/// Close the D-Bus connection (automatically removes all match rules). Idempotent.
+pub fn GnomeBackend.close(mut b: GnomeBackend) needs { AfSys } {
+    if std.mem.take(mut b.bus) is .Some(bus) {
+        bus.close()
+    }
+}
