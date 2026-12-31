@@ -11,26 +11,36 @@ on:
 permissions:
   contents: read
 
+env:
+  BLOOD_VERSION: "0.0.24"
+  BLOOD_SHA256_X86_64: "e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94"
+
 jobs:
   check:
-    name: Build, clippy, tests & shell checks
+    name: Blood check, lint, tests, build & shell checks
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install test dependencies
+      - name: Install build and test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends dbus shellcheck
+          sudo apt-get install -y --no-install-recommends clang dbus shellcheck
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+      - name: Install Blood toolchain
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL --retry 3 "$url" -o "$tmp/$archive"
+          echo "${BLOOD_SHA256_X86_64}  $tmp/$archive" | sha256sum -c -
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "$tmp/$archive" -C "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          "$HOME/.local/blood/blood" --version
 
       - name: Shell syntax and lint checks
         run: |
@@ -38,8 +48,18 @@ jobs:
           bash -n install.sh install-release.sh uninstall.sh
           shellcheck install.sh install-release.sh uninstall.sh
 
-      - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+      - name: Blood check
+        run: blood check
 
-      - name: Unit tests
-        run: cargo test --locked
+      - name: Blood lint
+        run: blood lint
+
+      - name: Blood unit tests
+        run: blood test
+
+      - name: Blood release build
+        run: |
+          mkdir -p build
+          blood build --release -o build/aurora-focus
+          file build/aurora-focus
+          ls -lh build/aurora-focus

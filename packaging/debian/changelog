@@ -1,3 +1,12 @@
+aurora-focus (0.3.0-1) unstable; urgency=medium
+
+  * Promote standalone Blood daemon to main (replacing legacy Rust
+    implementation, archived on branch legacy/rust and tag v0.2.0).
+  * Add thread-level E-core Mesa reopt confinement and dual P-cluster
+    foreground game isolation with strict worker uclamp.min boost.
+
+ -- AxxzyWasTaken <axxzytte@gmail.com>  Thu, 31 Dec 2026 22:00:00 +0000
+
 aurora-focus (0.2.0-1) unstable; urgency=medium
 
   * Initial Debian/Ubuntu package for aurora-focus 0.2.0 (standalone Rust

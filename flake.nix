@@ -10,11 +10,54 @@
       systems = [ "aarch64-linux" "x86_64-linux" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f system);
 
+      bloodVersion = "0.0.24";
+      bloodArchives = {
+        "x86_64-linux" = {
+          host = "linux-x86_64";
+          sha256 = "sha256:e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94";
+        };
+        "aarch64-linux" = {
+          host = "linux-arm64";
+          sha256 = "sha256:668b100fa33ad18a6ecd06977bf758c0c24eccdcdf2ea8f813d37d83c7f483d9";
+        };
+      };
+
+      mkBloodToolchain = pkgs:
+        let
+          info = bloodArchives.${pkgs.stdenv.hostPlatform.system};
+        in
+        pkgs.stdenv.mkDerivation {
+          pname = "blood-toolchain";
+          version = bloodVersion;
+
+          src = pkgs.fetchurl {
+            url = "https://github.com/anomalyco/blood/releases/download/v${bloodVersion}/blood-${bloodVersion}-${info.host}.tar.gz";
+            inherit (info) sha256;
+          };
+
+          sourceRoot = ".";
+          nativeBuildInputs = [ pkgs.autoPatchelfHook ];
+
+          dontConfigure = true;
+          dontBuild = true;
+
+          installPhase = ''
+            runHook preInstall
+            mkdir -p "$out"
+            cp -a blood std-store "$out/"
+            if [ -e blood-dev ]; then cp -a blood-dev "$out/"; fi
+            if [ -d share ]; then cp -a share "$out/"; fi
+            chmod +x "$out/blood"
+            runHook postInstall
+          '';
+        };
+
       mkPackage = pkgs:
         let
+          blood = mkBloodToolchain pkgs;
           gnomeExtension = pkgs.stdenvNoCC.mkDerivation {
             pname = "aurora-focus-gnome-extension";
-            version = "0.2.0";
+            version = "0.3.0";
             src = ./gnome-extension;
             dontBuild = true;
             installPhase = ''
@@ -31,16 +74,30 @@
             };
           };
         in
-        pkgs.rustPlatform.buildRustPackage {
+        pkgs.stdenv.mkDerivation {
           pname = "aurora-focus";
-          version = "0.2.0";
+          version = "0.3.0";
           src = self;
 
-          cargoLock = {
-            lockFile = ./Cargo.lock;
-          };
+          nativeBuildInputs = [ pkgs.clang ];
 
-          postInstall = ''
+          dontConfigure = true;
+
+          buildPhase = ''
+            runHook preBuild
+            export HOME="$TMPDIR"
+            export BLOOD_DB="$TMPDIR/blood-db"
+            export BLOOD_CC="${pkgs.clang}/bin/clang"
+            ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isAarch64 ''export BLOOD_CPU="generic"''}
+            mkdir -p build
+            "${blood}/blood" build --release -o build/aurora-focus
+            runHook postBuild
+          '';
+
+          installPhase = ''
+            runHook preInstall
+            install -Dm755 build/aurora-focus "$out/bin/aurora-focus"
+
             install -Dm644 systemd/aurora-focus.service \
               "$out/lib/systemd/user/aurora-focus.service"
             substituteInPlace "$out/lib/systemd/user/aurora-focus.service" \
@@ -55,6 +112,7 @@
 
             install -Dm644 gnome-extension/extension.js gnome-extension/metadata.json \
               -t "$out/share/gnome-shell/extensions/aurora-focus@axxzywastaken.github.io"
+            runHook postInstall
           '';
 
           passthru = {

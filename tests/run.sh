@@ -1,19 +1,20 @@
 #!/bin/sh
-# Run all tests: Rust unit tests (cargo test) + black-box daemon/backend tests.
+# Run all tests: Blood unit tests (blood test) + black-box daemon/backend tests.
 # No compositor needed.
 set -eu
 cd "$(dirname "$0")"
 root=$(cd .. && pwd)
 export PYTHONDONTWRITEBYTECODE=1
 
-echo "==> cargo test"
-(cd "$root" && cargo test)
+echo "==> blood test"
+(cd "$root" && blood test)
 
 if [ -z "${AURORA_FOCUS_BIN:-}" ]; then
-	bin="$root/target/release/aurora-focus"
-	if [ ! -x "$bin" ] || [ -n "$(find "$root/src" "$root/Cargo.toml" "$root/Cargo.lock" "$root/backends/kwin.js" -newer "$bin" 2>/dev/null)" ]; then
-		echo "==> cargo build --release"
-		(cd "$root" && cargo build --release)
+	bin="$root/build/aurora-focus"
+	if [ ! -x "$bin" ] || [ -n "$(find "$root/src" "$root/c_src" "$root/package.blood" "$root/backends/kwin.js" -newer "$bin" 2>/dev/null)" ]; then
+		echo "==> blood build --release -o build/aurora-focus"
+		mkdir -p "$root/build"
+		(cd "$root" && blood build --release -o "$bin")
 	fi
 fi
 

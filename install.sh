@@ -66,11 +66,12 @@ elif [ -n "${AURORA_FOCUS_BIN:-}" ]; then
 elif [ -f "$here/aurora-focus" ] && [ -x "$here/aurora-focus" ]; then
 	bin=$here/aurora-focus
 else
-	bin=$here/target/release/aurora-focus
-	if [ ! -x "$bin" ] || [ -n "$(find "$here/src" "$here/Cargo.toml" "$here/Cargo.lock" "$here/backends/kwin.js" -newer "$bin" 2>/dev/null)" ]; then
-		command -v cargo >/dev/null ||
-			die "cargo not found (install Rust to build from source, or pass --bin /path/to/aurora-focus)"
-		(cd "$here" && cargo build --release)
+	bin=$here/build/aurora-focus
+	if [ ! -x "$bin" ] || [ -n "$(find "$here/src" "$here/c_src" "$here/package.blood" "$here/backends/kwin.js" -newer "$bin" 2>/dev/null)" ]; then
+		command -v blood >/dev/null ||
+			die "blood not found (install Blood from https://blood-lang.org to build from source, or pass --bin /path/to/aurora-focus)"
+		mkdir -p "$here/build"
+		(cd "$here" && blood build --release -o "$bin")
 	fi
 fi
 

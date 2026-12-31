@@ -8,12 +8,15 @@ The Linux kernel scheduler (**EEVDF / BORE + Energy-Aware Scheduling**) is great
 
 - **Smoother, faster active apps:** Visible windows get **8:1 CPU priority** over hidden ones and open access to the performance cores, so background apps stop causing micro-stutters when you scroll, type, or multitask.
 - **Better battery life & cooler laptop:** Hidden background chatter gets steered onto the efficiency cores instead of waking P-core clusters.
-- **Never gets in the way:** Hidden music/voice calls are untouched, heavy background compiles or exports automatically get full P-cores back after 2 seconds so they finish fast (race-to-idle), and **`performance`** mode steps completely out of the way.
-- **Zero fluff:** A single standalone Rust binary (~1.1 MiB) with zero Python, PyGObject, GLib, or libX11 runtime dependencies. Works across **Hyprland, Sway, i3, niri, KDE Plasma, GNOME, and X11** on any hybrid big.LITTLE Linux machine (built for Apple Silicon / [Aurora](https://github.com/aurora-silicon)). Keeps your in-kernel BORE + EAS scheduler, needs no `sched_ext`, no kernel patches, no root, sleeps with **0 wakeups** when idle, and restores everything cleanly on exit or crash.
+- **Thread-level tuning for hybrid & dual P-cluster SoCs:** Confines Mesa background reoptimizer threads (`hk:reopt`, `hk:recover`) to efficiency cores and isolates dominant foreground game threads onto a dedicated P-core cluster with sibling worker `uclamp.min` boosting — guarded by strict non-game deny-lists, overload release, and clean restore on unfocus or exit.
+- **Never gets in the way:** Hidden music/voice calls are untouched, heavy background compiles or exports automatically get full P-cores back after 2 seconds so they finish fast (race-to-idle), and **`performance`** mode steps completely out of the way for cgroup capping.
+- **Zero fluff:** A single standalone [Blood](https://blood-lang.org) binary (~1.5 MiB) with zero Python, PyGObject, GLib, or libX11 runtime dependencies. Works across **Hyprland, Sway, i3, niri, KDE Plasma, GNOME, and X11** on any hybrid big.LITTLE Linux machine (built for Apple Silicon / [Aurora](https://github.com/aurora-silicon)). Keeps your in-kernel BORE + EAS scheduler, needs no `sched_ext`, no kernel patches, no root, sleeps in `epoll` with minimal wakeups when idle, and restores everything cleanly on exit or crash.
+
+> **Note:** The previous Rust implementation is archived on the `legacy/rust` branch and the `v0.2.0` tag.
 
 ## Quick Install (Releases)
 
-Prebuilt Linux binaries for **aarch64** (Apple Silicon) and **x86_64** are published on the [GitHub Releases](https://github.com/AxxzyWasTaken/aurora-focus/releases) tab — no Rust or Cargo required.
+Prebuilt Linux binaries for **aarch64** (Apple Silicon) and **x86_64** are published on the [GitHub Releases](https://github.com/AxxzyWasTaken/aurora-focus/releases) tab — no Blood toolchain required.
 
 ### One-line install (any distro, no root)
 
@@ -23,7 +26,7 @@ Run as your desktop user:
 curl -fsSL https://github.com/AxxzyWasTaken/aurora-focus/releases/latest/download/install-release.sh | bash
 ```
 
-Pass `--no-start` to install without starting the service (`... | bash -s -- --no-start`), or `--version v0.2.0` to pin a release.
+Pass `--no-start` to install without starting the service (`... | bash -s -- --no-start`), or `--version v0.3.0` to pin a release.
 
 ### Debian / Ubuntu (`.deb`)
 
@@ -67,7 +70,7 @@ The backend is picked at runtime: the one that matches `$XDG_CURRENT_DESKTOP` fi
 ## How it works
 
 ```
- compositor event ──► which windows are on screen?        src/backends/*
+ compositor event ──► which windows are on screen?        src/backend_*.blood
         │
         ▼
  window pid ──► systemd unit under app.slice ──► app      children in other units included
@@ -112,13 +115,15 @@ The two thresholds are far apart for a reason. Work that saturates an E core nee
 
 An app that saturates an E core stays above 0.85 × 0.37 = 0.32 cores on a P core, well clear of it. The margin of 0.6 covers noise and work that speeds up by more than the capacities suggest.
 
-**6. Undo.** Original values go to a state file before the first write. `ExecStopPost=` runs `aurora-focus reset` after every kind of exit, so even `SIGKILL` leaves nothing capped. If the compositor goes away or gives an answer that makes no sense, all caps are lifted until it is back.
+**6. Thread-level placement.** Across tracked window process trees, lightweight 2 s thread sweeps (in `src/threads.blood`) confine Mesa background reoptimizer threads (`hk:reopt`, `hk:recover`) onto E-cores at raised nice (`>= 10`). On multi-P-cluster topologies, strictly-eligible foreground games get dynamic dominant-thread isolation onto `P_primary` with active sibling workers pinned to `P_worker` and boosted above E-core capacity via `sched_setattr` (`uclamp.min`), automatically releasing on overload, idle cooldown, `power-saver`, unfocus, or exit.
+
+**7. Undo.** Original values go to a state file before the first write. `ExecStopPost=` runs `aurora-focus reset` after every kind of exit, so even `SIGKILL` leaves nothing capped. Thread affinity and `uclamp.min` snapshots are restored on unfocus, overload, and shutdown. If the compositor goes away or gives an answer that makes no sense, all caps are lifted until it is back.
 
 ## Benchmarks & overhead
 
-**Before (Python) vs After (Rust)** — single-threaded `epoll` binary (~1.1 MiB), measured with [`tests/bench.py`](tests/bench.py) (10 apps, 20 windows, all changing on every workspace switch, simulated compositors):
+Single-threaded `epoll` binary, measured with [`tests/bench.py`](tests/bench.py) (10 apps, 20 windows, all changing on every workspace switch, simulated compositors; native baseline measured against the original Python implementation):
 
-| Metric | Python | Rust | Improvement |
+| Metric | Python | Native (`epoll`) | Improvement |
 |---|---|---|---|
 | Cold start | 94.14 ms | **1.29 ms** | **73× faster** |
 | Resident memory (RSS) | 35 MB | **3 MB** | **11.7× less** |
@@ -127,7 +132,7 @@ An app that saturates an E core stays above 0.85 × 0.37 = 0.32 cores on a P cor
 | Hyprland switch (median) | 6.81 ms | **5.76 ms** | **-36% p95** |
 | Idle (`balanced`, 5 apps capped) | 0.570 ms/s | **0.377 ms/s** | **0.0 wakeups/s** quiet |
 
-When nothing is capped (or in `performance` / `power-saver`), the daemon sleeps in `epoll` with **0.0 wakeups/s**. In `balanced` with hidden apps capped, it wakes once per second for the `cpu.stat` load sample. If no supported compositor is running at all, it checks for one every 30 s.
+When nothing is capped (or in `performance` / `power-saver`), the daemon sleeps in `epoll` with minimal wakeups. In `balanced` with hidden apps capped, it wakes once per second for the `cpu.stat` load sample. If no supported compositor is running at all, it checks for one every 30 s.
 
 **Power & E-core steering (measured on an Apple M4 Max J616C, `balanced` profile, `schedutil`, SMC `Total System Power`, alternating off/on rounds):**
 
@@ -145,7 +150,7 @@ tests/power-ab.sh        # alternates off and on for about 12 minutes, prints th
 ## Requirements
 
 - Two kinds of CPU cores, and a kernel with `CONFIG_UCLAMP_TASK_GROUP` and energy-aware scheduling. EAS needs the `schedutil` governor; `aurora-focus status` warns about any other.
-- Standalone Rust binary (~1.1 MiB) with zero Python, PyGObject, GLib, or libX11 runtime dependencies. Building from source requires `cargo` (or pass a prebuilt binary via `AURORA_FOCUS_BIN=/path/to/aurora-focus ./install.sh`).
+- Standalone Blood binary with zero Python, PyGObject, GLib, or libX11 runtime dependencies. Building from source requires the [Blood](https://blood-lang.org) toolchain (`blood`) and Clang 16+ (or pass a prebuilt binary via `AURORA_FOCUS_BIN=/path/to/aurora-focus ./install.sh`).
 - `pw-dump` from PipeWire and a systemd user session.
 - **Apps in their own systemd units.** GNOME, Plasma and niri (started as a session) do that by themselves. On Hyprland and Sway, use [uwsm](https://github.com/Vladimir-csp/uwsm). Elsewhere, start apps with `systemd-run --user --scope --unit=app-NAME-$$ COMMAND`. Apps that share the login session's scope cannot be steered; `status` tells you how many there are.
 
@@ -161,6 +166,8 @@ As your desktop user, not root:
 
 ### Arch Linux / ALARM
 
+Requires the Blood toolchain (`blood`) on `PATH` and `clang`:
+
 ```sh
 cd packaging/arch
 makepkg -si
@@ -169,6 +176,8 @@ systemctl --user enable --now aurora-focus.service
 ```
 
 ### Fedora
+
+Requires the Blood toolchain (`blood`) on `PATH` and `clang`:
 
 ```sh
 rpmbuild -bb packaging/fedora/aurora-focus.spec
@@ -179,7 +188,7 @@ systemctl --user enable --now aurora-focus.service
 
 ### Ubuntu / Debian
 
-Copy `packaging/debian/` to `debian/` in the repository root and build:
+Requires the Blood toolchain (`blood`) on `PATH` and `clang`. Copy `packaging/debian/` to `debian/` in the repository root and build:
 
 ```sh
 cp -a packaging/debian debian
@@ -223,13 +232,15 @@ If your compositor does not start `graphical-session.target`, add `systemctl --u
 ## Tests
 
 ```sh
-tests/run.sh             # about 15 s, no compositor needed
+blood test               # Blood unit tests
+blood check && blood lint
+tests/run.sh             # Blood unit tests + black-box daemon/backend tests (no compositor needed)
 tests/live.sh            # the real compositors, headless; skips what is not installed
 ```
 
-`run.sh` runs the Rust unit test suite (`cargo test`) plus the black-box daemon and backend tests with fake compositors, wakeup counts and `SIGKILL` included. The black-box tests need Python 3, PyGObject, and `dbus-daemon`; the X11 and KWin script tests also want `Xvfb` and `node`, and are skipped without them.
+`run.sh` runs the Blood unit test suite (`blood test`) plus the black-box daemon and backend tests with fake compositors, wakeup counts and `SIGKILL` included. The black-box tests need Python 3, PyGObject, and `dbus-daemon`; the X11 and KWin script tests also want `Xvfb` and `node`, and are skipped without them.
 
-A new backend implements the `Backend` trait in [`src/backend_api.rs`](src/backend_api.rs).
+A new backend implements the backend interface in [`src/backend_api.blood`](src/backend_api.blood) and registers in [`src/backends.blood`](src/backends.blood).
 
 ## Known limits
 

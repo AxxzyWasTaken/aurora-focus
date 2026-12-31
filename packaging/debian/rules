@@ -1,18 +1,19 @@
 #!/usr/bin/make -f
 
-export CARGO_HOME = $(CURDIR)/debian/.cargo
+export BLOOD_DB = $(CURDIR)/debian/.blood-db
 
 %:
 	dh $@
 
 override_dh_auto_build:
-	cargo build --release --locked
+	mkdir -p build
+	blood build --release -o build/aurora-focus
 
 override_dh_auto_test:
-	cargo test --locked
+	blood test
 
 override_dh_auto_install:
-	install -Dm755 target/release/aurora-focus \
+	install -Dm755 build/aurora-focus \
 		debian/aurora-focus/usr/bin/aurora-focus
 	sed 's|%h/.local/lib/aurora-focus/aurora-focus|/usr/bin/aurora-focus|g' \
 		systemd/aurora-focus.service \
@@ -27,6 +28,5 @@ override_dh_auto_install:
 	done
 
 override_dh_auto_clean:
-	cargo clean || true
-	rm -rf debian/.cargo debian/aurora-focus.service
+	rm -rf build debian/.blood-db debian/aurora-focus.service
 	dh_auto_clean

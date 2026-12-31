@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Download and install a prebuilt aurora-focus release from GitHub Releases.
-# No Rust or Cargo required.
+# No Blood toolchain required.
 #
 #   curl -fsSL https://github.com/AxxzyWasTaken/aurora-focus/releases/latest/download/install-release.sh | bash
 #   curl -fsSL https://github.com/AxxzyWasTaken/aurora-focus/releases/latest/download/install-release.sh | bash -s -- --no-start
-#   AURORA_FOCUS_VERSION=v0.2.0 ./install-release.sh
+#   AURORA_FOCUS_VERSION=v0.3.0 ./install-release.sh
 set -euo pipefail
 
 REPO="${AURORA_FOCUS_REPO:-AxxzyWasTaken/aurora-focus}"

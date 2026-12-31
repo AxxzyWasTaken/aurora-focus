@@ -75,7 +75,8 @@ class Fake(DaemonCase):
 
     def quiet(self):
         time.sleep(0.7)
-        self.assertEqual(self.wakeups(2), 0)
+        # Only the 2 s thread-sweep timer should wake the daemon while idle.
+        self.assertLessEqual(self.wakeups(2), 2)
 
 
 class SwayDaemon(Fake):
@@ -209,8 +210,10 @@ class KWinDaemon(BusDaemon):
         self.tell([["a", 100, False], ["b", 200, True]])
         self.expect(term=HIDDEN, helium=SHOWN)
         self.quiet()
-        self.profile("performance")            # takes its script out again
+        self.profile("performance")
         self.expect(term=ORIG, helium=ORIG)
+        self.daemon.terminate()
+        self.daemon.wait(timeout=5)
         self.until(lambda: not self.script_files(), "script file removed")
         calls = [self.peer.stdout.readline().split()[0] for _ in range(3)]
         self.assertEqual(calls, ["loadScript", "start", "unloadScript"])

@@ -102,7 +102,7 @@ class DaemonCase(unittest.TestCase):
 
     def args(self, command):
         bin_path = os.environ.get("AURORA_FOCUS_BIN") or os.path.join(
-            ROOT, "target", "release", "aurora-focus")
+            ROOT, "build", "aurora-focus")
         return (bin_path, command, "--app-slice", self.w.app_root,
                 "--app-prefix", PREFIX, "--proc-root", self.w.proc_root,
                 "--cpu-root", self.w.cpu_root, "--runtime-dir", self.w.runtime,

@@ -7,12 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.2.0); defaults to v<Cargo.toml version>'
+        description: 'Release tag (e.g. v0.3.0); defaults to v<package.blood version>'
         required: false
         type: string
 
 permissions:
   contents: write
+
+env:
+  BLOOD_VERSION: "0.0.24"
 
 jobs:
   meta:
@@ -35,8 +38,12 @@ jobs:
           elif [[ "${{ github.ref_type }}" == "tag" ]]; then
             tag="${{ github.ref_name }}"
           else
-            cargo_ver="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
-            tag="v${cargo_ver}"
+            pkg_ver="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\(.*\)"/\1/p' package.blood | head -n1)"
+            if [[ -z "$pkg_ver" ]]; then
+              echo "Could not determine release version from package.blood; pass tag input." >&2
+              exit 1
+            fi
+            tag="v${pkg_ver}"
           fi
           [[ "$tag" == v* ]] || tag="v${tag}"
           version="${tag#v}"
@@ -53,27 +60,55 @@ jobs:
           - os: ubuntu-24.04-arm
             arch: aarch64
             deb_arch: arm64
-            target: aarch64-unknown-linux-gnu
+            blood_arch: linux-arm64
+            blood_sha256: "668b100fa33ad18a6ecd06977bf758c0c24eccdcdf2ea8f813d37d83c7f483d9"
+            blood_cpu: generic
           - os: ubuntu-latest
             arch: x86_64
             deb_arch: amd64
-            target: x86_64-unknown-linux-gnu
+            blood_arch: linux-x86_64
+            blood_sha256: "e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94"
+            blood_cpu: ""
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install compiler dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang
 
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+      - name: Install Blood toolchain
+        env:
+          BLOOD_ARCH: ${{ matrix.blood_arch }}
+          BLOOD_SHA256: ${{ matrix.blood_sha256 }}
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-${BLOOD_ARCH}.tar.gz"
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL --retry 3 "$url" -o "$tmp/$archive"
+          echo "${BLOOD_SHA256}  $tmp/$archive" | sha256sum -c -
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "$tmp/$archive" -C "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          "$HOME/.local/blood/blood" --version
 
       - name: Build release binary
+        env:
+          BLOOD_CPU_VAL: ${{ matrix.blood_cpu }}
         run: |
-          cargo build --release --locked
-          file target/release/aurora-focus
-          ls -lh target/release/aurora-focus
+          set -euo pipefail
+          mkdir -p build
+          if [[ -n "${BLOOD_CPU_VAL}" ]]; then
+            BLOOD_CPU="${BLOOD_CPU_VAL}" blood build --release -o build/aurora-focus
+          else
+            blood build --release -o build/aurora-focus
+          fi
+          file build/aurora-focus
+          ls -lh build/aurora-focus
 
       - name: Package tarball and .deb
         env:
@@ -89,7 +124,7 @@ jobs:
           pkg_name="aurora-focus-${TAG}-linux-${ARCH}"
           stage="stage-tar/${pkg_name}"
           mkdir -p "$stage"
-          install -Dm755 target/release/aurora-focus "$stage/aurora-focus"
+          install -Dm755 build/aurora-focus "$stage/aurora-focus"
           install -Dm755 install.sh "$stage/install.sh"
           install -Dm755 uninstall.sh "$stage/uninstall.sh"
           install -Dm644 LICENSE "$stage/LICENSE"
@@ -100,7 +135,7 @@ jobs:
           # 2. Debian package (.deb)
           deb_root="stage-deb/aurora-focus_${VERSION}_${DEB_ARCH}"
           mkdir -p "$deb_root/DEBIAN"
-          install -Dm755 target/release/aurora-focus \
+          install -Dm755 build/aurora-focus \
             "$deb_root/usr/bin/aurora-focus"
           sed 's|%h/.local/lib/aurora-focus/aurora-focus|/usr/bin/aurora-focus|g' \
             systemd/aurora-focus.service \
@@ -140,7 +175,7 @@ jobs:
           Recommends: power-profiles-daemon
           Installed-Size: ${installed_size}
           Description: Keep apps that are not on screen on the efficiency cores
-           Standalone Rust user daemon that steers hidden desktop apps onto efficiency
+           Standalone Blood user daemon that steers hidden desktop apps onto efficiency
            cores via cgroup v2 cpu.uclamp.max and cpu.weight without replacing the
            in-kernel Linux scheduler.
            .
@@ -209,7 +244,7 @@ jobs:
           cat > release-notes.md <<EOF
           ## aurora-focus ${TAG}
 
-          Prebuilt Linux binaries for **aarch64** (Apple Silicon Linux) and **x86_64** — no Rust or Cargo required.
+          Prebuilt Linux binaries for **aarch64** (Apple Silicon Linux) and **x86_64** — no Blood toolchain required.
 
           ### One-line install (any distro, no root)
 

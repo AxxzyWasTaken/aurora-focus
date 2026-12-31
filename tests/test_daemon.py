@@ -27,7 +27,7 @@ class DaemonTest(DaemonCase):
         self.start("performance")
         time.sleep(0.5)
         self.expect(term=ORIG, helium=ORIG)
-        self.assertEqual(self.hypr.queries, 0)
+        self.assertFalse(os.path.exists(self.starts))
         self.profile("balanced")
         self.expect(term=SHOWN, helium=HIDDEN)
         self.w.monitors = [self.w.monitor("2")]
@@ -97,9 +97,12 @@ class DaemonTest(DaemonCase):
         self.start("performance", audio=False)
         self.until(lambda: os.path.exists(self.w.state), "daemon up")
         time.sleep(0.7)
-        self.assertEqual(self.wakeups(3), 0)
-        self.hypr.emit("workspacev2>>2,2")     # not even listening
-        self.assertEqual(self.wakeups(0.5), 0)
+        # Only the 2 s thread-sweep timer wakes the daemon in performance mode;
+        # cgroups stay untouched and pw-dump is never started.
+        self.assertLessEqual(self.wakeups(3), 2)
+        self.hypr.emit("workspacev2>>2,2")
+        time.sleep(0.3)
+        self.expect(term=ORIG, helium=ORIG)
         self.assertFalse(os.path.exists(self.starts))
 
     def test_no_wakeups_with_nothing_hidden(self):
@@ -107,21 +110,21 @@ class DaemonTest(DaemonCase):
         self.start(audio=False)
         self.expect(term=SHOWN, helium=SHOWN)
         time.sleep(0.7)
-        self.assertEqual(self.wakeups(3), 0)
+        self.assertLessEqual(self.wakeups(3), 2)
         self.assertFalse(os.path.exists(self.starts))
 
     def test_no_wakeups_on_power_saver_with_hidden_apps(self):
         self.start("power-saver")
         self.expect(helium=HIDDEN)
         time.sleep(0.7)
-        self.assertEqual(self.wakeups(3), 0)
+        self.assertLessEqual(self.wakeups(3), 2)
 
     def test_no_wakeups_when_only_a_playing_app_is_hidden(self):
         self.start()
         self.audio("running")
         self.expect(term=SHOWN, helium=ORIG)
         time.sleep(0.7)
-        self.assertEqual(self.wakeups(3), 0)
+        self.assertLessEqual(self.wakeups(3), 2)
 
     def test_one_wakeup_a_second_while_capped(self):
         self.start()

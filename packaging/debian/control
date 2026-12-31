@@ -2,10 +2,10 @@ Source: aurora-focus
 Section: utils
 Priority: optional
 Maintainer: AxxzyWasTaken <axxzytte@gmail.com>
+# Note: Building from source requires the Blood toolchain (https://blood-lang.org) on PATH.
 Build-Depends:
  debhelper-compat (= 13),
- cargo,
- rustc,
+ clang,
 Standards-Version: 4.7.0
 Homepage: https://github.com/AxxzyWasTaken/aurora-focus
 Vcs-Browser: https://github.com/AxxzyWasTaken/aurora-focus
@@ -22,7 +22,7 @@ Depends:
 Recommends:
  power-profiles-daemon,
 Description: Keep apps that are not on screen on the efficiency cores
- Standalone Rust user daemon that steers hidden desktop apps onto efficiency
+ Standalone Blood user daemon that steers hidden desktop apps onto efficiency
  cores via cgroup v2 cpu.uclamp.max and cpu.weight without replacing the
  in-kernel Linux scheduler.
  .

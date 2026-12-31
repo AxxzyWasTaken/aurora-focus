@@ -1,13 +1,15 @@
 # Maintainer: AxxzyWasTaken <axxzytte@gmail.com>
+# Note: Building from source requires the Blood toolchain (https://blood-lang.org) on PATH.
+# The legacy Rust implementation is archived on branch `legacy/rust` and tag `v0.2.0`.
 pkgname=aurora-focus
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc='Keep apps that are not on screen on the efficiency cores'
 arch=('aarch64' 'x86_64')
 url='https://github.com/AxxzyWasTaken/aurora-focus'
 license=('MIT')
 depends=('pipewire' 'systemd')
-makedepends=('cargo' 'git')
+makedepends=('clang' 'git')
 optdepends=(
   'uwsm: wrap apps in systemd scopes on Hyprland and Sway'
   'gnome-shell: GNOME Shell visibility extension support'
@@ -17,30 +19,25 @@ install=aurora-focus.install
 source=("$pkgname::git+$url.git")
 sha256sums=('SKIP')
 
-prepare() {
-  cd "$pkgname"
-  export RUSTUP_TOOLCHAIN=stable
-  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
-}
-
 build() {
   cd "$pkgname"
-  export RUSTUP_TOOLCHAIN=stable
-  export CARGO_TARGET_DIR=target
-  cargo build --release --locked
+  command -v blood >/dev/null || {
+    echo "error: blood toolchain not found on PATH (https://blood-lang.org)" >&2
+    return 1
+  }
+  mkdir -p build
+  BLOOD_DB="$srcdir/blood-db" blood build --release -o build/aurora-focus
 }
 
 check() {
   cd "$pkgname"
-  export RUSTUP_TOOLCHAIN=stable
-  export CARGO_TARGET_DIR=target
-  cargo test --locked
+  BLOOD_DB="$srcdir/blood-db" blood test
 }
 
 package() {
   cd "$pkgname"
 
-  install -Dm755 target/release/aurora-focus \
+  install -Dm755 build/aurora-focus \
     "$pkgdir/usr/lib/aurora-focus/aurora-focus"
   install -d "$pkgdir/usr/bin"
   ln -s ../lib/aurora-focus/aurora-focus "$pkgdir/usr/bin/aurora-focus"
